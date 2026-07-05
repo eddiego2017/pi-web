@@ -1312,6 +1312,14 @@ export interface SessionStreamSnapshot {
   partial: unknown;
 }
 
+export interface SessionRegenerateResponse {
+  accepted: true;
+}
+
+export interface SessionEditMessageResponse {
+  edited: true;
+}
+
 export type CommandResult =
   | { type: "done"; message?: string; session?: SessionInfo; promptDraft?: string }
   | { type: "select"; requestId: string; title: string; options: CommandOption[] }
@@ -1348,6 +1356,7 @@ type SessionUiEventBody =
   | { type: "ask.closed"; askId: string; reason: AskUserCloseReason }
   | { type: "dialog.opened"; dialog: PendingExtensionDialog }
   | { type: "dialog.closed"; dialogId: string; reason: ExtensionDialogCloseReason; answer?: ExtensionDialogAnswer }
+  | { type: "session.history.refresh" }
   | { type: "session.name"; sessionId: string; name?: string }
   | { type: "session.created"; session: SessionInfo }
   | { type: "pi.event"; eventType: string };

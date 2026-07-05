@@ -716,6 +716,30 @@ describe("session routes", () => {
     }
   });
 
+  it("routes regenerate and message edits with normalized workspace context", async () => {
+    const routeApp = Fastify({ logger: false });
+    await routeApp.register(fastifyWebsocket);
+    const eventHub = new SessionEventHub();
+    const routeService = new CapturingRouteSessionService();
+    registerSessionRoutes(routeApp, routeService, eventHub);
+
+    try {
+      const requestCwd = resolve("/repo");
+      const regenerateResponse = await routeApp.inject({ method: "POST", url: "/sessions/session-1/regenerate", payload: { cwd: requestCwd, entryId: "assistant-1" } });
+      const editResponse = await routeApp.inject({ method: "PATCH", url: "/sessions/session-1/message", payload: { cwd: requestCwd, entryId: "assistant-1", partIndex: 2, text: "updated" } });
+
+      expect(regenerateResponse.statusCode).toBe(200);
+      expect(regenerateResponse.json()).toEqual({ accepted: true });
+      expect(editResponse.statusCode).toBe(200);
+      expect(editResponse.json()).toEqual({ edited: true });
+      expect(routeService.regenerateCalls).toEqual([{ lookup: { id: "session-1", cwd: requestCwd }, entryId: "assistant-1" }]);
+      expect(routeService.editCalls).toEqual([{ lookup: { id: "session-1", cwd: requestCwd }, entryId: "assistant-1", partIndex: 2, text: "updated" }]);
+    } finally {
+      await routeService.dispose();
+      await routeApp.close();
+    }
+  });
+
   it("passes cwd when per-session routes include workspace context", async () => {
     const routeApp = Fastify({ logger: false });
     await routeApp.register(fastifyWebsocket);
@@ -1048,6 +1072,8 @@ class CapturingRouteSessionService implements SessionRouteService {
   readonly startCalls: { cwd: string; startupToken: string | undefined }[] = [];
   askError: Error | undefined;
   dialogError: Error | undefined;
+  readonly regenerateCalls: { lookup: SessionRouteRef; entryId: string }[] = [];
+  readonly editCalls: { lookup: SessionRouteRef; entryId: string; partIndex: number | undefined; text: string }[] = [];
   reloadError: Error | undefined;
   clearQueueError: Error | undefined;
 
@@ -1142,6 +1168,16 @@ class CapturingRouteSessionService implements SessionRouteService {
   start(cwd: string, options?: { startupToken?: string }): Promise<ClientSession> {
     this.startCalls.push({ cwd, startupToken: options?.startupToken });
     return Promise.resolve({ id: "session-1", path: "/tmp/session-1.jsonl", cwd, created: "2026-06-25T00:00:00.000Z", modified: "2026-06-25T00:00:00.000Z", messageCount: 0, firstMessage: "" });
+  }
+
+  regenerate(lookup: SessionRouteRef, entryId: string) {
+    this.regenerateCalls.push({ lookup, entryId });
+    return Promise.resolve({ accepted: true as const });
+  }
+
+  editMessage(lookup: SessionRouteRef, entryId: string, partIndex: number | undefined, text: string) {
+    this.editCalls.push({ lookup, entryId, partIndex, text });
+    return Promise.resolve({ edited: true as const });
   }
 
   dismissWarning(lookup: SessionRouteRef, dismissId: string): Promise<SessionStatus> {

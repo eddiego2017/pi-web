@@ -1,6 +1,7 @@
-import { LitElement, html } from "lit";
+import { LitElement, html, nothing } from "lit";
 import { customElement, property, query, state } from "lit/decorators.js";
 import { repeat } from "lit/directives/repeat.js";
+import { classMap } from "lit/directives/class-map.js";
 import { ChatDisclosureController } from "../chatDisclosure";
 import { groupChatMessages, summarizeChatGroup, type ChatGroup } from "../chatGroups";
 import { writeClipboardText } from "../clipboard";
@@ -213,6 +214,8 @@ export class ChatView extends LitElement {
   @property({ type: Boolean }) warningsVisible = true;
   @property({ attribute: false }) onToggleWarnings?: () => void;
   @property({ attribute: false }) onLoadMore?: () => void;
+  @property({ attribute: false }) onRegenerate?: (message: ChatLine) => Promise<void> | void;
+  @property({ attribute: false }) onEditMessage?: (entryId: string, partIndex: number | undefined, text: string) => Promise<void> | void;
   @query(".chat") private chat?: HTMLDivElement;
   @query("dialog.image-zoom") private imageZoomDialog?: HTMLDialogElement;
   @state() private pinnedToBottom = true;
@@ -222,6 +225,9 @@ export class ChatView extends LitElement {
   @state() private currentConversationIndex: number | undefined;
   @state() private collapsedNotificationTargetKeys: ReadonlySet<string> = new Set();
   @state() private retainedEmptyNotificationTrayTargetKey: string | undefined;
+  @state() private editingKey: string | undefined;
+  @state() private editingText = "";
+  @state() private savingEditKey: string | undefined;
   private pendingNotificationFocus: PendingNotificationFocus | undefined;
   private imageZoomModalRegistration: RenderedModalRegistration | undefined;
   private readonly disclosures = new ChatDisclosureController();
@@ -339,6 +345,7 @@ export class ChatView extends LitElement {
     if (changed.has("sessionId")) {
       this.savePreviousSessionScrollPosition(changed.get("sessionId"));
       this.prepareSessionUiState();
+      this.cancelEdit();
     } else if (changed.has("notificationInbox") && this.notificationTargetChanged(changed.get("notificationInbox"))) {
       this.pendingNotificationFocus = undefined;
       this.retainedEmptyNotificationTrayTargetKey = undefined;
@@ -832,7 +839,7 @@ export class ChatView extends LitElement {
       ${this.renderScrollMarker(this.messageScrollMarkerId(index))}
       <article class=${toolOnly || askUserRecordOnly ? shellClass : `msg ${message.role}`} data-index=${index} data-scroll-anchor-id=${this.messageAnchorKey(index)}>
         ${toolOnly || askUserRecordOnly ? null : this.renderMessageHeader(message, String(index))}
-        ${message.parts.map((part) => this.renderPart(part, message))}
+        ${message.parts.map((part, partIndex) => this.renderPart(part, message, partIndex))}
       </article>
     `;
   }
@@ -879,7 +886,7 @@ export class ChatView extends LitElement {
           return html`
             <section class=${toolOnly ? "group-msg tool-execution-shell" : `group-msg ${message.role}`} data-index=${startIndex + offset} data-scroll-anchor-id=${this.eventAnchorKey(startIndex + offset)}>
               ${toolOnly ? null : this.renderMessageHeader(message, `${String(startIndex)}:${String(offset)}`)}
-              ${message.parts.map((part) => this.renderPart(part, message))}
+              ${message.parts.map((part, partIndex) => this.renderPart(part, message, partIndex))}
             </section>
           `;
         })}
@@ -906,13 +913,29 @@ export class ChatView extends LitElement {
   }
 
   private renderMessageActions(message: ChatLine, key: string) {
-    if (!this.isCopyableMessage(message)) return null;
+    const copyable = this.isCopyableMessage(message);
+    const editable = this.isEditableMessage(message);
+    const regenerable = this.isRegenerableMessage(message);
+    if (!copyable && !editable && !regenerable) return null;
     const copied = this.copiedMessageKey === key;
+    const busy = this.hasActiveWork();
     return html`
       <div class="msg-actions" aria-label="Message actions">
-        <button type="button" class="msg-action" title=${copied ? "Copied" : "Copy message"} aria-label=${`${copied ? "Copied" : "Copy"} ${message.role} message`} @click=${(event: MouseEvent) => { void this.copyMessage(message, key, event); }}>
-          <span aria-hidden="true">${copied ? "✓" : "⧉"}</span>
-        </button>
+        ${regenerable ? html`
+          <button type="button" class="msg-action" title=${busy ? "Session is active" : "Regenerate response"} aria-label="Regenerate last assistant message" ?disabled=${busy} @click=${(event: MouseEvent) => { void this.regenerateMessage(message, event); }}>
+            <span aria-hidden="true">🔄</span>
+          </button>
+        ` : null}
+        ${editable ? html`
+          <button type="button" class="msg-action" title=${busy ? "Session is active" : "Edit message"} aria-label=${`Edit ${message.role} message`} ?disabled=${busy} @click=${(event: MouseEvent) => { this.startEdit(message, undefined, event); }}>
+            <span aria-hidden="true">✏️</span>
+          </button>
+        ` : null}
+        ${copyable ? html`
+          <button type="button" class="msg-action" title=${copied ? "Copied" : "Copy message"} aria-label=${`${copied ? "Copied" : "Copy"} ${message.role} message`} @click=${(event: MouseEvent) => { void this.copyMessage(message, key, event); }}>
+            <span aria-hidden="true">${copied ? "✓" : "⧉"}</span>
+          </button>
+        ` : null}
       </div>
     `;
   }
@@ -925,6 +948,40 @@ export class ChatView extends LitElement {
 
   private isCopyableMessage(message: ChatLine): boolean {
     return (message.role === "user" || message.role === "assistant") && this.messageCopyText(message) !== "";
+  }
+
+  private isEditableMessage(message: ChatLine): boolean {
+    return message.entryId !== undefined && (message.role === "user" || message.role === "assistant") && this.editableTextParts(message).length > 0;
+  }
+
+  private isRegenerableMessage(message: ChatLine): boolean {
+    return message.role === "assistant" && message.entryId !== undefined && this.lastAssistantMessage() === message && this.onRegenerate !== undefined;
+  }
+
+  private lastAssistantMessage(): ChatLine | undefined {
+    for (let index = this.messages.length - 1; index >= 0; index -= 1) {
+      const message = this.messages[index];
+      if (message?.role === "assistant") return message;
+    }
+    return undefined;
+  }
+
+  private editableTextParts(message: ChatLine): { part: Extract<ChatPart, { type: "text" }>; partIndex: number }[] {
+    return message.parts.flatMap((part, index) => {
+      if (part.type !== "text") return [];
+      const partIndex = part.partIndex ?? index;
+      const indexedPart: Extract<ChatPart, { type: "text" }> = part.partIndex === undefined ? { ...part, partIndex } : part;
+      return [{ part: indexedPart, partIndex }];
+    });
+  }
+
+  private hasActiveWork(): boolean {
+    return this.isSendingPrompt
+      || this.status?.isStreaming === true
+      || this.status?.isCompacting === true
+      || this.status?.isBashRunning === true
+      || (this.status?.pendingMessageCount ?? 0) > 0
+      || this.activity?.phase === "active";
   }
 
   private messageCopyText(message: ChatLine): string {
@@ -949,6 +1006,85 @@ export class ChatView extends LitElement {
     }, 1200);
   }
 
+  private async regenerateMessage(message: ChatLine, event: MouseEvent): Promise<void> {
+    event.stopPropagation();
+    if (this.hasActiveWork() || this.onRegenerate === undefined) return;
+    if (this.lastTurnHasToolEffects(message)) {
+      const confirmed = window.confirm("Regenerate the last response? This will not revert any files, shell commands, or other side effects from the discarded response.");
+      if (!confirmed) return;
+    }
+    await this.onRegenerate(message);
+  }
+
+  private lastTurnHasToolEffects(assistantMessage: ChatLine): boolean {
+    const assistantIndex = this.messages.indexOf(assistantMessage);
+    if (assistantIndex < 0) return false;
+    let userIndex = -1;
+    for (let index = assistantIndex - 1; index >= 0; index -= 1) {
+      if (this.messages[index]?.role === "user") {
+        userIndex = index;
+        break;
+      }
+    }
+    return this.messages.slice(Math.max(0, userIndex + 1)).some((message) => this.messageHasToolEffects(message));
+  }
+
+  private messageHasToolEffects(message: ChatLine): boolean {
+    const effectTools = new Set(["edit", "write", "bash"]);
+    if (message.role === "bash") return true;
+    return message.parts.some((part) => {
+      if (part.type === "toolCall" || part.type === "toolExecution" || part.type === "toolResult") return effectTools.has(part.toolName);
+      return false;
+    });
+  }
+
+  private startEdit(message: ChatLine, part: Extract<ChatPart, { type: "text" }> | undefined, event: MouseEvent): void {
+    event.stopPropagation();
+    if (this.hasActiveWork()) return;
+    const targetPart = part ?? this.editableTextParts(message)[0]?.part;
+    if (targetPart === undefined) return;
+    this.editingKey = this.messageEditKey(message, targetPart.partIndex);
+    this.editingText = message.role === "user" && part === undefined ? this.messageCopyText(message) : targetPart.text;
+  }
+
+  private cancelEdit(): void {
+    this.editingKey = undefined;
+    this.editingText = "";
+  }
+
+  private async saveEdit(message: ChatLine, part: Extract<ChatPart, { type: "text" }> | undefined): Promise<void> {
+    const entryId = message.entryId;
+    if (entryId === undefined || this.onEditMessage === undefined || this.hasActiveWork()) return;
+    const partIndex = message.role === "assistant" ? part?.partIndex : undefined;
+    const editKey = this.messageEditKey(message, part?.partIndex);
+    this.savingEditKey = editKey;
+    try {
+      await this.onEditMessage(entryId, partIndex, this.editingText);
+      this.cancelEdit();
+    } finally {
+      if (this.savingEditKey === editKey) this.savingEditKey = undefined;
+    }
+  }
+
+  private onEditKeydown(event: KeyboardEvent, message: ChatLine, part: Extract<ChatPart, { type: "text" }> | undefined): void {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      this.cancelEdit();
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      void this.saveEdit(message, part);
+    }
+  }
+
+  private messageEditKey(message: ChatLine, partIndex: number | undefined): string {
+    return this.editKey(message, message.role === "assistant" ? partIndex : undefined);
+  }
+
+  private editKey(message: ChatLine, partIndex: number | undefined): string {
+    return `${message.entryId ?? ""}:${partIndex === undefined ? "all" : String(partIndex)}`;
+  }
 
   private messageMetaLabel(message: ChatLine): string {
     const cached = this.messageMetaCache.get(message);
@@ -958,9 +1094,9 @@ export class ChatView extends LitElement {
     return label;
   }
 
-  private renderPart(part: ChatPart, message?: ChatLine) {
+  private renderPart(part: ChatPart, message?: ChatLine, fallbackPartIndex?: number) {
     if (part.type === "text" && message?.role === "bash") return html`<pre class="part shell-output">${part.text}</pre>`;
-    if (part.type === "text") return html`<formatted-text class="part" .text=${part.text}></formatted-text>`;
+    if (part.type === "text") return this.renderTextPart(part, message, fallbackPartIndex);
     if (part.type === "thinking") return html`<details class="part"><summary>thinking</summary><formatted-text .text=${part.text}></formatted-text></details>`;
     if (part.type === "skillInvocation") return html`
       <details class="part skill-invocation">
@@ -995,6 +1131,40 @@ export class ChatView extends LitElement {
       </details>
     `;
     return null;
+  }
+
+  private renderTextPart(part: Extract<ChatPart, { type: "text" }>, message: ChatLine | undefined, fallbackPartIndex: number | undefined) {
+    if (message === undefined) return html`<formatted-text class="part" .text=${part.text}></formatted-text>`;
+    const normalizedPartIndex = part.partIndex ?? fallbackPartIndex;
+    const partWithIndex: Extract<ChatPart, { type: "text" }> = normalizedPartIndex === undefined ? part : { ...part, partIndex: normalizedPartIndex };
+    const editKey = this.messageEditKey(message, partWithIndex.partIndex);
+    if (this.editingKey !== editKey) return html`
+      <div class=${classMap({ part: true, "editable-part": this.isEditableTextPart(message, partWithIndex) })}>
+        <formatted-text .text=${part.text}></formatted-text>
+        ${message.role === "assistant" && this.isEditableTextPart(message, partWithIndex) ? html`
+          <button type="button" class="inline-edit-button" title="Edit text part" aria-label="Edit assistant text part" ?disabled=${this.hasActiveWork()} @click=${(event: MouseEvent) => { this.startEdit(message, partWithIndex, event); }}>✏️</button>
+        ` : nothing}
+      </div>
+    `;
+    const saving = this.savingEditKey === editKey;
+    return html`
+      <div class="part edit-shell">
+        <textarea class="inline-editor" .value=${this.editingText} ?disabled=${saving} @input=${(event: InputEvent) => { this.updateEditingText(event); }} @keydown=${(event: KeyboardEvent) => { this.onEditKeydown(event, message, partWithIndex); }}></textarea>
+        <div class="edit-actions">
+          <button type="button" ?disabled=${saving || this.hasActiveWork()} @click=${() => { void this.saveEdit(message, partWithIndex); }}>Save</button>
+          <button type="button" ?disabled=${saving} @click=${() => { this.cancelEdit(); }}>Cancel</button>
+          <small>Esc cancels · Cmd/Ctrl+Enter saves</small>
+        </div>
+      </div>
+    `;
+  }
+
+  private isEditableTextPart(message: ChatLine, part: Extract<ChatPart, { type: "text" }>): boolean {
+    return this.isEditableMessage(message) && (message.role === "user" || part.partIndex !== undefined);
+  }
+
+  private updateEditingText(event: InputEvent): void {
+    if (event.target instanceof HTMLTextAreaElement) this.editingText = event.target.value;
   }
 
   private onGroupToggle(key: string, event: Event, defaultOpen: boolean) {

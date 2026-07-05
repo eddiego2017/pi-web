@@ -50,9 +50,9 @@ export interface ToolExecutionPart {
 }
 
 export type ChatPart =
-  | { type: "text"; text: string }
+  | { type: "text"; text: string; partIndex?: number }
   | { type: "image"; mimeType: string; data: string }
-  | { type: "thinking"; text: string }
+  | { type: "thinking"; text: string; partIndex?: number }
   | { type: "skillInvocation"; name: string; location: string; content: string }
   | { type: "skillRead"; name: string; path: string; toolCallId?: string }
   | { type: "askUserRecord"; outcome: AskUserOutcome }
@@ -64,6 +64,7 @@ export type ChatPart =
 export interface ChatLine {
   role: "user" | "assistant" | "tool" | "system" | "bash" | "skill";
   parts: ChatPart[];
+  entryId?: string;
   source?: "compaction" | "branch_summary";
   meta?: {
     timestamp?: string;
@@ -449,6 +450,17 @@ export const chatStyles = css`
   formatted-text.part, .queued-message formatted-text { text-align: start; unicode-bidi: plaintext; }
   .part { max-width: 100%; min-width: 0; box-sizing: border-box; overflow: visible; }
   .part + .part { margin-top: 10px; }
+  .editable-part { position: relative; padding-right: 30px; }
+  .editable-part formatted-text { display: block; }
+  .inline-edit-button { position: absolute; top: 0; right: 0; display: inline-grid; place-items: center; width: 24px; height: 24px; border: 1px solid var(--pi-border); border-radius: 6px; background: var(--pi-surface); color: var(--pi-muted); padding: 0; line-height: 1; opacity: 0; }
+  .editable-part:hover .inline-edit-button, .editable-part:focus-within .inline-edit-button { opacity: 1; }
+  .inline-edit-button:hover, .inline-edit-button:focus { color: var(--pi-text); border-color: var(--pi-accent); }
+  .edit-shell { display: grid; gap: 8px; }
+  .inline-editor { box-sizing: border-box; width: 100%; min-height: 90px; resize: vertical; border: 1px solid var(--pi-border); border-radius: 8px; background: var(--pi-bg); color: var(--pi-text); padding: 8px; font: var(--pi-control-font-size, 14px)/1.4 var(--pi-control-font-family, system-ui, sans-serif); }
+  .inline-editor:focus { outline: 2px solid var(--pi-accent); outline-offset: 1px; }
+  .edit-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .edit-actions button { padding: 5px 9px; }
+  .edit-actions small { color: var(--pi-muted); }
   .tool-line { color: var(--pi-warning); }
   .summary { color: var(--pi-muted); margin-left: 6px; }
   .part:is(details) { border-top: 1px solid var(--pi-border); padding-top: 8px; }

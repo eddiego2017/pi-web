@@ -33,6 +33,18 @@ const MAX_NOTIFICATION_CWD_LENGTH = 32 * 1024;
 const MAX_NOTIFICATION_DAEMON_ID_LENGTH = 512;
 const MAX_NOTIFICATION_ID_LENGTH = 1024;
 
+interface RegenerateRequestBody {
+  cwd?: unknown;
+  entryId?: unknown;
+}
+
+interface EditMessageRequestBody {
+  cwd?: unknown;
+  entryId?: unknown;
+  partIndex?: unknown;
+  text?: unknown;
+}
+
 export function registerSessionRoutes(app: FastifyInstance, sessions: SessionRouteService, eventHub: SessionEventHub, prefix = ""): void {
   app.get<{ Querystring: SessionQuery }>(`${prefix}/sessions`, async (request, reply) => {
     if (request.query.cwd === undefined || request.query.cwd === "") return reply.code(400).send({ error: "cwd query parameter is required" });
@@ -335,6 +347,24 @@ export function registerSessionRoutes(app: FastifyInstance, sessions: SessionRou
       if (folder !== undefined && typeof folder !== "string") throw new Error("folder field must be a string");
       const attachments = await sessions.saveAttachments(sessionRefFromBody(request.params.sessionId, body), body["attachments"], folder);
       return { attachments };
+    } catch (error) {
+      return reply.code(mutationErrorStatus(error)).send({ error: errorMessage(error) });
+    }
+  });
+
+  app.post<{ Params: { sessionId: string }; Body: RegenerateRequestBody | undefined }>(`${prefix}/sessions/:sessionId/regenerate`, async (request, reply) => {
+    try {
+      const body = optionalRecord(request.body);
+      return await sessions.regenerate(sessionRefFromBody(request.params.sessionId, body), requireString(body, "entryId"));
+    } catch (error) {
+      return reply.code(mutationErrorStatus(error)).send({ error: errorMessage(error) });
+    }
+  });
+
+  app.patch<{ Params: { sessionId: string }; Body: EditMessageRequestBody | undefined }>(`${prefix}/sessions/:sessionId/message`, async (request, reply) => {
+    try {
+      const body = optionalRecord(request.body);
+      return await sessions.editMessage(sessionRefFromBody(request.params.sessionId, body), requireString(body, "entryId"), optionalInteger(body, "partIndex"), requireString(body, "text"));
     } catch (error) {
       return reply.code(mutationErrorStatus(error)).send({ error: errorMessage(error) });
     }
@@ -677,6 +707,13 @@ function optionalNumber(value: string | undefined): number | undefined {
   if (value === undefined || value === "") return undefined;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function optionalInteger(record: Record<string, unknown>, field: string): number | undefined {
+  const value = record[field];
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value)) throw new Error(`${field} field must be an integer`);
+  return value;
 }
 
 function errorMessage(error: unknown): string {

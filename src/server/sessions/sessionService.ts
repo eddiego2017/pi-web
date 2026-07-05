@@ -13,6 +13,8 @@ import type {
   SessionNotificationInboxSnapshot,
   SessionUnreadAcknowledgeRequest,
   SessionUnreadCatalogSnapshot,
+  SessionEditMessageResponse,
+  SessionRegenerateResponse,
 } from "../../shared/apiTypes.js";
 import type {
   ClientArchiveSessionsResponse,
@@ -75,6 +77,8 @@ export interface SessionRouteService {
   commands(ref: SessionRouteRef): Promise<ClientCommand[]>;
   prompt(ref: SessionRouteRef, text: unknown, streamingBehavior?: unknown, attachments?: unknown): Promise<void>;
   saveAttachments(ref: SessionRouteRef, attachments: unknown, folder?: string): Promise<SavedPromptAttachment[]>;
+  regenerate(ref: SessionRouteRef, assistantEntryId: string): Promise<SessionRegenerateResponse>;
+  editMessage(ref: SessionRouteRef, entryId: string, partIndex: number | undefined, text: string): Promise<SessionEditMessageResponse>;
   cleanupPreview(request: NormalizedSessionCleanupRequest): Promise<ClientSessionCleanupPreviewResponse>;
   cleanup(request: NormalizedSessionCleanupRequest): Promise<ClientSessionCleanupExecuteResponse>;
   archiveMany(refs: readonly SessionBulkMutationRef[]): Promise<SessionBulkArchiveResponse>;

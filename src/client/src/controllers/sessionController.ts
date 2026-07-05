@@ -1008,6 +1008,29 @@ export class SessionController {
     }
   }
 
+  async regenerate(message: { entryId?: string }) {
+    const session = this.getState().selectedSession;
+    if (!session || session.archived === true || message.entryId === undefined) return;
+    try {
+      await this.api.regenerate(session, message.entryId, selectedMachineId(this.getState()));
+      this.transcripts.discard(this.sessionCacheKey(session.id));
+    } catch (error) {
+      this.setState({ error: String(error) });
+    }
+  }
+
+  async editMessage(entryId: string, partIndex: number | undefined, text: string) {
+    const session = this.getState().selectedSession;
+    if (!session || session.archived === true) return;
+    try {
+      await this.api.editMessage(session, entryId, partIndex, text, selectedMachineId(this.getState()));
+      this.transcripts.discard(this.sessionCacheKey(session.id));
+      await this.refreshSelectedSession(session.id);
+    } catch (error) {
+      this.setState({ error: String(error) });
+    }
+  }
+
   refreshSelectedSession(sessionId = this.getState().selectedSession?.id): Promise<void> {
     const session = this.getState().selectedSession;
     if (sessionId === undefined || session?.id !== sessionId || session.archived === true || isClientPendingStartSessionInfo(session)) return Promise.resolve();
@@ -1454,6 +1477,16 @@ export class SessionController {
     }
     if (isHighFrequencyTranscriptEvent(event)) {
       this.queueTranscriptEvent(event);
+      return;
+    }
+    if (event.type === "session.history.refresh") {
+      this.flushPendingUpdates();
+      if (selectedSessionId !== undefined) void this.refreshMessages(selectedSessionId);
+      return;
+    }
+    if (event.type === "agent.end") {
+      this.flushPendingUpdates();
+      if (selectedSessionId !== undefined) void this.refreshMessages(selectedSessionId);
       return;
     }
 

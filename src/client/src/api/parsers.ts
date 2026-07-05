@@ -1962,6 +1962,12 @@ export function parseAccepted(value: unknown): { accepted: true } {
   return { accepted: true };
 }
 
+export function parseEdited(value: unknown): { edited: true } {
+  const record = requireRecord(value);
+  if (record["edited"] !== true) throw new Error("Expected edited response");
+  return { edited: true };
+}
+
 export function parseSavedAttachments(value: unknown): SavedPromptAttachment[] {
   const record = requireRecord(value);
   return arrayOf(parseSavedAttachment)(record["attachments"]);

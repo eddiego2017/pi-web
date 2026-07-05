@@ -57,6 +57,8 @@ import type {
   SessionUnreadAcknowledgeRequest,
   SessionUnreadCatalogSnapshot,
   SessionWarning,
+  SessionEditMessageResponse,
+  SessionRegenerateResponse,
 } from "../../shared/apiTypes.js";
 import type { SessionRouteRef, SessionRouteService } from "./sessionService.js";
 
@@ -333,6 +335,10 @@ export interface PiSessionManager {
   getEntries?(): readonly unknown[];
   getTree?(): readonly ProjectableSessionTreeNode[];
   getLeafId(): string | null;
+  getEntry?(id: string): unknown;
+  branch?(entryId: string): void;
+  resetLeaf?(): void;
+  buildSessionContext?(): { messages: unknown[] };
   getHeader?(): { parentSession?: string } | null | undefined;
   appendCustomEntry?(customType: string, data?: unknown): string;
 }
@@ -418,6 +424,7 @@ export interface PiAgentSession {
   subscribe(listener: (event: unknown) => void): () => void;
   bindExtensions(bindings: PiExtensionBindings): Promise<void>;
   compact(instructions?: string): Promise<{ summary: string; tokensBefore: number }>;
+  navigateTree?(targetId: string, options?: { summarize?: boolean }): Promise<{ editorText?: string; cancelled: boolean; aborted?: boolean }>;
   getUserMessagesForForking(): readonly { entryId: string; text: string }[];
   getSessionStats(): { sessionId: string; totalMessages: number; userMessages: number; assistantMessages: number; toolCalls: number; tokens: ClientSessionStatus["tokens"]; cost: number };
   reload(options?: { beforeSessionStart?: () => void | Promise<void> }): Promise<void>;
@@ -437,15 +444,12 @@ export interface PiAgentSession {
   setThinkingLevel(level: ClientThinkingLevel): void;
   cycleThinkingLevel(): ClientThinkingLevel | undefined;
   setSessionName(name: string): void;
-  /**
-   * Narrow re-expression of `AgentSession.agent` (an `@earendil-works/pi-agent-core`
-   * `Agent`), exposing only `streamFunction` — the resolved-auth/headers/retry "call
-   * this model" function pi's own compaction/branch-summarization code uses
-   * internally. Lets callers (e.g. session title generation) issue one-off model
-   * calls without depending on pi-ai's deprecated `/compat` provider registry or
-   * leaking the full `Agent`/`AgentSession` surface.
-   */
-  agent: { streamFunction: StreamFn };
+  /** Narrow re-expression of the current agent APIs used by PI WEB. */
+  agent: {
+    state: { messages: unknown[] };
+    continue(): Promise<void>;
+    streamFunction: StreamFn;
+  };
 }
 
 export interface PiSessionRuntime {
@@ -2013,6 +2017,17 @@ export class PiSessionService implements SessionRouteService {
     return promptPromise;
   }
 
+  private submitContinuation(session: PiAgentSession): Promise<void> {
+    this.publishActivity(session, "prompt accepted", "active");
+    const promptPromise = this.runSessionEntryMutation(session, "regenerate a response", () => session.agent.continue()).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      this.publishActivity(session, "error", "error", message);
+      this.events.publish(session.sessionId, { type: "session.error", message });
+    });
+    void promptPromise;
+    return promptPromise;
+  }
+
   private enqueuePromptDuringCompaction(session: PiAgentSession, text: string, kind: QueuedPromptKind, images: ImageContent[] = [], echoUserMessage = true): void {
     const queue = this.compactionPromptQueues.get(session.sessionId) ?? [];
     queue.push({ kind, text, ...(images.length > 0 ? { images } : {}), ...(echoUserMessage ? {} : { echoUserMessage: false }) });
@@ -2069,6 +2084,48 @@ export class PiSessionService implements SessionRouteService {
     await this.assertWritable(ref);
     const active = await this.getActive(ref);
     return this.commandService.run(active.runtime.session.sessionId, text);
+  }
+
+  async regenerate(ref: PiSessionRef, assistantEntryId: string): Promise<SessionRegenerateResponse> {
+    if (this.isTreeExclusiveSessionIdentityActive(ref.id)) throw new Error("Stop current session activity before regenerating");
+    await this.assertWritable(ref);
+    const session = await this.getOrOpen(ref);
+    const assistantEntry = session.sessionManager.getEntry?.(assistantEntryId);
+    const prompt = findPromptForAssistantRegen(session, assistantEntryId, assistantEntry);
+    await this.runTreeExclusiveOperation(
+      [{ sessionId: session.sessionId, session }],
+      "Stop current session activity before regenerating",
+      async () => {
+        this.clearCompactionPromptQueue(session.sessionId);
+        clearSessionQueue(session);
+        session.sessionManager.branch(prompt.entryId);
+        this.rebuildSessionContext(session);
+        this.publishStatus(session);
+        this.events.publish(session.sessionId, { type: "session.history.refresh" });
+        void this.submitContinuation(session);
+      },
+    );
+    return { accepted: true };
+  }
+
+  async editMessage(ref: PiSessionRef, entryId: string, partIndex: number | undefined, text: string): Promise<SessionEditMessageResponse> {
+    if (this.isTreeExclusiveSessionIdentityActive(ref.id)) throw new Error("Stop current session activity before editing messages");
+    await this.assertWritable(ref);
+    const session = await this.getOrOpen(ref);
+    const sessionId = session.sessionId;
+    await this.runTreeExclusiveOperation(
+      [{ sessionId, session }],
+      "Stop current session activity before editing messages",
+      async () => {
+        await editSessionMessageText(session, entryId, partIndex, text);
+        await this.closeActive(sessionId, DEFER_RUNTIME_NOTIFICATIONS);
+        await this.getActive(ref);
+      },
+    );
+    const reopened = await this.getOrOpen(ref);
+    this.publishActivity(reopened, "message edited", "idle");
+    this.events.publish(sessionId, { type: "session.history.refresh" });
+    return { edited: true };
   }
 
   async respondToCommand(ref: PiSessionRef, requestId: string, value: string): Promise<ClientCommandResult> {
@@ -3652,6 +3709,12 @@ export class PiSessionService implements SessionRouteService {
   private hasQueuedMessageText(session: PiAgentSession, text: string): boolean {
     return queuedMessagesFromSession(session, this.compactionQueuedMessages(session.sessionId)).some((message) => message.text === text);
   }
+
+  private rebuildSessionContext(session: PiAgentSession): void {
+    const context = session.sessionManager.buildSessionContext?.();
+    if (context === undefined || session.agent.state === undefined) return;
+    session.agent.state.messages = context.messages;
+  }
 }
 
 function previewResponseFromPlan(plan: SessionCleanupPlan): ClientSessionCleanupPreviewResponse {
@@ -4122,16 +4185,119 @@ function historyMessages(session: PiAgentSession): unknown[] {
   let thinkingLevel: string | undefined;
   for (const entry of session.sessionManager.getBranch()) {
     if (!isRecord(entry)) continue;
-    if (entry["type"] === "message") messages.push(annotateAssistantThinkingLevel(entry["message"], thinkingLevel));
+    const entryId = getString(entry, "id");
+    if (entry["type"] === "message") messages.push(withEntryId(annotateAssistantThinkingLevel(entry["message"], thinkingLevel), entryId));
     else if (entry["type"] === "thinking_level_change") {
       const level = getString(entry, "thinkingLevel");
       if (level !== undefined) thinkingLevel = level;
     }
-    else if (entry["type"] === "custom_message" && entry["display"] === true) messages.push({ role: "custom", content: entry["content"], customType: entry["customType"], details: entry["details"] });
-    else if (entry["type"] === "compaction") messages.push({ role: "system", source: "compaction", content: `Compacted history:\n\n${stringValue(entry["summary"])}` });
-    else if (entry["type"] === "branch_summary") messages.push({ role: "system", source: "branch_summary", content: `Branch summary:\n\n${stringValue(entry["summary"])}` });
+    else if (entry["type"] === "custom_message" && entry["display"] === true) messages.push({ role: "custom", content: entry["content"], customType: entry["customType"], details: entry["details"], ...(entryId === undefined ? {} : { entryId }) });
+    else if (entry["type"] === "compaction") messages.push({ role: "system", source: "compaction", content: `Compacted history:\n\n${stringValue(entry["summary"])}`, ...(entryId === undefined ? {} : { entryId }) });
+    else if (entry["type"] === "branch_summary") messages.push({ role: "system", source: "branch_summary", content: `Branch summary:\n\n${stringValue(entry["summary"])}`, ...(entryId === undefined ? {} : { entryId }) });
   }
   return messages;
+}
+
+function withEntryId(message: unknown, entryId: string | undefined): unknown {
+  if (entryId === undefined || !isRecord(message)) return message;
+  return { ...message, entryId };
+}
+
+function findPromptForAssistantRegen(session: PiAgentSession, assistantEntryId: string, assistantEntry: unknown): { entryId: string; parentId: string | null; text: string } {
+  if (!isAssistantMessageEntry(assistantEntry)) throw new Error("Can only regenerate an assistant message");
+  const branch = session.sessionManager.getBranch();
+  const assistantIndex = branch.findIndex((entry) => isRecord(entry) && entry["id"] === assistantEntryId);
+  if (assistantIndex < 0) throw new Error("Assistant message is not on the current branch");
+  const lastAssistant = [...branch].reverse().find(isAssistantMessageEntry);
+  if (!isRecord(lastAssistant) || lastAssistant["id"] !== assistantEntryId) throw new Error("Can only regenerate the last assistant message");
+  for (let index = assistantIndex - 1; index >= 0; index -= 1) {
+    const entry = branch[index];
+    if (!isUserMessageEntry(entry)) continue;
+    const id = getString(entry, "id");
+    if (id === undefined || id === "") break;
+    const parentId = entry["parentId"];
+    const text = extractPromptTextFromContent(getProperty(entry["message"], "content"));
+    if (text === "") throw new Error("Cannot regenerate: last user prompt has no text");
+    return { entryId: id, parentId: typeof parentId === "string" ? parentId : null, text };
+  }
+  throw new Error("Cannot regenerate: no preceding user message found");
+}
+
+async function editSessionMessageText(session: PiAgentSession, entryId: string, partIndex: number | undefined, text: string): Promise<void> {
+  const sessionFile = session.sessionFile;
+  if (sessionFile === undefined || sessionFile === "") throw new Error("Session is not persisted");
+  const content = await readFile(sessionFile, "utf8");
+  const hasTrailingNewline = content.endsWith("\n");
+  const lines = content.split("\n");
+  if (hasTrailingNewline) lines.pop();
+  let editedLine: string | undefined;
+  const nextLines = lines.map((line) => {
+    if (line.trim() === "") return line;
+    const parsed: unknown = JSON.parse(line);
+    if (!isRecord(parsed) || parsed["id"] !== entryId) return line;
+    if (parsed["type"] !== "message" || !isRecord(parsed["message"])) throw new Error("Entry is not an editable message");
+    const message = parsed["message"];
+    const role = message["role"];
+    if (role !== "user" && role !== "assistant") throw new Error("Only user and assistant messages can be edited");
+    const contentValue = message["content"];
+    message["content"] = role === "assistant" ? editAssistantContent(contentValue, partIndex, text) : editUserContent(contentValue, text);
+    editedLine = JSON.stringify(parsed);
+    return editedLine;
+  });
+  if (editedLine === undefined) throw new Error(`Entry ${entryId} not found`);
+  await writeFile(sessionFile, `${nextLines.join("\n")}${hasTrailingNewline ? "\n" : ""}`, "utf8");
+}
+
+function editUserContent(content: unknown, text: string): unknown {
+  if (typeof content === "string") return text;
+  if (!Array.isArray(content)) return text;
+  const next: unknown[] = [];
+  let inserted = false;
+  for (const part of content) {
+    if (isRecord(part) && part["type"] === "text") {
+      if (!inserted && text !== "") next.push({ type: "text", text });
+      inserted = true;
+      continue;
+    }
+    next.push(part);
+  }
+  if (!inserted && text !== "") next.unshift({ type: "text", text });
+  return next;
+}
+
+function editAssistantContent(content: unknown, partIndex: number | undefined, text: string): unknown {
+  if (typeof content === "string") {
+    if (partIndex !== undefined && partIndex !== 0) throw new Error("Text part not found");
+    return text;
+  }
+  if (!Array.isArray(content)) throw new Error("Assistant message has no editable text part");
+  const parts: unknown[] = content;
+  if (partIndex === undefined || !Number.isInteger(partIndex) || partIndex < 0 || partIndex >= parts.length) throw new Error("partIndex must identify an assistant text part");
+  const part = parts[partIndex];
+  if (!isRecord(part) || part["type"] !== "text") throw new Error("partIndex must identify an assistant text part");
+  const next = [...parts];
+  next[partIndex] = { ...part, text };
+  return next;
+}
+
+function isUserMessageEntry(entry: unknown): entry is Record<string, unknown> {
+  return isMessageEntryWithRole(entry, "user");
+}
+
+function isAssistantMessageEntry(entry: unknown): entry is Record<string, unknown> {
+  return isMessageEntryWithRole(entry, "assistant");
+}
+
+function isMessageEntryWithRole(entry: unknown, role: "user" | "assistant"): entry is Record<string, unknown> {
+  if (!isRecord(entry) || entry["type"] !== "message") return false;
+  const message = entry["message"];
+  return isRecord(message) && message["role"] === role;
+}
+
+function extractPromptTextFromContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((part) => isRecord(part) && part["type"] === "text" && typeof part["text"] === "string" ? part["text"] : "").join("");
 }
 
 /** custom entry type used to persist parent -> child subsession links outside LLM context. */

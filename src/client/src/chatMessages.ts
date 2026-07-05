@@ -12,7 +12,9 @@ export function textMessage(role: ChatLine["role"], text: string): ChatLine {
 
 export function withMessageMeta(line: ChatLine, rawMessage: unknown): ChatLine {
   const meta = normalizeMeta(rawMessage);
-  return meta === undefined ? line : { ...line, meta };
+  const entryId = normalizeEntryId(rawMessage);
+  if (meta === undefined && entryId === undefined) return line;
+  return { ...line, ...(entryId === undefined ? {} : { entryId }), ...(meta === undefined ? {} : { meta }) };
 }
 
 export function appendText(messages: ChatLine[], role: ChatLine["role"], text: string): ChatLine[] {
@@ -106,6 +108,11 @@ function normalizeSource(message: unknown): ChatLine["source"] | undefined {
   return undefined;
 }
 
+function normalizeEntryId(message: unknown): string | undefined {
+  const entryId = getString(message, "entryId");
+  return entryId === "" ? undefined : entryId;
+}
+
 function normalizeMeta(message: unknown): ChatLine["meta"] | undefined {
   const timestamp = normalizeTimestamp(getProperty(message, "timestamp"));
   const model = normalizeModel(message);
@@ -164,14 +171,16 @@ function normalizeContent(content: unknown, message: unknown): ChatPart[] {
   if (askUserRecord !== undefined) return [askUserRecord];
   if (typeof content === "string") return content !== "" ? [{ type: "text", text: content }] : [];
   if (!Array.isArray(content)) return objectFallback(content);
+  const role = getString(message, "role");
+  const hasEntryId = normalizeEntryId(message) !== undefined;
 
-  return content.flatMap((part): ChatPart[] => {
+  return content.flatMap((part, partIndex): ChatPart[] => {
     const type = getString(part, "type");
     const text = getString(part, "text");
-    if (type === "text") return text !== undefined && text !== "" ? [{ type: "text", text }] : [];
+    if (type === "text") return text !== undefined && text !== "" ? [{ type: "text", text, ...(role === "assistant" && hasEntryId ? { partIndex } : {}) }] : [];
     if (type === "thinking") {
       const thinking = getString(part, "thinking") ?? text;
-      return thinking !== undefined && thinking !== "" ? [{ type: "thinking", text: thinking }] : [];
+      return thinking !== undefined && thinking !== "" ? [{ type: "thinking", text: thinking, ...(role === "assistant" && hasEntryId ? { partIndex } : {}) }] : [];
     }
     if (type === "toolCall") {
       const toolName = getString(part, "name") ?? "tool";
@@ -244,7 +253,7 @@ function coalesceToolExecutions(lines: ChatLine[]): ChatLine[] {
 
   for (const line of lines) {
     let passthroughParts: ChatPart[] = [];
-    const metadata = { ...(line.source === undefined ? {} : { source: line.source }), ...(line.meta === undefined ? {} : { meta: line.meta }) };
+    const metadata = { ...(line.entryId === undefined ? {} : { entryId: line.entryId }), ...(line.source === undefined ? {} : { source: line.source }), ...(line.meta === undefined ? {} : { meta: line.meta }) };
     const flushPassthrough = () => {
       if (passthroughParts.length === 0) return;
       result.push({ role: line.role, parts: passthroughParts, ...metadata });
