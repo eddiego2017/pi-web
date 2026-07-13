@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { Machine } from "../../api";
-import { shouldShowMachineContext } from "./AppContextBar";
+import { contextBarActionOrder, shouldShowMachineContext } from "./AppContextBar";
+
+describe("AppContextBar", () => {
+  it("places the dedicated open-session switch before command and reload actions", () => {
+    expect(contextBarActionOrder({ sessions: true, actions: true, refresh: true })).toEqual(["sessions", "actions", "refresh"]);
+    expect(contextBarActionOrder({ sessions: true, actions: true, refresh: false })).toEqual(["sessions", "actions"]);
+  });
+});
 
 describe("shouldShowMachineContext", () => {
   it("hides the machine crumb when there is no machine choice", () => {
