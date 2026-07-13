@@ -874,6 +874,7 @@ export class PiWebApp extends LitElement {
     this.rememberSelectedTerminal(terminalId);
     this.setState({ selectedTerminalId: terminalId });
     this.rememberCurrentMachineNavigation();
+    this.rememberCurrentOpenSessionTab();
     this.writeSelectedTerminalToUrl(terminalId, options);
   }
 
