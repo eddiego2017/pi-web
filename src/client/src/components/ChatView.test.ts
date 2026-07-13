@@ -8,6 +8,7 @@ import {
 } from "../sessionNotifications";
 import type { ChatLine } from "./shared";
 import {
+  assistantEntryLineIndex,
   ChatView,
   chatEventAnchorKey,
   chatGroupAnchorKey,
@@ -18,6 +19,7 @@ import {
   chatQueuedMessageSections,
   chatQueuedSectionShowsClearAction,
   chatSessionWarningRows,
+  isLatestAssistantChatLine,
 } from "./ChatView";
 import { templateEventHandlerAfterMarker, templateEventHandlerNearMarker } from "../templateInspection.testSupport";
 
@@ -518,3 +520,30 @@ function queuedStatus(queuedMessages: QueuedSessionMessage[]): SessionStatus {
     cost: 0,
   };
 }
+
+const userLine = (entryId: string, text = "prompt"): ChatLine => ({ role: "user", entryId, parts: [{ type: "text", text }] });
+const assistantLine = (entryId: string, text = "answer"): ChatLine => ({ role: "assistant", entryId, parts: [{ type: "text", text }] });
+
+describe("isLatestAssistantChatLine", () => {
+  it("recognizes the visible text slice of the latest assistant message", () => {
+    const originalLatest = assistantLine("a1", "shown");
+    const visibleLatest = { ...originalLatest, parts: originalLatest.parts.slice() };
+    expect(isLatestAssistantChatLine(visibleLatest, [userLine("u1"), originalLatest])).toBe(true);
+  });
+
+  it("rejects earlier assistant messages and entries without assistant ids", () => {
+    const earlier = assistantLine("a1", "old");
+    expect(isLatestAssistantChatLine(earlier, [userLine("u1"), earlier, userLine("u2"), assistantLine("a2", "new")])).toBe(false);
+    expect(isLatestAssistantChatLine({ role: "assistant", parts: [{ type: "text", text: "streaming" }] }, [assistantLine("a1")])).toBe(false);
+    expect(isLatestAssistantChatLine(userLine("u1"), [assistantLine("a1")])).toBe(false);
+  });
+});
+
+describe("assistantEntryLineIndex", () => {
+  it("resolves grouped visible slices and prefers direct object identity", () => {
+    const source = assistantLine("a1", "shown");
+    const visibleSlice = { ...source, parts: source.parts.slice() };
+    expect(assistantEntryLineIndex(visibleSlice, [userLine("u1"), source])).toBe(1);
+    expect(assistantEntryLineIndex(source, [source, { ...source }])).toBe(0);
+  });
+});

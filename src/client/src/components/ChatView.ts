@@ -183,6 +183,30 @@ function chatMessageModelLabel(message: ChatLine): string | undefined {
   return model.provider !== undefined && model.provider !== "" ? `${model.provider}/${id}` : id;
 }
 
+export function isLatestAssistantChatLine(message: ChatLine, messages: readonly ChatLine[]): boolean {
+  if (message.role !== "assistant" || message.entryId === undefined) return false;
+  return latestAssistantEntryId(messages) === message.entryId;
+}
+
+export function assistantEntryLineIndex(message: ChatLine, messages: readonly ChatLine[]): number {
+  const directIndex = messages.indexOf(message);
+  if (directIndex >= 0) return directIndex;
+  if (message.role !== "assistant" || message.entryId === undefined) return -1;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const candidate = messages[index];
+    if (candidate?.role === "assistant" && candidate.entryId === message.entryId) return index;
+  }
+  return -1;
+}
+
+function latestAssistantEntryId(messages: readonly ChatLine[]): string | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message?.role === "assistant") return message.entryId;
+  }
+  return undefined;
+}
+
 @customElement("chat-view")
 export class ChatView extends LitElement {
   @property({ attribute: false }) messages: ChatLine[] = [];
@@ -955,15 +979,7 @@ export class ChatView extends LitElement {
   }
 
   private isRegenerableMessage(message: ChatLine): boolean {
-    return message.role === "assistant" && message.entryId !== undefined && this.lastAssistantMessage() === message && this.onRegenerate !== undefined;
-  }
-
-  private lastAssistantMessage(): ChatLine | undefined {
-    for (let index = this.messages.length - 1; index >= 0; index -= 1) {
-      const message = this.messages[index];
-      if (message?.role === "assistant") return message;
-    }
-    return undefined;
+    return this.onRegenerate !== undefined && isLatestAssistantChatLine(message, this.messages);
   }
 
   private editableTextParts(message: ChatLine): { part: Extract<ChatPart, { type: "text" }>; partIndex: number }[] {
@@ -1017,7 +1033,7 @@ export class ChatView extends LitElement {
   }
 
   private lastTurnHasToolEffects(assistantMessage: ChatLine): boolean {
-    const assistantIndex = this.messages.indexOf(assistantMessage);
+    const assistantIndex = assistantEntryLineIndex(assistantMessage, this.messages);
     if (assistantIndex < 0) return false;
     let userIndex = -1;
     for (let index = assistantIndex - 1; index >= 0; index -= 1) {
