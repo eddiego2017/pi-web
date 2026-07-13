@@ -176,10 +176,11 @@ export function sessionInfoPatch(session: SessionInfo): Pick<Partial<OpenSession
 
 export function navigationForOpenSessionTab(tab: OpenSessionTab, currentView: AppState["mainView"], desktopSideBySide: boolean): MachineNavigationSnapshot {
   if (desktopSideBySide) return cloneNavigation(tab.navigation);
+  const targetView = currentView === "navigation" ? "chat" : currentView;
   return {
     ...cloneNavigation(tab.navigation),
-    view: currentView,
-    tool: currentView === "navigation" || currentView === "chat" ? tab.navigation.tool : currentView,
+    view: targetView,
+    tool: targetView === "chat" ? tab.navigation.tool : targetView,
   };
 }
 

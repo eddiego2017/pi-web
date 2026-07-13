@@ -88,6 +88,7 @@ describe("open session tab presentation", () => {
     expect(navigationForOpenSessionTab(candidate, "chat", true)).toMatchObject({ tool: "core:workspace.files", view: "core:workspace.files" });
     expect(navigationForOpenSessionTab(candidate, "core:workspace.git", false)).toMatchObject({ tool: "core:workspace.git", view: "core:workspace.git" });
     expect(navigationForOpenSessionTab(candidate, "chat", false)).toMatchObject({ tool: "core:workspace.files", view: "chat" });
+    expect(navigationForOpenSessionTab(candidate, "navigation", false)).toMatchObject({ tool: "core:workspace.files", view: "chat" });
   });
 });
 
