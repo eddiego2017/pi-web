@@ -1397,10 +1397,12 @@ export class PiWebApp extends LitElement {
     if (this.appShell.isMobileNavigationLayout) this.selectMainView("chat");
   }
 
-  private showAllSessionsInSidebar(): void {
+  private closeAllOpenSessionTabs(): void {
+    this.openSessionTabs = this.openSessionTabStore.closeAll();
     this.openSessionsDialogOpen = false;
-    this.openNavigationSection("sessions");
-    if (!this.appShell.isMobileNavigationLayout) void this.focusNavigationSection("sessions");
+    this.sessions.deselectSession({ updateUrl: false });
+    if (this.appShell.isMobileNavigationLayout) this.openNavigationSection("sessions");
+    this.updateUrl({ replace: true });
   }
 
   private async focusNavigationTarget(target: NavigationFocusTarget): Promise<void> {
@@ -2230,7 +2232,7 @@ export class PiWebApp extends LitElement {
         .onSelect=${(tab: OpenSessionTab) => { void this.selectOpenSessionTab(tab); }}
         .onCloseTab=${(tab: OpenSessionTab) => { void this.closeOpenSessionTab(tab); }}
         .onStart=${() => { void this.startSessionFromTabs(); }}
-        .onViewAll=${() => { this.showAllSessionsInSidebar(); }}
+        .onCloseAll=${() => { this.closeAllOpenSessionTabs(); }}
         .onCancel=${() => { this.openSessionsDialogOpen = false; }}
       ></open-sessions-dialog>
     `;

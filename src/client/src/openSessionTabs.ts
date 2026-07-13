@@ -84,6 +84,12 @@ export class OpenSessionTabStore {
     };
   }
 
+  closeAll(): OpenSessionTab[] {
+    this.tabs = [];
+    this.save();
+    return this.list();
+  }
+
   retainMachines(machineIds: ReadonlySet<string>): OpenSessionTab[] {
     const tabs = this.tabs.filter((tab) => machineIds.has(tab.machineId));
     if (tabs.length === this.tabs.length) return this.list();

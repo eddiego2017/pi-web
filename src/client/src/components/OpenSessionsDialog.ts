@@ -15,7 +15,7 @@ export class OpenSessionsDialog extends LitElement {
   @property({ attribute: false }) onSelect?: (tab: OpenSessionTab) => void;
   @property({ attribute: false }) onCloseTab?: (tab: OpenSessionTab) => void;
   @property({ attribute: false }) onStart?: () => void;
-  @property({ attribute: false }) onViewAll?: () => void;
+  @property({ attribute: false }) onCloseAll?: () => void;
   @property({ attribute: false }) onCancel?: () => void;
 
   override connectedCallback(): void {
@@ -64,7 +64,7 @@ export class OpenSessionsDialog extends LitElement {
               `;
             })}
           </div>
-          <footer><button @click=${() => { this.onViewAll?.(); }}>View all sessions in Sidebar</button></footer>
+          <footer><button class="close-all" ?disabled=${this.tabs.length === 0} @click=${() => { this.onCloseAll?.(); }}>Close all tabs</button></footer>
         </section>
       </div>
     `;
@@ -107,6 +107,8 @@ export class OpenSessionsDialog extends LitElement {
     .empty strong { color: var(--pi-text); }
     footer { flex: 0 0 auto; padding: 10px 12px; border-top: 1px solid var(--pi-border); }
     footer button { width: 100%; }
+    footer .close-all { color: var(--pi-muted); }
+    footer .close-all:hover, footer .close-all:focus-visible { color: var(--pi-text); }
     @media (max-width: 760px) {
       .backdrop { place-items: end stretch; padding: 0; }
       section { width: 100%; max-height: min(78dvh, 680px); border-right: 0; border-bottom: 0; border-left: 0; border-radius: 16px 16px 0 0; padding-bottom: var(--pi-app-safe-area-bottom, env(safe-area-inset-bottom)); }

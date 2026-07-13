@@ -41,6 +41,16 @@ describe("OpenSessionTabStore", () => {
     expect(store.close("local:one").nextTab).toBeUndefined();
   });
 
+  it("closes all tabs without affecting session data", () => {
+    const storage = memoryStorage();
+    const store = new OpenSessionTabStore(storage);
+    store.open(tab("one"));
+    store.open(tab("two"));
+
+    expect(store.closeAll()).toEqual([]);
+    expect(new OpenSessionTabStore(storage).list()).toEqual([]);
+  });
+
   it("retains tabs only for machines that still exist", () => {
     const store = new OpenSessionTabStore(memoryStorage());
     store.open(tab("local-session"));
