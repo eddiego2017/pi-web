@@ -456,7 +456,7 @@ export const chatStyles = css`
   .editable-part:hover .inline-edit-button, .editable-part:focus-within .inline-edit-button { opacity: 1; }
   .inline-edit-button:hover, .inline-edit-button:focus { color: var(--pi-text); border-color: var(--pi-accent); }
   .edit-shell { display: grid; gap: 8px; }
-  .inline-editor { box-sizing: border-box; width: 100%; min-height: 90px; resize: vertical; border: 1px solid var(--pi-border); border-radius: 8px; background: var(--pi-bg); color: var(--pi-text); padding: 8px; font: var(--pi-control-font-size, 14px)/1.4 var(--pi-control-font-family, system-ui, sans-serif); }
+  .inline-editor { box-sizing: border-box; width: 100%; min-height: 90px; max-height: min(58vh, 720px); resize: vertical; border: 1px solid var(--pi-border); border-radius: 8px; background: var(--pi-bg); color: var(--pi-text); padding: 8px; font: var(--pi-control-font-size, 14px)/1.4 var(--pi-control-font-family, system-ui, sans-serif); field-sizing: content; }
   .inline-editor:focus { outline: 2px solid var(--pi-accent); outline-offset: 1px; }
   .edit-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .edit-actions button { padding: 5px 9px; }

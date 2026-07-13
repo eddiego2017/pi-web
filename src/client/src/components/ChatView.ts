@@ -1150,6 +1150,7 @@ export class ChatView extends LitElement {
   }
 
   private renderTextPart(part: Extract<ChatPart, { type: "text" }>, message: ChatLine | undefined, fallbackPartIndex: number | undefined) {
+    const editorRows = this.editorRowsForText(part.text);
     if (message === undefined) return html`<formatted-text class="part" .text=${part.text}></formatted-text>`;
     const normalizedPartIndex = part.partIndex ?? fallbackPartIndex;
     const partWithIndex: Extract<ChatPart, { type: "text" }> = normalizedPartIndex === undefined ? part : { ...part, partIndex: normalizedPartIndex };
@@ -1165,7 +1166,7 @@ export class ChatView extends LitElement {
     const saving = this.savingEditKey === editKey;
     return html`
       <div class="part edit-shell">
-        <textarea class="inline-editor" .value=${this.editingText} ?disabled=${saving} @input=${(event: InputEvent) => { this.updateEditingText(event); }} @keydown=${(event: KeyboardEvent) => { this.onEditKeydown(event, message, partWithIndex); }}></textarea>
+        <textarea class="inline-editor" rows=${String(editorRows)} .value=${this.editingText} ?disabled=${saving} @input=${(event: InputEvent) => { this.updateEditingText(event); }} @keydown=${(event: KeyboardEvent) => { this.onEditKeydown(event, message, partWithIndex); }}></textarea>
         <div class="edit-actions">
           <button type="button" ?disabled=${saving || this.hasActiveWork()} @click=${() => { void this.saveEdit(message, partWithIndex); }}>Save</button>
           <button type="button" ?disabled=${saving} @click=${() => { this.cancelEdit(); }}>Cancel</button>
@@ -1177,6 +1178,12 @@ export class ChatView extends LitElement {
 
   private isEditableTextPart(message: ChatLine, part: Extract<ChatPart, { type: "text" }>): boolean {
     return this.isEditableMessage(message) && (message.role === "user" || part.partIndex !== undefined);
+  }
+
+  private editorRowsForText(text: string): number {
+    const explicitLines = text.split("\n").length;
+    const softWrappedLines = Math.ceil(text.length / 80);
+    return clampNumber(Math.max(explicitLines, softWrappedLines), 4, 24);
   }
 
   private updateEditingText(event: InputEvent): void {

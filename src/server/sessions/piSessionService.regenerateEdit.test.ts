@@ -23,6 +23,7 @@ describe("PiSessionService regenerate and edit", () => {
     });
     const fake = fakeRuntime("regen-session", { sessionManager: manager });
     const service = new PiSessionService(hub, {
+      agentDir: "/tmp/pi-web-test-agent",
       createAgentRuntime: runtimeCreator(fake.runtime),
       sessionManager: sessionGateway([sessionRecord("regen-session")]),
       heartbeatIntervalMs: 60_000,
@@ -63,6 +64,7 @@ describe("PiSessionService regenerate and edit", () => {
         return options.sessionManager === firstManager ? first.runtime : reopened.runtime;
       };
       const service = new PiSessionService(hub, {
+        agentDir: "/tmp/pi-web-test-agent",
         createAgentRuntime,
         sessionManager: { create: () => fakeSessionManager(), list: () => Promise.resolve([sessionRecord("edit-session")]), open },
         heartbeatIntervalMs: 60_000,
