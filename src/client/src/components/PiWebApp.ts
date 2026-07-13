@@ -17,7 +17,7 @@ import { SessionController } from "../controllers/sessionController";
 import { SessionNotificationController } from "../controllers/sessionNotificationController";
 import { WorkspaceController } from "../controllers/workspaceController";
 import { emptyMachineNavigationSnapshot, machineNavigationSnapshotFromState, routeFromMachineNavigationSnapshot, SessionStorageMachineNavigationMemory, type MachineNavigationSnapshot, type WorkspaceRouteSurface } from "../controllers/machineNavigationMemory";
-import { navigationForOpenSessionTab, OpenSessionTabStore, openSessionTabFromState, sessionInfoPatch, type OpenSessionTab } from "../openSessionTabs";
+import { navigationForOpenSessionTab, OpenSessionTabStore, openSessionTabFromState, sessionInfoPatch, SESSION_TABS_STORAGE_KEY, type OpenSessionTab } from "../openSessionTabs";
 import { SessionStorageSessionSelectionMemory } from "../controllers/sessionSelection";
 import { SessionStorageTerminalSelectionMemory } from "../controllers/terminalSelection";
 import { SessionStorageWorkspaceSelectionMemory } from "../controllers/workspaceSelection";
@@ -149,6 +149,8 @@ export class PiWebApp extends LitElement {
         if (selectedMachineId(this.state) !== machineId || this.state.selectedSession?.id !== sessionId) return;
         this.promptEditor?.replaceText(text);
       },
+      onSessionsDeleted: (machineId, sessionIds) => { this.removeDeletedSessionTabs(machineId, sessionIds); },
+      onWorkspaceSessionsLoaded: (machineId, workspaceId, sessions) => { this.reconcileWorkspaceSessionTabs(machineId, workspaceId, sessions); },
     },
   );
   private readonly projectActivityOwnership = new ProjectActivityOwnershipCoordinator(
@@ -177,12 +179,16 @@ export class PiWebApp extends LitElement {
     () => { this.updateUrl(); },
     this.sessions,
     new SessionStorageWorkspaceSelectionMemory(),
+    { onWorkspaceSessionsLoaded: (machineId, workspaceId, sessions) => { this.reconcileWorkspaceSessionTabs(machineId, workspaceId, sessions); } },
   );
   private readonly projects = new ProjectController(
     () => this.state,
     (patch) => { this.setState(patch); },
     this.workspaces,
-    { onProjectsApplied: (machineId) => { void this.projectActivityOwnership.handleProjectsApplied(machineId); } },
+    {
+      onProjectsApplied: (machineId) => { void this.projectActivityOwnership.handleProjectsApplied(machineId); },
+      onProjectClosed: (machineId, projectId) => { this.removeProjectSessionTabs(machineId, projectId); },
+    },
   );
   private readonly machines = new MachineController(
     () => this.state,
@@ -262,6 +268,10 @@ export class PiWebApp extends LitElement {
   };
   private readonly onSystemLightThemeChange = () => {
     if (this.themePreference.auto) this.applyPreferredTheme(false);
+  };
+  private readonly onSessionTabsStorage = (event: StorageEvent) => {
+    if (event.key !== null && event.key !== SESSION_TABS_STORAGE_KEY) return;
+    void this.applyExternalSessionTabsChange();
   };
   private get routeRestoreInProgress(): boolean {
     return this.routeRestoreDepth > 0;
@@ -362,6 +372,7 @@ export class PiWebApp extends LitElement {
     window.addEventListener("pageshow", this.onPageShow);
     this.browserResume.connect();
     window.addEventListener("keydown", this.onKeyDown, GLOBAL_SHORTCUT_LISTENER_OPTIONS);
+    window.addEventListener("storage", this.onSessionTabsStorage);
     this.systemLightThemeMedia?.addEventListener("change", this.onSystemLightThemeChange);
     this.applyPreferredTheme(false);
     this.connectRealtime();
@@ -382,6 +393,7 @@ export class PiWebApp extends LitElement {
     window.removeEventListener("pageshow", this.onPageShow);
     this.browserResume.disconnect();
     window.removeEventListener("keydown", this.onKeyDown, GLOBAL_SHORTCUT_LISTENER_OPTIONS);
+    window.removeEventListener("storage", this.onSessionTabsStorage);
     this.systemLightThemeMedia?.removeEventListener("change", this.onSystemLightThemeChange);
     this.keyboard.reset();
     this.auth.dispose();
@@ -1361,15 +1373,64 @@ export class PiWebApp extends LitElement {
       return;
     }
     if (options.rememberCurrent !== false) this.rememberCurrentOpenSessionTab();
+    const previousIndex = this.openSessionTabs.findIndex((candidate) => candidate.key === tab.key);
     this.openSessionsDialogOpen = false;
     const navigation = navigationForOpenSessionTab(tab);
     await this.withChatScrollTransition(() => this.restoreRouteFor(routeFromMachineNavigationSnapshot(navigation), false, navigation.surface, "chat"));
     if (this.activeOpenSessionTabKey() !== tab.key) {
-      this.setState({ error: `Could not open session “${tab.sessionName ?? (tab.firstMessage || tab.sessionId.slice(0, 8))}”. It may no longer be available.` });
+      await this.handleUnavailableOpenSessionTab(tab, previousIndex);
       return;
     }
     this.rememberCurrentOpenSessionTab();
     this.updateUrl();
+  }
+
+  private async handleUnavailableOpenSessionTab(tab: OpenSessionTab, previousIndex: number): Promise<void> {
+    const tabs = this.openSessionTabStore.reload();
+    this.openSessionTabs = tabs;
+    const label = tab.sessionName ?? (tab.firstMessage || tab.sessionId.slice(0, 8));
+    if (tabs.some((candidate) => candidate.key === tab.key)) {
+      this.setState({ error: `Could not open session “${label}”. It may no longer be available.` });
+      return;
+    }
+
+    const nextTab = tabs[Math.max(0, previousIndex)] ?? tabs[Math.max(0, previousIndex - 1)];
+    if (nextTab !== undefined) await this.selectOpenSessionTab(nextTab, { rememberCurrent: false });
+    else {
+      this.sessions.deselectSession({ updateUrl: false });
+      if (this.appShell.isMobileNavigationLayout) this.openNavigationSection("sessions");
+      this.updateUrl({ replace: true });
+    }
+    this.setState({ error: `Session “${label}” no longer exists, so its tab was closed.` });
+  }
+
+  private async applyExternalSessionTabsChange(): Promise<void> {
+    const previousTabs = this.openSessionTabs;
+    const activeKey = this.activeOpenSessionTabKey();
+    const previousIndex = previousTabs.findIndex((tab) => tab.key === activeKey);
+    const tabs = this.openSessionTabStore.reload();
+    this.openSessionTabs = tabs;
+    if (activeKey === "" || previousIndex < 0 || tabs.some((tab) => tab.key === activeKey)) return;
+
+    const nextTab = tabs[previousIndex] ?? tabs[previousIndex - 1];
+    if (nextTab !== undefined) await this.selectOpenSessionTab(nextTab, { rememberCurrent: false });
+    else {
+      this.sessions.deselectSession({ updateUrl: false });
+      if (this.appShell.isMobileNavigationLayout) this.openNavigationSection("sessions");
+      this.updateUrl({ replace: true });
+    }
+  }
+
+  private reconcileWorkspaceSessionTabs(machineId: string, workspaceId: string, sessions: readonly SessionInfo[]): void {
+    this.openSessionTabs = this.openSessionTabStore.reconcileWorkspaceSessions(machineId, workspaceId, sessions);
+  }
+
+  private removeDeletedSessionTabs(machineId: string, sessionIds: readonly string[]): void {
+    this.openSessionTabs = this.openSessionTabStore.removeSessions(machineId, new Set(sessionIds));
+  }
+
+  private removeProjectSessionTabs(machineId: string, projectId: string): void {
+    this.openSessionTabs = this.openSessionTabStore.removeProject(machineId, projectId);
   }
 
   private async closeOpenSessionTab(tab: OpenSessionTab): Promise<void> {
@@ -1924,6 +1985,7 @@ export class PiWebApp extends LitElement {
     this.handledWorkspaceDeletionRunIds.add(runKey);
 
     if (run.status === "succeeded") {
+      this.openSessionTabs = this.openSessionTabStore.removeWorkspace(machineId, workspaceId);
       await this.workspaces.refreshAfterWorkspaceDeleted(run.projectId, workspaceId);
       if (selectedMachineId(this.state) !== machineId) return;
       this.setState({ workspaceDeletionRuns: omitWorkspaceDeletionRun(this.state.workspaceDeletionRuns, workspaceId) });

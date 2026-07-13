@@ -135,6 +135,7 @@ describe("SessionController archive and cleanup", () => {
     const archivedSession = { ...oldSession, archived: true, archivedAt: "later" };
     const nextSession = { ...oldSession, id: "next-session", path: "/tmp/next-session.jsonl" };
     const deleteCalls: { ids: string[]; machineId: string }[] = [];
+    const notifiedDeletedIds: string[][] = [];
     let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, selectedSession: archivedSession, sessions: [archivedSession, nextSession] };
     const api: typeof defaultApi = {
       ...defaultApi,
@@ -150,12 +151,13 @@ describe("SessionController archive and cleanup", () => {
       (patch) => { state = { ...state, ...patch }; },
       () => undefined,
       new InMemorySessionSelectionMemory(),
-      { api, socket: new FakeSocket() },
+      { api, socket: new FakeSocket(), onSessionsDeleted: (_machineId, sessionIds) => { notifiedDeletedIds.push([...sessionIds]); } },
     );
 
     await controller.deleteArchivedSessions([archivedSession]);
 
     expect(deleteCalls).toEqual([{ ids: [archivedSession.id], machineId: "local" }]);
+    expect(notifiedDeletedIds).toEqual([[archivedSession.id]]);
     expect(state.sessions.map((session) => session.id)).toEqual([nextSession.id]);
     expect(state.selectedSession?.id).toBe(nextSession.id);
   });
@@ -200,6 +202,8 @@ describe("SessionController archive and cleanup", () => {
     const nextSession = { ...oldSession, id: "next-session", path: "/tmp/next-session.jsonl" };
     const refreshedArchived = { ...oldSession, archived: true, archivedAt };
     const sessionsCalls: { cwd: string; machineId: string }[] = [];
+    const deletedNotifications: string[][] = [];
+    const loadedNotifications: { workspaceId: string; sessionIds: string[] }[] = [];
     let state: AppState = {
       ...initialAppState(),
       selectedWorkspace: workspace,
@@ -222,7 +226,12 @@ describe("SessionController archive and cleanup", () => {
       (patch) => { state = { ...state, ...patch }; },
       () => undefined,
       new InMemorySessionSelectionMemory(),
-      { api, socket: new FakeSocket() },
+      {
+        api,
+        socket: new FakeSocket(),
+        onSessionsDeleted: (_machineId, sessionIds) => { deletedNotifications.push([...sessionIds]); },
+        onWorkspaceSessionsLoaded: (_machineId, workspaceId, sessions) => { loadedNotifications.push({ workspaceId, sessionIds: sessions.map((session) => session.id) }); },
+      },
     );
 
     await controller.applySessionCleanupResult({
@@ -235,6 +244,8 @@ describe("SessionController archive and cleanup", () => {
     });
 
     expect(sessionsCalls).toEqual([{ cwd: workspace.path, machineId: "local" }]);
+    expect(deletedNotifications).toEqual([[deletedArchived.id]]);
+    expect(loadedNotifications).toEqual([{ workspaceId: workspace.id, sessionIds: [oldSession.id, nextSession.id] }]);
     expect(state.sessions.map((session) => session.id)).toEqual([oldSession.id, nextSession.id]);
     expect(state.sessions[0]).toMatchObject({ id: oldSession.id, archived: true, archivedAt });
     expect(state.selectedSession?.id).toBe(nextSession.id);

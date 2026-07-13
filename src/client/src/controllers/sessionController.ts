@@ -55,6 +55,8 @@ export interface SessionControllerDependencies {
   notifications?: SessionNotificationSessionBridge;
   replacePromptEditorText?: (replacement: PromptEditorTextReplacement) => void | Promise<void>;
   onSelectedSessionReady?: (selection: SelectedSessionReady) => void;
+  onSessionsDeleted?: (machineId: string, sessionIds: readonly string[]) => void;
+  onWorkspaceSessionsLoaded?: (machineId: string, workspaceId: string, sessions: readonly SessionInfo[]) => void;
 }
 
 interface BulkSessionMutationResult {
@@ -107,6 +109,8 @@ export class SessionController {
   private readonly notifications: SessionNotificationSessionBridge | undefined;
   private readonly replacePromptEditorText: SessionControllerDependencies["replacePromptEditorText"];
   private readonly onSelectedSessionReady: SessionControllerDependencies["onSelectedSessionReady"];
+  private readonly onSessionsDeleted: NonNullable<SessionControllerDependencies["onSessionsDeleted"]>;
+  private readonly onWorkspaceSessionsLoaded: NonNullable<SessionControllerDependencies["onWorkspaceSessionsLoaded"]>;
   private selectionSeq = 0;
   private disposed = false;
   // Join-time stream watermark for the selected session. `seq` is the
@@ -138,6 +142,8 @@ export class SessionController {
     this.notifications = deps.notifications;
     this.replacePromptEditorText = deps.replacePromptEditorText;
     this.onSelectedSessionReady = deps.onSelectedSessionReady;
+    this.onSessionsDeleted = deps.onSessionsDeleted ?? (() => undefined);
+    this.onWorkspaceSessionsLoaded = deps.onWorkspaceSessionsLoaded ?? (() => undefined);
   }
 
   applyGlobalEvent(event: GlobalSessionEvent): void {
@@ -643,6 +649,7 @@ export class SessionController {
     try {
       const { succeededIds: deletedIds, failures } = await this.deleteArchivedSessionBatch(candidates, machineId);
       if (deletedIds.length > 0) {
+        this.onSessionsDeleted(machineId, deletedIds);
         const deletedIdSet = new Set(deletedIds);
         const state = this.getState();
         const nextSessions = state.sessions.filter((session) => !deletedIdSet.has(session.id));
@@ -674,6 +681,7 @@ export class SessionController {
     const archivedIds = result.archivedSessionIds;
     const deletedIds = result.deletedSessionIds;
     if (archivedIds.length > 0 || deletedIds.length > 0) {
+      if (deletedIds.length > 0) this.onSessionsDeleted(machineId, deletedIds);
       const state = this.getState();
       const deletedIdSet = new Set(deletedIds);
       const affectedIds = [...archivedIds, ...deletedIds];
@@ -707,6 +715,7 @@ export class SessionController {
         .filter((session) => !this.isSuppressedCreatedSession(session, machineId));
       if (selectedMachineId(this.getState()) !== machineId || this.getState().selectedWorkspace?.id !== workspace.id) return;
       const sessions = this.mergePendingStartSessions(workspace.path, listedSessions, machineId);
+      this.onWorkspaceSessionsLoaded(machineId, workspace.id, sessions);
       const selectedSession = this.getState().selectedSession;
       this.setState({ sessions });
       if (selectedSession === undefined) return;
@@ -735,7 +744,9 @@ export class SessionController {
         // Best-effort cleanup for transient sessions that may not exist server-side anymore.
       });
     }
-    forgetCachedNewSession(session.id, selectedMachineId(this.getState()));
+    const machineId = selectedMachineId(this.getState());
+    forgetCachedNewSession(session.id, machineId);
+    this.onSessionsDeleted(machineId, [session.id]);
     clearDraft(this.sessionCacheKey(session.id));
     const state = this.getState();
     const sessions = state.sessions.filter((candidate) => candidate.id !== session.id);

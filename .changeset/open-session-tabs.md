@@ -2,4 +2,4 @@
 "@jmfederico/pi-web": patch
 ---
 
-Add persistent open-session tabs on desktop and a matching mobile session switcher for quickly moving between active Pi sessions across workspaces and machines.
+Add browser-persistent session tabs on desktop and a matching mobile session switcher for quickly moving between Pi sessions across workspaces, machines, and Pi-Web windows.

@@ -5,11 +5,13 @@ import type { WorkspaceController } from "./workspaceController";
 export interface ProjectControllerDependencies {
   api?: Pick<typeof defaultApi, "projects" | "addProject" | "closeProject">;
   onProjectsApplied?: (machineId: string) => void;
+  onProjectClosed?: (machineId: string, projectId: string) => void;
 }
 
 export class ProjectController {
   private readonly api: Pick<typeof defaultApi, "projects" | "addProject" | "closeProject">;
   private readonly onProjectsApplied: ((machineId: string) => void) | undefined;
+  private readonly onProjectClosed: (machineId: string, projectId: string) => void;
 
   constructor(
     private readonly getState: GetState,
@@ -19,6 +21,7 @@ export class ProjectController {
   ) {
     this.api = deps.api ?? defaultApi;
     this.onProjectsApplied = deps.onProjectsApplied;
+    this.onProjectClosed = deps.onProjectClosed ?? (() => undefined);
   }
 
   async loadProjects() {
@@ -57,6 +60,7 @@ export class ProjectController {
     const machineId = selectedMachineId(this.getState());
     try {
       await this.api.closeProject(projectId, machineId);
+      this.onProjectClosed(machineId, projectId);
       if (selectedMachineId(this.getState()) !== machineId) return;
       this.workspaces.forgetProject(projectId);
       const state = this.getState();

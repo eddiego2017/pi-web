@@ -1,8 +1,7 @@
 import type { AppState } from "./appState";
 import type { SessionActivity, SessionInfo, SessionStatus } from "./api";
 import type { MachineNavigationSnapshot } from "./controllers/machineNavigationMemory";
-import type { KeyValueStorage } from "./controllers/sessionStorageMemory";
-import { browserSessionStorage } from "./controllers/sessionStorageMemory";
+import { browserSessionStorage, type KeyValueStorage } from "./controllers/sessionStorageMemory";
 import { machineSessionKey, LOCAL_MACHINE_ID } from "./machineKeys";
 import { isSessionActive } from "../../shared/activity";
 
@@ -30,22 +29,53 @@ export interface CloseOpenSessionTabResult {
   nextTab?: OpenSessionTab | undefined;
 }
 
-interface StoredOpenSessionTabs {
-  version: 1;
+interface StoredSessionTabs {
+  version: 2;
   tabs: unknown[];
 }
 
-const OPEN_SESSION_TABS_STORAGE_KEY = "pi-web:open-session-tabs:v1";
+interface LoadedSessionTabs {
+  kind: "loaded";
+  tabs: OpenSessionTab[];
+  needsRepair: boolean;
+}
+
+type SessionTabsLoadResult =
+  | LoadedSessionTabs
+  | { kind: "missing" }
+  | { kind: "unavailable" }
+  | { kind: "unsupported" };
+
+export const SESSION_TABS_STORAGE_KEY = "pi-web:session-tabs:v2";
+const LEGACY_OPEN_SESSION_TABS_STORAGE_KEY = "pi-web:open-session-tabs:v1";
 
 export class OpenSessionTabStore {
-  private tabs: OpenSessionTab[];
+  private tabs: OpenSessionTab[] = [];
+  private writesBlocked = false;
+  private persistenceFailed = false;
 
-  constructor(private readonly storage: KeyValueStorage | undefined = browserSessionStorage()) {
-    this.tabs = loadOpenSessionTabs(storage);
+  constructor(
+    private readonly storage: KeyValueStorage | undefined = browserLocalStorage(),
+    private readonly legacyStorage: KeyValueStorage | undefined = browserSessionStorage(),
+  ) {
+    this.initialize();
   }
 
   list(): OpenSessionTab[] {
     return this.tabs.map(cloneOpenSessionTab);
+  }
+
+  reload(): OpenSessionTab[] {
+    const result = loadSessionTabs(this.storage, SESSION_TABS_STORAGE_KEY, 2);
+    if (result.kind === "unavailable") return this.list();
+    if (result.kind === "unsupported") {
+      this.writesBlocked = true;
+      return this.list();
+    }
+    this.writesBlocked = false;
+    this.tabs = result.kind === "loaded" ? result.tabs : [];
+    if (result.kind === "loaded" && result.needsRepair) this.persist();
+    return this.list();
   }
 
   find(key: string): OpenSessionTab | undefined {
@@ -54,30 +84,33 @@ export class OpenSessionTabStore {
   }
 
   open(tab: OpenSessionTab): OpenSessionTab[] {
+    this.reloadBeforeMutation();
     const existingIndex = this.tabs.findIndex((candidate) => candidate.key === tab.key);
     if (existingIndex < 0) this.tabs = [...this.tabs, cloneOpenSessionTab(tab)];
     else this.tabs = this.tabs.map((candidate, index) => index === existingIndex ? cloneOpenSessionTab(tab) : candidate);
-    this.save();
+    this.persist();
     return this.list();
   }
 
   updateSession(machineId: string, sessionId: string, patch: Pick<Partial<OpenSessionTab>, "sessionName" | "sessionPath" | "firstMessage" | "archived">): OpenSessionTab[] {
+    this.reloadBeforeMutation();
     const key = machineSessionKey(machineId, sessionId);
     const index = this.tabs.findIndex((tab) => tab.key === key);
     const existing = this.tabs[index];
     if (existing === undefined) return this.list();
     this.tabs = this.tabs.map((tab, candidateIndex) => candidateIndex === index ? { ...tab, ...patch, navigation: cloneNavigation(tab.navigation) } : tab);
-    this.save();
+    this.persist();
     return this.list();
   }
 
   close(key: string): CloseOpenSessionTabResult {
+    this.reloadBeforeMutation();
     const closedIndex = this.tabs.findIndex((tab) => tab.key === key);
     if (closedIndex < 0) return { tabs: this.list() };
     const remaining = this.tabs.filter((tab) => tab.key !== key);
     const nextTab = remaining[closedIndex] ?? remaining[closedIndex - 1];
     this.tabs = remaining;
-    this.save();
+    this.persist();
     return {
       tabs: this.list(),
       ...(nextTab === undefined ? {} : { nextTab: cloneOpenSessionTab(nextTab) }),
@@ -86,28 +119,103 @@ export class OpenSessionTabStore {
 
   closeAll(): OpenSessionTab[] {
     this.tabs = [];
-    this.save();
+    this.persist();
     return this.list();
   }
 
   retainMachines(machineIds: ReadonlySet<string>): OpenSessionTab[] {
-    const tabs = this.tabs.filter((tab) => machineIds.has(tab.machineId));
-    if (tabs.length === this.tabs.length) return this.list();
+    this.reloadBeforeMutation();
+    return this.retain((tab) => machineIds.has(tab.machineId));
+  }
+
+  reconcileWorkspaceSessions(machineId: string, workspaceId: string, sessions: readonly SessionInfo[]): OpenSessionTab[] {
+    this.reloadBeforeMutation();
+    const sessionsById = new Map(sessions.map((session) => [session.id, session]));
+    let changed = false;
+    const tabs: OpenSessionTab[] = [];
+    for (const tab of this.tabs) {
+      if (tab.machineId !== machineId || tab.workspaceId !== workspaceId) {
+        tabs.push(tab);
+        continue;
+      }
+      const session = sessionsById.get(tab.sessionId);
+      if (session === undefined) {
+        changed = true;
+        continue;
+      }
+      const patch = sessionInfoPatch(session);
+      if (sessionTabInfoMatches(tab, patch)) tabs.push(tab);
+      else {
+        changed = true;
+        tabs.push({ ...tab, ...patch, navigation: cloneNavigation(tab.navigation) });
+      }
+    }
+    if (!changed) return this.list();
     this.tabs = tabs;
-    this.save();
+    this.persist();
     return this.list();
   }
 
-  private save(): void {
+  removeSessions(machineId: string, sessionIds: ReadonlySet<string>): OpenSessionTab[] {
+    this.reloadBeforeMutation();
+    return this.retain((tab) => tab.machineId !== machineId || !sessionIds.has(tab.sessionId));
+  }
+
+  removeWorkspace(machineId: string, workspaceId: string): OpenSessionTab[] {
+    this.reloadBeforeMutation();
+    return this.retain((tab) => tab.machineId !== machineId || tab.workspaceId !== workspaceId);
+  }
+
+  removeProject(machineId: string, projectId: string): OpenSessionTab[] {
+    this.reloadBeforeMutation();
+    return this.retain((tab) => tab.machineId !== machineId || tab.projectId !== projectId);
+  }
+
+  private initialize(): void {
+    const current = loadSessionTabs(this.storage, SESSION_TABS_STORAGE_KEY, 2);
+    if (current.kind === "loaded") {
+      this.tabs = current.tabs;
+      if (current.needsRepair) this.persist();
+      removeStorageKey(this.legacyStorage, LEGACY_OPEN_SESSION_TABS_STORAGE_KEY);
+      return;
+    }
+    if (current.kind === "unsupported") {
+      this.writesBlocked = true;
+      return;
+    }
+
+    const legacy = loadSessionTabs(this.legacyStorage, LEGACY_OPEN_SESSION_TABS_STORAGE_KEY, 1);
+    if (legacy.kind !== "loaded") return;
+    this.tabs = legacy.tabs;
+    if (this.persist()) removeStorageKey(this.legacyStorage, LEGACY_OPEN_SESSION_TABS_STORAGE_KEY);
+  }
+
+  private reloadBeforeMutation(): void {
+    if (!this.persistenceFailed) this.reload();
+  }
+
+  private retain(predicate: (tab: OpenSessionTab) => boolean): OpenSessionTab[] {
+    const tabs = this.tabs.filter(predicate);
+    if (tabs.length === this.tabs.length) return this.list();
+    this.tabs = tabs;
+    this.persist();
+    return this.list();
+  }
+
+  private persist(): boolean {
+    if (this.storage === undefined || this.writesBlocked) return false;
     try {
-      if (this.tabs.length === 0) {
-        this.storage?.removeItem(OPEN_SESSION_TABS_STORAGE_KEY);
-        return;
+      if (this.tabs.length === 0) this.storage.removeItem(SESSION_TABS_STORAGE_KEY);
+      else {
+        const stored: StoredSessionTabs = { version: 2, tabs: this.tabs };
+        this.storage.setItem(SESSION_TABS_STORAGE_KEY, JSON.stringify(stored));
       }
-      const stored: StoredOpenSessionTabs = { version: 1, tabs: this.tabs };
-      this.storage?.setItem(OPEN_SESSION_TABS_STORAGE_KEY, JSON.stringify(stored));
+      this.persistenceFailed = false;
+      return true;
     } catch {
-      // Keep in-memory tabs available when sessionStorage is unavailable or full.
+      // Persistence is best-effort; tabs remain usable in this page's memory.
+      this.persistenceFailed = true;
+      return false;
     }
   }
 }
@@ -174,25 +282,69 @@ export function sessionInfoPatch(session: SessionInfo): Pick<Partial<OpenSession
   };
 }
 
+function sessionTabInfoMatches(tab: OpenSessionTab, patch: ReturnType<typeof sessionInfoPatch>): boolean {
+  return tab.sessionName === patch.sessionName
+    && tab.sessionPath === patch.sessionPath
+    && tab.firstMessage === patch.firstMessage
+    && tab.archived === patch.archived;
+}
+
 export function navigationForOpenSessionTab(tab: OpenSessionTab): MachineNavigationSnapshot {
   return { ...cloneNavigation(tab.navigation), view: "chat" };
 }
 
-function loadOpenSessionTabs(storage: KeyValueStorage | undefined): OpenSessionTab[] {
+function browserLocalStorage(): KeyValueStorage | undefined {
   try {
-    const raw = storage?.getItem(OPEN_SESSION_TABS_STORAGE_KEY);
-    if (raw === undefined || raw === null || raw === "") return [];
-    const value: unknown = JSON.parse(raw);
-    if (!isStoredOpenSessionTabs(value)) return [];
-    const tabs = value.tabs.map(parseOpenSessionTab).filter((tab): tab is OpenSessionTab => tab !== undefined);
-    const seen = new Set<string>();
-    return tabs.filter((tab) => {
-      if (seen.has(tab.key)) return false;
-      seen.add(tab.key);
-      return true;
-    });
+    return typeof localStorage === "undefined" ? undefined : localStorage;
   } catch {
-    return [];
+    return undefined;
+  }
+}
+
+function loadSessionTabs(storage: KeyValueStorage | undefined, storageKey: string, version: 1 | 2): SessionTabsLoadResult {
+  if (storage === undefined) return { kind: "unavailable" };
+  let raw: string | null;
+  try {
+    raw = storage.getItem(storageKey);
+  } catch {
+    return { kind: "unavailable" };
+  }
+  if (raw === null || raw === "") return { kind: "missing" };
+
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return removeStorageKey(storage, storageKey) ? { kind: "missing" } : { kind: "unavailable" };
+  }
+  if (!isRecord(value)) return removeStorageKey(storage, storageKey) ? { kind: "missing" } : { kind: "unavailable" };
+  const storedVersion = value["version"];
+  if (storedVersion !== version) {
+    if (typeof storedVersion === "number" && storedVersion > version) return { kind: "unsupported" };
+    return removeStorageKey(storage, storageKey) ? { kind: "missing" } : { kind: "unavailable" };
+  }
+  if (!Array.isArray(value["tabs"])) return removeStorageKey(storage, storageKey) ? { kind: "missing" } : { kind: "unavailable" };
+
+  const parsed = value["tabs"].map(parseOpenSessionTab).filter((tab): tab is OpenSessionTab => tab !== undefined);
+  const seen = new Set<string>();
+  const tabs = parsed.filter((tab) => {
+    if (seen.has(tab.key)) return false;
+    seen.add(tab.key);
+    return true;
+  });
+  return {
+    kind: "loaded",
+    tabs,
+    needsRepair: JSON.stringify(value["tabs"]) !== JSON.stringify(tabs),
+  };
+}
+
+function removeStorageKey(storage: KeyValueStorage | undefined, key: string): boolean {
+  try {
+    storage?.removeItem(key);
+    return storage !== undefined;
+  } catch {
+    return false;
   }
 }
 
@@ -253,10 +405,6 @@ function cloneOpenSessionTab(tab: OpenSessionTab): OpenSessionTab {
 
 function cloneNavigation(navigation: MachineNavigationSnapshot): MachineNavigationSnapshot {
   return { ...navigation, surface: { ...navigation.surface } };
-}
-
-function isStoredOpenSessionTabs(value: unknown): value is StoredOpenSessionTabs {
-  return isRecord(value) && value["version"] === 1 && Array.isArray(value["tabs"]);
 }
 
 function qualifiedId(value: unknown): MachineNavigationSnapshot["tool"] | undefined {
