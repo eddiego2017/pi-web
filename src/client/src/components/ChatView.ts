@@ -947,12 +947,12 @@ export class ChatView extends LitElement {
       <div class="msg-actions" aria-label="Message actions">
         ${regenerable ? html`
           <button type="button" class="msg-action" title=${busy ? "Session is active" : "Regenerate response"} aria-label="Regenerate last assistant message" ?disabled=${busy} @click=${(event: MouseEvent) => { void this.regenerateMessage(message, event); }}>
-            <span aria-hidden="true">🔄</span>
+            <span aria-hidden="true">⟳</span>
           </button>
         ` : null}
         ${editable ? html`
           <button type="button" class="msg-action" title=${busy ? "Session is active" : "Edit message"} aria-label=${`Edit ${message.role} message`} ?disabled=${busy} @click=${(event: MouseEvent) => { this.startEdit(message, undefined, event); }}>
-            <span aria-hidden="true">✏️</span>
+            <span aria-hidden="true">✎</span>
           </button>
         ` : null}
         ${copyable ? html`
@@ -1158,7 +1158,7 @@ export class ChatView extends LitElement {
       <div class=${classMap({ part: true, "editable-part": this.isEditableTextPart(message, partWithIndex) })}>
         <formatted-text .text=${part.text}></formatted-text>
         ${message.role === "assistant" && this.isEditableTextPart(message, partWithIndex) ? html`
-          <button type="button" class="inline-edit-button" title="Edit text part" aria-label="Edit assistant text part" ?disabled=${this.hasActiveWork()} @click=${(event: MouseEvent) => { this.startEdit(message, partWithIndex, event); }}>✏️</button>
+          <button type="button" class="inline-edit-button" title="Edit text part" aria-label="Edit assistant text part" ?disabled=${this.hasActiveWork()} @click=${(event: MouseEvent) => { this.startEdit(message, partWithIndex, event); }}>✎</button>
         ` : nothing}
       </div>
     `;
