@@ -82,13 +82,14 @@ describe("open session tab presentation", () => {
     expect(openSessionTabSignal(sessionStatus("one", false), undefined, false)).toBeUndefined();
   });
 
-  it("restores each desktop tab surface while preserving the current responsive view", () => {
-    const candidate: OpenSessionTab = { ...tab("one"), navigation: { ...tab("one").navigation, tool: "core:workspace.files", view: "core:workspace.files" } };
+  it("always opens a switched session in chat while retaining its workspace surface", () => {
+    const candidate: OpenSessionTab = { ...tab("one"), navigation: { ...tab("one").navigation, tool: "core:workspace.files", view: "core:workspace.files", surface: { selectedFilePath: "src/main.ts" } } };
 
-    expect(navigationForOpenSessionTab(candidate, "chat", true)).toMatchObject({ tool: "core:workspace.files", view: "core:workspace.files" });
-    expect(navigationForOpenSessionTab(candidate, "core:workspace.git", false)).toMatchObject({ tool: "core:workspace.git", view: "core:workspace.git" });
-    expect(navigationForOpenSessionTab(candidate, "chat", false)).toMatchObject({ tool: "core:workspace.files", view: "chat" });
-    expect(navigationForOpenSessionTab(candidate, "navigation", false)).toMatchObject({ tool: "core:workspace.files", view: "chat" });
+    expect(navigationForOpenSessionTab(candidate)).toMatchObject({
+      tool: "core:workspace.files",
+      view: "chat",
+      surface: { selectedFilePath: "src/main.ts" },
+    });
   });
 });
 

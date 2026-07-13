@@ -174,14 +174,8 @@ export function sessionInfoPatch(session: SessionInfo): Pick<Partial<OpenSession
   };
 }
 
-export function navigationForOpenSessionTab(tab: OpenSessionTab, currentView: AppState["mainView"], desktopSideBySide: boolean): MachineNavigationSnapshot {
-  if (desktopSideBySide) return cloneNavigation(tab.navigation);
-  const targetView = currentView === "navigation" ? "chat" : currentView;
-  return {
-    ...cloneNavigation(tab.navigation),
-    view: targetView,
-    tool: targetView === "chat" ? tab.navigation.tool : targetView,
-  };
+export function navigationForOpenSessionTab(tab: OpenSessionTab): MachineNavigationSnapshot {
+  return { ...cloneNavigation(tab.navigation), view: "chat" };
 }
 
 function loadOpenSessionTabs(storage: KeyValueStorage | undefined): OpenSessionTab[] {

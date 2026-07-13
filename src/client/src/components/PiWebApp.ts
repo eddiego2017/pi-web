@@ -1357,22 +1357,19 @@ export class PiWebApp extends LitElement {
   private async selectOpenSessionTab(tab: OpenSessionTab, options: { rememberCurrent?: boolean } = {}): Promise<void> {
     if (tab.key === this.activeOpenSessionTabKey()) {
       this.openSessionsDialogOpen = false;
+      if (this.state.mainView !== "chat") this.selectMainView("chat");
       return;
     }
     if (options.rememberCurrent !== false) this.rememberCurrentOpenSessionTab();
     this.openSessionsDialogOpen = false;
-    const navigation = this.openSessionTabNavigation(tab);
-    await this.withChatScrollTransition(() => this.restoreRouteFor(routeFromMachineNavigationSnapshot(navigation), false, navigation.surface, navigation.view));
+    const navigation = navigationForOpenSessionTab(tab);
+    await this.withChatScrollTransition(() => this.restoreRouteFor(routeFromMachineNavigationSnapshot(navigation), false, navigation.surface, "chat"));
     if (this.activeOpenSessionTabKey() !== tab.key) {
       this.setState({ error: `Could not open session “${tab.sessionName ?? (tab.firstMessage || tab.sessionId.slice(0, 8))}”. It may no longer be available.` });
       return;
     }
     this.rememberCurrentOpenSessionTab();
     this.updateUrl();
-  }
-
-  private openSessionTabNavigation(tab: OpenSessionTab): MachineNavigationSnapshot {
-    return navigationForOpenSessionTab(tab, this.state.mainView, this.isDesktopSideBySideLayout());
   }
 
   private async closeOpenSessionTab(tab: OpenSessionTab): Promise<void> {
