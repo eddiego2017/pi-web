@@ -12,7 +12,7 @@ afterEach(async () => {
 });
 
 describe("set-dist-entrypoint-modes", () => {
-  it("makes every npm bin target executable without changing its contents", async () => {
+  it("makes every package.json bin target executable without changing its contents", async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-web-entrypoint-modes-"));
     tempDirs.push(root);
     await mkdir(join(root, "scripts"));
@@ -20,7 +20,13 @@ describe("set-dist-entrypoint-modes", () => {
     const fixtureScript = join(root, "scripts", "set-dist-entrypoint-modes.mjs");
     await writeFile(fixtureScript, await readFile(scriptPath));
 
-    const entrypoints = [join(root, "dist", "cli.js"), join(root, "dist", "server", "index.js"), join(root, "dist", "server", "sessiond.js")];
+    const bin = {
+      "fixture-cli": "dist/cli.js",
+      "fixture-server": "dist/server/index.js",
+      "fixture-sessiond": "dist/server/sessiond.js",
+    };
+    await writeFile(join(root, "package.json"), JSON.stringify({ bin }), "utf8");
+    const entrypoints = Object.values(bin).map((path) => join(root, path));
     await Promise.all(entrypoints.map(async (path) => {
       await writeFile(path, "#!/usr/bin/env node\n", { mode: 0o644 });
       await chmod(path, 0o644);
