@@ -1,5 +1,5 @@
 import { LitElement, css, html, type PropertyValues } from "lit";
-import { customElement, property, query } from "lit/decorators.js";
+import { customElement, property, query, state } from "lit/decorators.js";
 import type { SessionActivity, SessionStatus } from "../api";
 import { openSessionTabContext, openSessionTabLabel, openSessionTabSignal, type OpenSessionTab } from "../openSessionTabs";
 
@@ -17,16 +17,37 @@ export class SessionTabBar extends LitElement {
   @property({ attribute: false }) onShowAll?: () => void;
   @property({ attribute: false }) onStart?: () => void;
   @query(".tabs") private tabScroller?: HTMLElement | null;
+  @state() private canScrollLeft = false;
+  @state() private canScrollRight = false;
+
+  private observedTabScroller: HTMLElement | undefined;
+  private tabScrollerResizeObserver: ResizeObserver | undefined;
+
+  override firstUpdated(): void {
+    this.observeTabScroller();
+    this.updateScrollState();
+  }
 
   protected override updated(changed: PropertyValues<this>): void {
+    this.observeTabScroller();
+    this.updateScrollState();
     if (changed.has("activeKey") || changed.has("tabs")) this.scrollActiveTabIntoView();
+  }
+
+  override disconnectedCallback(): void {
+    this.tabScrollerResizeObserver?.disconnect();
+    this.tabScrollerResizeObserver = undefined;
+    this.observedTabScroller = undefined;
+    super.disconnectedCallback();
   }
 
   override render() {
     const showMachine = new Set(this.tabs.map((tab) => tab.machineId)).size > 1;
+    const showScrollControls = this.canScrollLeft || this.canScrollRight;
     return html`
       <nav aria-label="Open sessions">
-        <div class="tabs">
+        ${showScrollControls ? this.renderScrollButton("left", this.canScrollLeft) : null}
+        <div id="session-tabs" class="tabs" @scroll=${this.onTabScroll} @wheel=${this.onTabWheel}>
           ${this.tabs.length === 0 ? html`<span class="empty">No open sessions</span>` : this.tabs.map((tab) => {
             const active = tab.key === this.activeKey;
             const signal = tab.machineId === this.currentMachineId
@@ -45,6 +66,7 @@ export class SessionTabBar extends LitElement {
             `;
           })}
         </div>
+        ${showScrollControls ? this.renderScrollButton("right", this.canScrollRight) : null}
         <div class="actions">
           <button class="icon-button" title="Switch open sessions" aria-label="Switch open sessions" @click=${() => { this.onShowAll?.(); }}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="4" width="13" height="13" rx="2"></rect><rect x="4" y="7" width="13" height="13" rx="2"></rect></svg>
@@ -58,9 +80,58 @@ export class SessionTabBar extends LitElement {
     `;
   }
 
+  private renderScrollButton(direction: "left" | "right", enabled: boolean) {
+    const label = `Scroll session tabs ${direction}`;
+    return html`
+      <button type="button" class=${`scroll-button ${direction}`} title=${label} aria-label=${label} aria-controls="session-tabs" ?disabled=${!enabled} @click=${() => { this.scrollTabs(direction); }}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d=${direction === "left" ? "m15 18-6-6 6-6" : "m9 18 6-6-6-6"}></path></svg>
+      </button>
+    `;
+  }
+
+  private scrollTabs(direction: "left" | "right"): void {
+    const scroller = this.tabScrollerElement();
+    if (scroller === undefined) return;
+    const distance = Math.max(120, Math.round(scroller.clientWidth * 0.75));
+    scroller.scrollBy({ left: direction === "left" ? -distance : distance, behavior: "smooth" });
+  }
+
+  private observeTabScroller(): void {
+    const scroller = this.tabScrollerElement();
+    if (this.observedTabScroller === scroller) return;
+    this.tabScrollerResizeObserver?.disconnect();
+    this.observedTabScroller = scroller;
+    this.tabScrollerResizeObserver = undefined;
+    if (scroller === undefined || typeof ResizeObserver === "undefined") return;
+    this.tabScrollerResizeObserver = new ResizeObserver(() => {
+      this.updateScrollState();
+    });
+    this.tabScrollerResizeObserver.observe(scroller);
+  }
+
+  private updateScrollState(): void {
+    const state = sessionTabScrollState(this.tabScrollerElement());
+    if (this.canScrollLeft !== state.canScrollLeft) this.canScrollLeft = state.canScrollLeft;
+    if (this.canScrollRight !== state.canScrollRight) this.canScrollRight = state.canScrollRight;
+  }
+
+  private tabScrollerElement(): HTMLElement | undefined {
+    const scroller = this.tabScroller;
+    return scroller instanceof HTMLElement ? scroller : undefined;
+  }
+
+  private readonly onTabScroll = () => {
+    this.updateScrollState();
+  };
+
+  private readonly onTabWheel = (event: WheelEvent) => {
+    const scroller = this.tabScrollerElement();
+    if (scroller !== undefined && scrollSessionTabsWithWheel(scroller, event)) this.updateScrollState();
+  };
+
   private scrollActiveTabIntoView(): void {
     void this.updateComplete.then(() => {
-      const active = this.tabScroller?.querySelector<HTMLElement>(".tab.selected");
+      const active = this.tabScrollerElement()?.querySelector<HTMLElement>(".tab.selected");
       active?.scrollIntoView({ block: "nearest", inline: "nearest" });
     });
   }
@@ -70,6 +141,12 @@ export class SessionTabBar extends LitElement {
     nav { display: flex; min-width: 0; height: 43px; }
     .tabs { flex: 1 1 auto; min-width: 0; display: flex; align-items: stretch; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: none; }
     .tabs::-webkit-scrollbar { display: none; }
+    .scroll-button { flex: 0 0 29px; width: 29px; display: grid; place-items: center; border: 0; border-radius: 0; background: var(--pi-bg); color: var(--pi-text); padding: 0; cursor: pointer; }
+    .scroll-button.left { border-right: 1px solid var(--pi-border-muted); }
+    .scroll-button.right { border-left: 1px solid var(--pi-border-muted); }
+    .scroll-button:hover:not(:disabled), .scroll-button:focus-visible { background: var(--pi-selection-bg); color: var(--pi-accent); }
+    .scroll-button:disabled { color: var(--pi-muted); opacity: .4; cursor: default; }
+    .scroll-button svg { width: 15px; height: 15px; stroke-width: 2.5; }
     .tab { position: relative; flex: 0 1 190px; min-width: 112px; max-width: 210px; display: grid; grid-template-columns: minmax(0, 1fr) 30px; align-items: stretch; border-right: 1px solid var(--pi-border-muted); background: var(--pi-surface); color: var(--pi-muted); }
     .tab::after { content: ""; position: absolute; right: 0; bottom: 0; left: 0; height: 2px; background: transparent; }
     .tab:hover { color: var(--pi-text); background: var(--pi-surface-hover); }
@@ -95,6 +172,42 @@ export class SessionTabBar extends LitElement {
     @keyframes pulse { 0%, 100% { transform: scale(.75); opacity: .55; } 50% { transform: scale(1.2); opacity: 1; } }
     @media (max-width: 760px) { :host { display: none; } }
   `;
+}
+
+interface HorizontalScrollMetrics {
+  scrollLeft: number;
+  scrollWidth: number;
+  clientWidth: number;
+}
+
+interface HorizontalWheelScroller extends HorizontalScrollMetrics {
+  scrollBy(options: ScrollToOptions): void;
+}
+
+export function sessionTabScrollState(scroller: HorizontalScrollMetrics | undefined): { canScrollLeft: boolean; canScrollRight: boolean } {
+  const maxScrollLeft = scroller === undefined ? 0 : Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+  return {
+    canScrollLeft: scroller !== undefined && scroller.scrollLeft > 1,
+    canScrollRight: scroller !== undefined && maxScrollLeft - scroller.scrollLeft > 1,
+  };
+}
+
+export function scrollSessionTabsWithWheel(
+  scroller: HorizontalWheelScroller,
+  event: Pick<WheelEvent, "deltaMode" | "deltaX" | "deltaY" | "preventDefault">,
+): boolean {
+  const rawDelta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+  const delta = event.deltaMode === 1
+    ? rawDelta * 16
+    : event.deltaMode === 2
+      ? rawDelta * scroller.clientWidth
+      : rawDelta;
+  const state = sessionTabScrollState(scroller);
+  const canMove = delta < 0 ? state.canScrollLeft : delta > 0 && state.canScrollRight;
+  if (!canMove) return false;
+  event.preventDefault();
+  scroller.scrollBy({ left: delta, behavior: "auto" });
+  return true;
 }
 
 function signalLabel(signal: ReturnType<typeof openSessionTabSignal>): string {

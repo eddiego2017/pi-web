@@ -44,7 +44,7 @@ import { BrowserResumeController } from "../appShell/browserResumeController";
 import { NavigationSectionsController, type NavigationSection } from "../appShell/navigationState";
 import { PanelCollapseController, mainViewClass } from "../appShell/panelCollapseController";
 import { PanelResizeController, type PanelResizeConstraints, type ResizablePanelSide } from "../appShell/panelResizeController";
-import { readRoute, resolveAppRoute, resolveWorkspacePanelRouteValue, writeRoute, type AppRoute, type ParsedAppRoute } from "../route";
+import { currentWorkspaceSessionForRoute, readRoute, resolveAppRoute, resolveWorkspacePanelRouteValue, writeRoute, type AppRoute, type ParsedAppRoute } from "../route";
 import { readSettingsSection, writeSettingsSection, type SettingsSection } from "../settingsRoute";
 import { applyActiveShortcutPreferences } from "../shortcutPreferences";
 import { createTerminalCommandRunsRuntime } from "../runtime/terminalRuntime";
@@ -569,6 +569,22 @@ export class PiWebApp extends LitElement {
       if (this.routeMatchesCurrentSelection(route)) {
         if (routeSurface.selectedTerminalId !== undefined) this.rememberSelectedTerminal(routeSurface.selectedTerminalId);
         await this.refreshRestoredWorkspaceTool(route.tool, routeSurface.selectedFilePath);
+        if (updateUrl) this.updateUrl();
+        return;
+      }
+      const currentWorkspaceSession = currentWorkspaceSessionForRoute(route, {
+        machineId: selectedMachineId(this.state),
+        projectId: this.state.selectedProject?.id,
+        workspaceId: this.state.selectedWorkspace?.id,
+        sessions: this.state.sessions,
+      });
+      if (currentWorkspaceSession !== undefined) {
+        await this.sessions.selectSession(currentWorkspaceSession, { updateUrl: false });
+        if (!this.isCurrentRouteRestore(restoreSeq)) return;
+        this.setState({ selectedFilePath: routeSurface.selectedFilePath, selectedDiffPath: routeSurface.selectedDiffPath, selectedTerminalId: routeSurface.selectedTerminalId });
+        if (routeSurface.selectedTerminalId !== undefined) this.rememberSelectedTerminal(routeSurface.selectedTerminalId);
+        await this.refreshRestoredWorkspaceTool(route.tool, routeSurface.selectedFilePath);
+        this.git.updatePolling();
         if (updateUrl) this.updateUrl();
         return;
       }
