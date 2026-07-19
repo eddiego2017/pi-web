@@ -1,9 +1,12 @@
-import { LitElement, html } from "lit";
+import katexStyles from "katex/dist/katex.min.css?inline";
+import { LitElement, css, html, unsafeCSS } from "lit";
 import { customElement, property } from "lit/decorators.js";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { writeClipboardText } from "../clipboard";
 import { toSafeMarkdownHtml } from "../formatting/markdown";
 import { formattedTextStyles } from "./shared";
+
+const katexComponentStyles = katexStyles.replaceAll(/@font-face\s*{[^}]*}/g, "");
 
 @customElement("formatted-text")
 export class FormattedText extends LitElement {
@@ -65,5 +68,5 @@ export class FormattedText extends LitElement {
     button.setAttribute("aria-label", label);
   }
 
-  static override styles = formattedTextStyles;
+  static override styles = [css`${unsafeCSS(katexComponentStyles)}`, formattedTextStyles];
 }

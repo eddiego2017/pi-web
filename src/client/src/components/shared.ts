@@ -488,6 +488,8 @@ export const formattedTextStyles = css`
   .table-scroll:focus-visible { outline: 1px solid var(--pi-accent); outline-offset: 2px; }
   table { border-collapse: collapse; width: max-content; min-width: 100%; max-width: none; }
   th, td { border: 1px solid var(--pi-border); padding: 4px 8px; max-width: 48ch; overflow-wrap: anywhere; }
+  .katex-display { max-width: 100%; margin: 0 0 10px; overflow-x: auto; overflow-y: hidden; text-align: center; }
+  .katex-display:last-child { margin-bottom: 0; }
   th { background: var(--pi-surface); }
 `;
 

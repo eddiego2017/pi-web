@@ -1,7 +1,9 @@
-import { marked } from "marked";
+import { Marked, Renderer } from "marked";
+import { mathExtension } from "./math";
 
-const renderer = new marked.Renderer();
+const renderer = new Renderer();
 renderer.html = ({ text }) => escapeHtml(text);
+const markdown = new Marked({ renderer }, mathExtension());
 
 const MAX_MARKDOWN_CACHE_ENTRIES = 300;
 const markdownHtmlCache = new Map<string, string>();
@@ -9,7 +11,7 @@ const markdownHtmlCache = new Map<string, string>();
 export function toSafeMarkdownHtml(text: string): string {
   const cached = markdownHtmlCache.get(text);
   if (cached !== undefined) return cached;
-  const html = marked.parse(text, { async: false, breaks: true, gfm: true, renderer });
+  const html = markdown.parse(text, { async: false, breaks: true, gfm: true });
   const safeHtml = sanitizeHtml(html);
   markdownHtmlCache.set(text, safeHtml);
   if (markdownHtmlCache.size > MAX_MARKDOWN_CACHE_ENTRIES) {
