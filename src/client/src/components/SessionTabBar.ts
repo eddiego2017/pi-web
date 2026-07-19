@@ -1,21 +1,20 @@
 import { LitElement, css, html, type PropertyValues } from "lit";
 import { customElement, property, query, state } from "lit/decorators.js";
 import type { SessionActivity, SessionStatus } from "../api";
-import { openSessionTabContext, openSessionTabLabel, openSessionTabSignal, type OpenSessionTab } from "../openSessionTabs";
+import { appTabContext, appTabLabel, appTabSignal, type AppTab } from "../openSessionTabs";
 
 @customElement("session-tab-bar")
 export class SessionTabBar extends LitElement {
-  @property({ attribute: false }) tabs: OpenSessionTab[] = [];
-  @property() activeKey = "";
+  @property({ attribute: false }) tabs: AppTab[] = [];
+  @property() activeTabId = "";
   @property() currentMachineId = "local";
   @property({ attribute: false }) statuses: Record<string, SessionStatus> = {};
   @property({ attribute: false }) activities: Record<string, SessionActivity> = {};
   @property({ attribute: false }) sending: Record<string, true> = {};
-  @property({ type: Boolean }) canStart = false;
-  @property({ attribute: false }) onSelect?: (tab: OpenSessionTab) => void;
-  @property({ attribute: false }) onClose?: (tab: OpenSessionTab) => void;
+  @property({ attribute: false }) onSelect?: (tab: AppTab) => void;
+  @property({ attribute: false }) onClose?: (tab: AppTab) => void;
   @property({ attribute: false }) onShowAll?: () => void;
-  @property({ attribute: false }) onStart?: () => void;
+  @property({ attribute: false }) onNewTab?: () => void;
   @query(".tabs") private tabScroller?: HTMLElement | null;
   @state() private canScrollLeft = false;
   @state() private canScrollRight = false;
@@ -31,7 +30,7 @@ export class SessionTabBar extends LitElement {
   protected override updated(changed: PropertyValues<this>): void {
     this.observeTabScroller();
     this.updateScrollState();
-    if (changed.has("activeKey") || changed.has("tabs")) this.scrollActiveTabIntoView();
+    if (changed.has("activeTabId") || changed.has("tabs")) this.scrollActiveTabIntoView();
   }
 
   override disconnectedCallback(): void {
@@ -45,20 +44,23 @@ export class SessionTabBar extends LitElement {
     const showMachine = new Set(this.tabs.map((tab) => tab.machineId)).size > 1;
     const showScrollControls = this.canScrollLeft || this.canScrollRight;
     return html`
-      <nav aria-label="Open sessions">
+      <nav aria-label="Open tabs">
         ${showScrollControls ? this.renderScrollButton("left", this.canScrollLeft) : null}
         <div id="session-tabs" class="tabs" @scroll=${this.onTabScroll} @wheel=${this.onTabWheel}>
-          ${this.tabs.length === 0 ? html`<span class="empty">No open sessions</span>` : this.tabs.map((tab) => {
-            const active = tab.key === this.activeKey;
-            const signal = tab.machineId === this.currentMachineId
-              ? openSessionTabSignal(this.statuses[tab.sessionId], this.activities[tab.sessionId], this.sending[tab.sessionId] === true)
+          ${this.tabs.length === 0 ? html`<span class="empty">No open tabs</span>` : this.tabs.map((tab) => {
+            const active = tab.id === this.activeTabId;
+            const sessionId = tab.sessionId;
+            const signal = sessionId !== undefined && tab.machineId === this.currentMachineId
+              ? appTabSignal(this.statuses[sessionId], this.activities[sessionId], this.sending[sessionId] === true)
               : undefined;
-            const label = openSessionTabLabel(tab);
-            const context = openSessionTabContext(tab, showMachine);
+            const label = appTabLabel(tab);
+            const context = appTabContext(tab, showMachine);
+            const title = [label, context, tab.unavailable === true ? "Unavailable" : undefined].filter((part) => part !== undefined && part !== "").join(" — ");
             return html`
-              <div class=${`tab ${active ? "selected" : ""}`} data-tab-key=${tab.key} title=${`${label} — ${context}`}>
+              <div class=${`tab ${active ? "selected" : ""} ${tab.unavailable === true ? "unavailable" : ""}`} data-tab-id=${tab.id} title=${title}>
                 <button class="tab-main" aria-current=${active ? "page" : "false"} @click=${() => { this.onSelect?.(tab); }}>
                   ${signal === undefined ? null : html`<span class=${`signal ${signal}`} aria-label=${signalLabel(signal)} title=${signalLabel(signal)}></span>`}
+                  ${tab.unavailable === true ? html`<span class="signal unavailable" aria-label="Session unavailable" title="Session unavailable"></span>` : null}
                   <span class="label" dir="auto">${label}</span>
                 </button>
                 <button class="close" title=${`Close ${label} tab`} aria-label=${`Close ${label} tab`} @click=${() => { this.onClose?.(tab); }}>×</button>
@@ -68,11 +70,11 @@ export class SessionTabBar extends LitElement {
         </div>
         ${showScrollControls ? this.renderScrollButton("right", this.canScrollRight) : null}
         <div class="actions">
-          <button class="icon-button" title="Switch open sessions" aria-label="Switch open sessions" @click=${() => { this.onShowAll?.(); }}>
+          <button class="icon-button" title="Switch tabs" aria-label="Switch tabs" @click=${() => { this.onShowAll?.(); }}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="4" width="13" height="13" rx="2"></rect><rect x="4" y="7" width="13" height="13" rx="2"></rect></svg>
             ${this.tabs.length > 1 ? html`<span class="count">${this.tabs.length}</span>` : null}
           </button>
-          <button class="icon-button" title="New session in current workspace" aria-label="New session in current workspace" ?disabled=${!this.canStart} @click=${() => { this.onStart?.(); }}>
+          <button class="icon-button" title="New tab" aria-label="New tab" @click=${() => { this.onNewTab?.(); }}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
           </button>
         </div>
@@ -81,7 +83,7 @@ export class SessionTabBar extends LitElement {
   }
 
   private renderScrollButton(direction: "left" | "right", enabled: boolean) {
-    const label = `Scroll session tabs ${direction}`;
+    const label = `Scroll tabs ${direction}`;
     return html`
       <button type="button" class=${`scroll-button ${direction}`} title=${label} aria-label=${label} aria-controls="session-tabs" ?disabled=${!enabled} @click=${() => { this.scrollTabs(direction); }}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d=${direction === "left" ? "m15 18-6-6 6-6" : "m9 18 6-6-6-6"}></path></svg>
@@ -162,6 +164,8 @@ export class SessionTabBar extends LitElement {
     .signal.active { animation: pulse 1s ease-in-out infinite; }
     .signal.sending { background: var(--pi-warning); animation: pulse 1s ease-in-out infinite; }
     .signal.error { background: var(--pi-danger); }
+    .signal.unavailable { background: var(--pi-muted); }
+    .tab.unavailable .label { opacity: .65; }
     .actions { flex: 0 0 auto; display: flex; align-items: center; gap: 5px; padding: 5px 7px; border-left: 1px solid var(--pi-border-muted); background: var(--pi-bg); }
     .icon-button { position: relative; box-sizing: border-box; width: 32px; height: 32px; display: grid; place-items: center; border: 1px solid var(--pi-border); border-radius: 7px; background: var(--pi-surface); color: var(--pi-text); padding: 0; cursor: pointer; }
     .icon-button:hover, .icon-button:focus-visible { border-color: var(--pi-accent); background: var(--pi-selection-bg); }
@@ -210,7 +214,7 @@ export function scrollSessionTabsWithWheel(
   return true;
 }
 
-function signalLabel(signal: ReturnType<typeof openSessionTabSignal>): string {
+function signalLabel(signal: ReturnType<typeof appTabSignal>): string {
   if (signal === "sending") return "Sending message";
   if (signal === "error") return "Session needs attention";
   return "Session active";

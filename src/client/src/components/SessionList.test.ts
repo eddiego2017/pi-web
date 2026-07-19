@@ -11,6 +11,7 @@ import {
   isTemplateEventHandler,
   isTemplateResult,
   templateClickHandlerForText,
+  templateEventHandlerNearMarker,
   templateStrings,
   templateValues,
   type TemplateEventHandler,
@@ -44,6 +45,22 @@ describe("sessionRowActivityKind", () => {
   it("never shows an indicator for archived or cached-new sessions, even while sending", () => {
     expect(sessionRowActivityKind({ ...session("s"), archived: true }, idle, undefined, true)).toBeUndefined();
     expect(sessionRowActivityKind(markCachedNewSessionInfo(session("s")), idle, undefined, true)).toBeUndefined();
+  });
+});
+
+describe("session actions", () => {
+  it("offers Open in new tab for a session and forwards the session", () => {
+    const candidate = session("session");
+    const list = new SessionList();
+    const onOpenInNewTab = vi.fn();
+    list.sessions = [candidate];
+    list.onOpenInNewTab = onOpenInNewTab;
+    openSessionMenu(list, candidate.id);
+
+    templateEventHandlerNearMarker(renderList(list), 'title="Open session in a new tab"')(new Event("click"));
+
+    expect(onOpenInNewTab).toHaveBeenCalledWith(candidate);
+    expect(componentState(list, "openMenuSessionId")).toBeUndefined();
   });
 });
 
@@ -287,3 +304,4 @@ function session(id: string, overrides: Partial<SessionInfo> = {}): SessionInfo 
     ...overrides,
   };
 }
+

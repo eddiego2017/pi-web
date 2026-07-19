@@ -53,6 +53,7 @@ describe("route helpers", () => {
       projectId: "p1",
       workspaceId: "w1",
       sessionId: "s1",
+      sessionSpecified: true,
       tool: "git:workspace.git",
       view: "core:workspace.files",
     });
@@ -94,6 +95,7 @@ describe("route helpers", () => {
       projectId: "project/id",
       workspaceId: "workspace id",
       sessionId: "",
+      sessionSpecified: false,
       tool: "core:workspace.files",
       view: "chat",
     };

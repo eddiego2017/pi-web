@@ -186,6 +186,7 @@ function chatMessageModelLabel(message: ChatLine): string | undefined {
 export class ChatView extends LitElement {
   @property({ attribute: false }) messages: ChatLine[] = [];
   @property() sessionId = "";
+  @property() scrollKey = "";
   @property({ type: Number }) messageStart = 0;
   @property({ type: Number }) messageEnd = 0;
   @property({ type: Number }) messageTotal = 0;
@@ -306,9 +307,9 @@ export class ChatView extends LitElement {
     super.disconnectedCallback();
   }
 
-  private savePreviousSessionScrollPosition(previousSessionId: unknown): void {
-    if (typeof previousSessionId !== "string" || previousSessionId === "" || previousSessionId === this.sessionId) return;
-    this.saveScrollPosition(previousSessionId);
+  private savePreviousScrollPosition(previousScrollKey: unknown): void {
+    if (typeof previousScrollKey !== "string" || previousScrollKey === "" || previousScrollKey === this.scrollStorageKey()) return;
+    this.saveScrollPosition(previousScrollKey);
   }
 
   private prepareSessionUiState(): void {
@@ -336,8 +337,8 @@ export class ChatView extends LitElement {
   }
 
   protected override willUpdate(changed: Map<string, unknown>): void {
-    if (changed.has("sessionId")) {
-      this.savePreviousSessionScrollPosition(changed.get("sessionId"));
+    if (changed.has("sessionId") || changed.has("scrollKey")) {
+      this.savePreviousScrollPosition(changed.has("scrollKey") ? changed.get("scrollKey") : changed.get("sessionId"));
       this.prepareSessionUiState();
     } else if (changed.has("notificationInbox") && this.notificationTargetChanged(changed.get("notificationInbox"))) {
       this.pendingNotificationFocus = undefined;
@@ -355,14 +356,14 @@ export class ChatView extends LitElement {
   protected override updated(changed: Map<string, unknown>): void {
     if (changed.has("loadingMore") && !this.loadingMore) this.loadMoreRequested = false;
     if (changed.has("hasMore") && !this.hasMore) this.loadMoreRequested = false;
-    if (changed.has("sessionId")) this.restoreScrollPosition();
+    if (changed.has("sessionId") || changed.has("scrollKey")) this.restoreScrollPosition();
     const openedAsk = changed.has("pendingAsk") && this.isNewPendingAsk(changed.get("pendingAsk"));
     const openedDialog = changed.has("pendingDialogs") && this.isNewOpenDialog(changed.get("pendingDialogs"));
     // The form uses the transcript scroller. Start a new long form at question
     // one rather than applying the usual live-tail scroll and landing at its end.
-    if (!changed.has("sessionId") && openedAsk && this.pinnedToBottom) this.scrollToOpenAsk();
-    else if (!changed.has("sessionId") && openedDialog && this.pinnedToBottom) this.scrollToOpenDialog();
-    else if (!changed.has("sessionId") && (changed.has("messages") || changed.has("pendingAsk") || changed.has("pendingDialogs") || changed.has("closedDialogs")) && this.pinnedToBottom) this.scrollToBottom();
+    if (!changed.has("sessionId") && !changed.has("scrollKey") && openedAsk && this.pinnedToBottom) this.scrollToOpenAsk();
+    else if (!changed.has("sessionId") && !changed.has("scrollKey") && openedDialog && this.pinnedToBottom) this.scrollToOpenDialog();
+    else if (!changed.has("sessionId") && !changed.has("scrollKey") && (changed.has("messages") || changed.has("pendingAsk") || changed.has("pendingDialogs") || changed.has("closedDialogs")) && this.pinnedToBottom) this.scrollToBottom();
     if (changed.has("messages") || changed.has("messageStart") || changed.has("messageTotal") || changed.has("hasMore") || changed.has("loadingMore")) this.scheduleConversationRailUpdate();
     if (changed.has("messages") || changed.has("messageStart") || changed.has("hasMore") || changed.has("loadingMore") || changed.has("pendingAsk") || changed.has("pendingDialogs") || changed.has("closedDialogs")) this.continuePendingScrollRestore();
     if (changed.has("messages") || changed.has("hasMore") || changed.has("loadingMore")) this.requestLoadMoreIfNeeded();
@@ -1165,11 +1166,11 @@ export class ChatView extends LitElement {
   }
 
   restoreScrollPosition() {
-    const sessionId = this.sessionId;
+    const sessionId = this.scrollStorageKey();
     if (this.restoreScrollFrame !== undefined) cancelAnimationFrame(this.restoreScrollFrame);
     this.restoreScrollFrame = requestAnimationFrame(() => {
       this.restoreScrollFrame = undefined;
-      if (this.sessionId !== sessionId) return;
+      if (this.scrollStorageKey() !== sessionId) return;
       this.withSuppressedScrollSave(() => {
         if (this.pendingAsk !== undefined && this.scrollController.readPosition(sessionId) === undefined && this.alignOpenAskToTop()) return;
         if (this.pendingDialogs.length > 0 && this.scrollController.readPosition(sessionId) === undefined && this.alignOpenDialogToTop()) return;
@@ -1182,10 +1183,10 @@ export class ChatView extends LitElement {
   private continuePendingScrollRestore(): void {
     const sessionId = this.pendingScrollRestoreSessionId;
     const position = this.pendingScrollRestorePosition;
-    if (sessionId === undefined || position === undefined || sessionId !== this.sessionId || this.restoreScrollFrame !== undefined) return;
+    if (sessionId === undefined || position === undefined || sessionId !== this.scrollStorageKey() || this.restoreScrollFrame !== undefined) return;
     this.restoreScrollFrame = requestAnimationFrame(() => {
       this.restoreScrollFrame = undefined;
-      if (this.sessionId !== sessionId) return;
+      if (this.scrollStorageKey() !== sessionId) return;
       this.withSuppressedScrollSave(() => {
         const result = this.scrollController.restoreExplicitPosition(position, this.chat, this.scrollAnchorElements(), { fallbackToBottom: this.shouldFallbackToBottomForMissingAnchor() });
         this.handleScrollRestoreResult(sessionId, result);
@@ -1272,16 +1273,20 @@ export class ChatView extends LitElement {
     settle();
   }
 
-  saveScrollPosition(sessionId = this.sessionId) {
+  saveScrollPosition(sessionId = this.scrollStorageKey()) {
     if (!sessionId) return;
     this.scrollController.savePosition(sessionId, this.chat, this.scrollAnchorElements());
   }
 
   private scheduleScrollPositionSave() {
-    const sessionId = this.sessionId;
+    const sessionId = this.scrollStorageKey();
     this.scrollController.scheduleSave(sessionId, (scheduledSessionId) => {
-      if (this.sessionId === scheduledSessionId) this.saveScrollPosition(scheduledSessionId);
+      if (this.scrollStorageKey() === scheduledSessionId) this.saveScrollPosition(scheduledSessionId);
     });
+  }
+
+  private scrollStorageKey(): string {
+    return this.scrollKey || this.sessionId;
   }
 
   private scheduleConversationRailUpdate(): void {

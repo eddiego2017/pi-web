@@ -25,6 +25,7 @@ type PendingAttachment = CapturedAttachment & { id: string };
 export class PromptEditor extends LitElement {
   @property({ type: Boolean }) disabled = false;
   @property() sessionId?: string;
+  @property() draftKey?: string;
   @property() cwd?: string;
   @property() machineId = "local";
   @property() projectId?: string;
@@ -63,12 +64,13 @@ export class PromptEditor extends LitElement {
   private explicitShiftKeyActive = false;
 
   protected override willUpdate(changed: PropertyValues<this>) {
-    if (!changed.has("sessionId") && !changed.has("machineId")) return;
+    if (!changed.has("sessionId") && !changed.has("machineId") && !changed.has("draftKey")) return;
     const previousSessionId = changed.has("sessionId") ? changed.get("sessionId") : this.sessionId;
     const previousMachineId = changed.has("machineId") ? changed.get("machineId") : this.machineId;
-    const previousKey = draftStorageKey(previousMachineId, previousSessionId);
+    const previousDraftKey = changed.has("draftKey") ? changed.get("draftKey") : this.draftKey;
+    const previousKey = draftStorageKey(previousMachineId, previousSessionId, previousDraftKey);
     if (previousKey !== undefined) saveDraft(previousKey, this.draft);
-    const currentKey = draftStorageKey(this.machineId, this.sessionId);
+    const currentKey = draftStorageKey(this.machineId, this.sessionId, this.draftKey);
     this.draft = currentKey !== undefined ? loadDraft(currentKey) : "";
     this.currentInputMode = inputModeForDraft(this.draft);
     this.completions = [];
@@ -92,7 +94,7 @@ export class PromptEditor extends LitElement {
 
   protected override updated(changed: PropertyValues) {
     if (changed.has("disabled")) this.updateEditorDisabledState();
-    if (changed.has("sessionId") || changed.has("machineId")) this.syncEditorDoc();
+    if (changed.has("sessionId") || changed.has("machineId") || changed.has("draftKey")) this.syncEditorDoc();
   }
 
   override disconnectedCallback(): void {
@@ -326,7 +328,7 @@ export class PromptEditor extends LitElement {
 
   private updateDraft(value: string) {
     this.draft = value;
-    const key = draftStorageKey(this.machineId, this.sessionId);
+    const key = draftStorageKey(this.machineId, this.sessionId, this.draftKey);
     if (key !== undefined) saveDraft(key, this.draft);
     const nextInputMode = inputModeForDraft(this.draft);
     if (!inputModesEqual(nextInputMode, this.currentInputMode)) this.currentInputMode = nextInputMode;
@@ -484,7 +486,7 @@ export class PromptEditor extends LitElement {
   private resetComposer() {
     this.draft = "";
     this.currentInputMode = { kind: "normal" };
-    const key = draftStorageKey(this.machineId, this.sessionId);
+    const key = draftStorageKey(this.machineId, this.sessionId, this.draftKey);
     if (key !== undefined) clearDraft(key);
     this.completions = [];
     this.attachments = [];
@@ -510,9 +512,10 @@ function sessionStatusRenderEqual(a: SessionStatus | undefined, b: SessionStatus
     && a.thinkingLevel === b.thinkingLevel;
 }
 
-function draftStorageKey(machineId: unknown, sessionId: unknown): string | undefined {
+function draftStorageKey(machineId: unknown, sessionId: unknown, tabId?: unknown): string | undefined {
   if (typeof machineId !== "string" || machineId === "") return undefined;
   if (typeof sessionId !== "string" || sessionId === "") return undefined;
+  if (typeof tabId === "string" && tabId !== "") return tabId;
   return machineSessionKey(machineId, sessionId);
 }
 

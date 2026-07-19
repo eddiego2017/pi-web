@@ -90,6 +90,7 @@ export function routeFromMachineNavigationSnapshot(snapshot: MachineNavigationSn
     projectId: snapshot.projectId,
     workspaceId: snapshot.workspaceId,
     sessionId: snapshot.sessionId,
+    sessionSpecified: true,
     tool: snapshot.tool,
     view: snapshot.view === "navigation" ? undefined : snapshot.view,
   };

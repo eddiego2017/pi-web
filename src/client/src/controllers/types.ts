@@ -12,5 +12,6 @@ export type UpdateUrl = (options?: { replace?: boolean | undefined }) => void;
 export interface RouteTarget {
   workspaceId?: string | undefined;
   sessionId?: string | undefined;
+  sessionSpecified?: boolean | undefined;
   updateUrl?: boolean | undefined;
 }

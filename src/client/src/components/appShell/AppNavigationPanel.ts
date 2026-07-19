@@ -55,6 +55,7 @@ export class AppNavigationPanel extends LitElement {
   @property({ attribute: false }) onDeleteWorkspace?: (workspace: Workspace) => void | Promise<void>;
   @property({ attribute: false }) onStartSession?: () => void | Promise<void>;
   @property({ attribute: false }) onSelectSession?: (session: SessionInfo) => void | Promise<void>;
+  @property({ attribute: false }) onOpenSessionInNewTab?: (session: SessionInfo) => void | Promise<void>;
   @property({ attribute: false }) onArchiveSession?: (session: SessionInfo) => void | Promise<void>;
   @property({ attribute: false }) onArchiveSessionWithDescendants?: (session: SessionInfo) => void | Promise<void>;
   @property({ attribute: false }) onArchiveSessions?: (sessions: SessionInfo[]) => void | Promise<void>;
@@ -173,6 +174,7 @@ export class AppNavigationPanel extends LitElement {
         .onArchivedCollapsed=${() => this.onArchivedCollapsed?.()}
         .onStart=${() => this.onStartSession?.()}
         .onSelect=${(session: SessionInfo) => this.onSelectSession?.(session)}
+        .onOpenInNewTab=${(session: SessionInfo) => this.onOpenSessionInNewTab?.(session)}
         .onArchive=${(session: SessionInfo) => this.onArchiveSession?.(session)}
         .onArchiveWithDescendants=${(session: SessionInfo) => this.onArchiveSessionWithDescendants?.(session)}
         .onArchiveMany=${(sessions: SessionInfo[]) => this.onArchiveSessions?.(sessions)}

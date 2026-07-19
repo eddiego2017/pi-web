@@ -2,153 +2,156 @@ import { describe, expect, it } from "vitest";
 import { initialAppState, type AppState } from "./appState";
 import type { Machine, Project, SessionActivity, SessionInfo, SessionStatus, Workspace } from "./api";
 import type { KeyValueStorage } from "./controllers/sessionStorageMemory";
-import { navigationForOpenSessionTab, OpenSessionTabStore, openSessionTabContext, openSessionTabFromState, openSessionTabLabel, openSessionTabSignal, SESSION_TABS_STORAGE_KEY, type OpenSessionTab } from "./openSessionTabs";
+import { APP_TABS_STORAGE_KEY, AppTabStore, appTabContext, appTabLabel, appTabLocationFromState, appTabSignal, blankAppTabLocationFromState, navigationForAppTab, type AppTab, type AppTabLocation } from "./openSessionTabs";
 
-const LEGACY_SESSION_TABS_STORAGE_KEY = "pi-web:open-session-tabs:v1";
+const LEGACY_SESSION_TABS_STORAGE_KEY = "pi-web:session-tabs:v2";
 
-describe("OpenSessionTabStore", () => {
-  it("opens each machine session once and refreshes its snapshot in place", () => {
-    const store = new OpenSessionTabStore(memoryStorage());
+describe("AppTabStore", () => {
+  it("uses stable tab identities and allows the same session in multiple tabs", () => {
+    const store = new AppTabStore(memoryStorage(), undefined, idSequence("tab-one", "tab-two"));
 
-    store.open(tab("one"));
-    store.open({ ...tab("two"), navigation: { ...tab("two").navigation, view: "core:workspace.git" } });
-    store.open({ ...tab("one"), sessionName: "Renamed" });
+    store.create(location("one"));
+    store.create(location("one"));
 
-    expect(store.list().map((candidate) => candidate.sessionId)).toEqual(["one", "two"]);
-    expect(store.list()[0]?.sessionName).toBe("Renamed");
+    expect(store.state().tabs.map((tab) => ({ id: tab.id, sessionId: tab.sessionId }))).toEqual([
+      { id: "tab-one", sessionId: "one" },
+      { id: "tab-two", sessionId: "one" },
+    ]);
+    expect(store.state().activeTabId).toBe("tab-two");
   });
 
-  it("persists tabs in shared versioned storage and repairs malformed entries", () => {
-    const storage = memoryStorage();
-    const store = new OpenSessionTabStore(storage, undefined);
-    store.open(tab("one"));
+  it("replaces only the active tab when navigation changes", () => {
+    const store = new AppTabStore(memoryStorage(), undefined, idSequence("tab-one", "tab-two"));
+    store.create(location("one"));
+    store.create(location("two"));
 
-    expect(JSON.parse(storage.getItem(SESSION_TABS_STORAGE_KEY) ?? "{}")).toMatchObject({ version: 2, tabs: [tab("one")] });
-    expect(new OpenSessionTabStore(storage, undefined).list()).toEqual([tab("one")]);
+    store.replaceActive(location("three"));
 
-    storage.setItem(SESSION_TABS_STORAGE_KEY, JSON.stringify({
-      version: 2,
-      tabs: [tab("one"), { ...tab("bad"), navigation: { ...tab("bad").navigation, sessionId: "different" } }, tab("one"), null],
-    }));
-    expect(new OpenSessionTabStore(storage, undefined).list().map((candidate) => candidate.sessionId)).toEqual(["one"]);
-    const repaired: unknown = JSON.parse(storage.getItem(SESSION_TABS_STORAGE_KEY) ?? "{}");
-    expect(repaired).toMatchObject({ tabs: [tab("one")] });
+    expect(store.state().tabs.map((tab) => [tab.id, tab.sessionId])).toEqual([
+      ["tab-one", "one"],
+      ["tab-two", "three"],
+    ]);
   });
 
-  it("migrates the current browser tab's legacy session storage only after local storage succeeds", () => {
+  it("persists tab order and the active tab in page-scoped storage", () => {
     const storage = memoryStorage();
-    const legacyStorage = memoryStorage({
-      [LEGACY_SESSION_TABS_STORAGE_KEY]: JSON.stringify({ version: 1, tabs: [tab("one")] }),
+    const first = new AppTabStore(storage, undefined, idSequence("tab-one", "tab-two"));
+    first.create(location("one"));
+    first.create(location("two"));
+    first.activate("tab-one");
+
+    expect(JSON.parse(storage.getItem(APP_TABS_STORAGE_KEY) ?? "{}")).toMatchObject({
+      version: 3,
+      activeTabId: "tab-one",
+      tabs: [{ id: "tab-one" }, { id: "tab-two" }],
     });
-
-    expect(new OpenSessionTabStore(storage, legacyStorage).list()).toEqual([tab("one")]);
-    expect(JSON.parse(storage.getItem(SESSION_TABS_STORAGE_KEY) ?? "{}")).toMatchObject({ version: 2, tabs: [tab("one")] });
-    expect(legacyStorage.getItem(LEGACY_SESSION_TABS_STORAGE_KEY)).toBeNull();
-
-    const unavailableStorage = throwingStorage();
-    const retainedLegacyStorage = memoryStorage({
-      [LEGACY_SESSION_TABS_STORAGE_KEY]: JSON.stringify({ version: 1, tabs: [tab("two")] }),
+    expect(new AppTabStore(storage, undefined).state()).toMatchObject({
+      activeTabId: "tab-one",
+      tabs: [
+        { id: "tab-one", sessionId: "one" },
+        { id: "tab-two", sessionId: "two" },
+      ],
     });
-    expect(new OpenSessionTabStore(unavailableStorage, retainedLegacyStorage).list()).toEqual([tab("two")]);
-    expect(retainedLegacyStorage.getItem(LEGACY_SESSION_TABS_STORAGE_KEY)).not.toBeNull();
   });
 
-  it("drops corrupted storage, ignores unsupported future versions, and falls back to memory", () => {
-    const corrupted = memoryStorage({ [SESSION_TABS_STORAGE_KEY]: "{broken" });
-    expect(new OpenSessionTabStore(corrupted, undefined).list()).toEqual([]);
-    expect(corrupted.getItem(SESSION_TABS_STORAGE_KEY)).toBeNull();
-
-    const futureValue = JSON.stringify({ version: 3, tabs: [tab("future")] });
-    const future = memoryStorage({ [SESSION_TABS_STORAGE_KEY]: futureValue });
-    const futureStore = new OpenSessionTabStore(future, undefined);
-    futureStore.open(tab("current"));
-    expect(futureStore.list()).toEqual([tab("current")]);
-    expect(future.getItem(SESSION_TABS_STORAGE_KEY)).toBe(futureValue);
-    expect(futureStore.reload()).toEqual([tab("current")]);
-
-    const unavailableStore = new OpenSessionTabStore(throwingStorage(), undefined);
-    unavailableStore.open(tab("memory"));
-    unavailableStore.open(tab("also-memory"));
-    expect(unavailableStore.list()).toEqual([tab("memory"), tab("also-memory")]);
-  });
-
-  it("reloads shared storage before mutations and when another window changes it", () => {
+  it("copies legacy local-storage session tabs without disrupting older windows", () => {
     const storage = memoryStorage();
-    const first = new OpenSessionTabStore(storage, undefined);
-    const second = new OpenSessionTabStore(storage, undefined);
+    const legacy = memoryStorage({
+      [LEGACY_SESSION_TABS_STORAGE_KEY]: JSON.stringify({ version: 2, tabs: [legacyTab("one"), legacyTab("two")] }),
+    });
+    const store = new AppTabStore(storage, legacy, idSequence("tab-one", "tab-two"));
 
-    first.open(tab("one"));
-    second.open(tab("two"));
-    expect(first.reload().map((candidate) => candidate.sessionId)).toEqual(["one", "two"]);
-
-    first.close("local:one");
-    expect(second.reload().map((candidate) => candidate.sessionId)).toEqual(["two"]);
+    expect(store.state().tabs.map((tab) => [tab.id, tab.sessionId])).toEqual([
+      ["tab-one", "one"],
+      ["tab-two", "two"],
+    ]);
+    expect(legacy.getItem(LEGACY_SESSION_TABS_STORAGE_KEY)).not.toBeNull();
   });
 
-  it("selects the right neighbor, then the left neighbor, when closing tabs", () => {
-    const store = new OpenSessionTabStore(memoryStorage());
-    store.open(tab("one"));
-    store.open(tab("two"));
-    store.open(tab("three"));
+  it("selects the right neighbor, then the left neighbor, when closing active tabs", () => {
+    const store = new AppTabStore(memoryStorage(), undefined, idSequence("tab-one", "tab-two", "tab-three"));
+    store.create(location("one"));
+    store.create(location("two"));
+    store.create(location("three"));
+    store.activate("tab-two");
 
-    expect(store.close("local:two").nextTab?.sessionId).toBe("three");
-    expect(store.close("local:three").nextTab?.sessionId).toBe("one");
-    expect(store.close("local:one").nextTab).toBeUndefined();
+    expect(store.close("tab-two").nextTab?.id).toBe("tab-three");
+    expect(store.close("tab-three").nextTab?.id).toBe("tab-one");
+    expect(store.close("tab-one").nextTab).toBeUndefined();
+    expect(store.state()).toEqual({ tabs: [], activeTabId: "" });
   });
 
-  it("closes all tabs without affecting session data", () => {
-    const storage = memoryStorage();
-    const store = new OpenSessionTabStore(storage);
-    store.open(tab("one"));
-    store.open(tab("two"));
+  it("rebinds every matching tab when a temporary session gets its permanent id", () => {
+    const store = new AppTabStore(memoryStorage(), undefined, idSequence("tab-one", "tab-two"));
+    store.create(location("pending-session"));
+    store.create(location("pending-session"));
 
-    expect(store.closeAll()).toEqual([]);
-    expect(new OpenSessionTabStore(storage).list()).toEqual([]);
+    store.replaceSession("local", "pending-session", { ...session("real-session"), name: "New session" });
+
+    expect(store.state().tabs.map((tab) => ({ sessionId: tab.sessionId, navigationSessionId: tab.navigation.sessionId }))).toEqual([
+      { sessionId: "real-session", navigationSessionId: "real-session" },
+      { sessionId: "real-session", navigationSessionId: "real-session" },
+    ]);
   });
 
-  it("retains tabs only for machines and workspace sessions that still exist", () => {
-    const store = new OpenSessionTabStore(memoryStorage(), undefined);
-    store.open(tab("local-session"));
-    store.open(tab("remote-session", "remote"));
+  it("keeps unavailable session tabs instead of silently removing them", () => {
+    const store = new AppTabStore(memoryStorage(), undefined, idSequence("tab-one", "tab-two"));
+    store.create(location("one"));
+    store.create(location("one"));
 
-    expect(store.retainMachines(new Set(["local"])).map((candidate) => candidate.sessionId)).toEqual(["local-session"]);
+    store.markSessionsUnavailable("local", new Set(["one"]));
+    expect(store.state().tabs.every((tab) => tab.unavailable === true)).toBe(true);
 
-    store.open(tab("stale"));
-    const refreshedSession = { ...session("local-session"), name: "Refreshed" };
-    expect(store.reconcileWorkspaceSessions("local", "workspace", [refreshedSession]).map((candidate) => candidate.sessionId)).toEqual(["local-session"]);
-    expect(store.list()[0]?.sessionName).toBe("Refreshed");
+    store.reconcileWorkspaceSessions("local", "workspace", [{ ...session("one"), name: "Available again" }]);
+    expect(store.state().tabs.every((tab) => tab.unavailable !== true && tab.sessionName === "Available again")).toBe(true);
+  });
 
-    store.open(tab("project-session"));
-    expect(store.removeProject("local", "project")).toEqual([]);
+  it("marks only missing workspace sessions unavailable during reconciliation", () => {
+    const store = new AppTabStore(memoryStorage(), undefined, idSequence("tab-one", "tab-two", "tab-blank"));
+    store.create(location("one"));
+    store.create(location("two"));
+    store.create(blankLocation());
+
+    store.reconcileWorkspaceSessions("local", "workspace", [{ ...session("one"), name: "Refreshed" }]);
+
+    expect(store.state().tabs.map((tab) => ({ sessionId: tab.sessionId, name: tab.sessionName, unavailable: tab.unavailable }))).toEqual([
+      { sessionId: "one", name: "Refreshed", unavailable: undefined },
+      { sessionId: "two", name: "two", unavailable: true },
+      { sessionId: undefined, name: undefined, unavailable: undefined },
+    ]);
   });
 });
 
-describe("open session tab presentation", () => {
-  it("prefers the session name, then first message, then id for labels", () => {
-    expect(openSessionTabLabel({ sessionName: " Named ", firstMessage: "Prompt", sessionId: "abcdefghij" })).toBe("Named");
-    expect(openSessionTabLabel({ firstMessage: "Prompt", sessionId: "abcdefghij" })).toBe("Prompt");
-    expect(openSessionTabLabel({ firstMessage: "", sessionId: "abcdefghij" })).toBe("abcdefgh");
+describe("app tab presentation", () => {
+  it("labels blank tabs and prefers session name, first message, then id", () => {
+    expect(appTabLabel({ firstMessage: "", sessionId: undefined })).toBe("New tab");
+    expect(appTabLabel({ sessionName: " Named ", firstMessage: "Prompt", sessionId: "abcdefghij" })).toBe("Named");
+    expect(appTabLabel({ firstMessage: "Prompt", sessionId: "abcdefghij" })).toBe("Prompt");
+    expect(appTabLabel({ firstMessage: "", sessionId: "abcdefghij" })).toBe("abcdefgh");
   });
 
   it("adds machine context only when needed", () => {
-    const candidate = tab("one", "remote");
-    expect(openSessionTabContext(candidate, false)).toBe("project · main");
-    expect(openSessionTabContext(candidate, true)).toBe("Remote · project · main");
+    const candidate = appTab("tab", location("one", "remote"));
+    expect(appTabContext(candidate, false)).toBe("project · main");
+    expect(appTabContext(candidate, true)).toBe("Remote · project · main");
   });
 
   it("prioritizes sending and error signals over active status", () => {
     const status = sessionStatus("one", true);
     const error: SessionActivity = { sessionId: "one", phase: "error", label: "Failed", at: "now" };
-    expect(openSessionTabSignal(status, error, true)).toBe("sending");
-    expect(openSessionTabSignal(status, error, false)).toBe("error");
-    expect(openSessionTabSignal(status, undefined, false)).toBe("active");
-    expect(openSessionTabSignal(sessionStatus("one", false), undefined, false)).toBeUndefined();
+    expect(appTabSignal(status, error, true)).toBe("sending");
+    expect(appTabSignal(status, error, false)).toBe("error");
+    expect(appTabSignal(status, undefined, false)).toBe("active");
+    expect(appTabSignal(sessionStatus("one", false), undefined, false)).toBeUndefined();
   });
 
-  it("always opens a switched session in chat while retaining its workspace surface", () => {
-    const candidate: OpenSessionTab = { ...tab("one"), navigation: { ...tab("one").navigation, tool: "core:workspace.files", view: "core:workspace.files", surface: { selectedFilePath: "src/main.ts" } } };
+  it("opens a switched tab in chat while retaining its workspace surface", () => {
+    const candidate = appTab("tab", {
+      ...location("one"),
+      navigation: { ...location("one").navigation, tool: "core:workspace.files", view: "core:workspace.files", surface: { selectedFilePath: "src/main.ts" } },
+    });
 
-    expect(navigationForOpenSessionTab(candidate)).toMatchObject({
+    expect(navigationForAppTab(candidate)).toMatchObject({
       tool: "core:workspace.files",
       view: "chat",
       surface: { selectedFilePath: "src/main.ts" },
@@ -156,8 +159,8 @@ describe("open session tab presentation", () => {
   });
 });
 
-describe("openSessionTabFromState", () => {
-  it("captures the selected session and its current workspace surface", () => {
+describe("appTabLocationFromState", () => {
+  it("captures the selected session and blank tabs retain workspace context", () => {
     const state: AppState = {
       ...initialAppState(),
       selectedMachine: machine("remote"),
@@ -169,32 +172,29 @@ describe("openSessionTabFromState", () => {
       selectedDiffPath: "src/main.ts",
     };
 
-    expect(openSessionTabFromState(state)).toMatchObject({
-      key: "remote:session",
+    expect(appTabLocationFromState(state)).toMatchObject({
       machineId: "remote",
       projectId: "project",
       workspaceId: "workspace",
       sessionId: "session",
-      navigation: {
-        machineId: "remote",
-        projectId: "project",
-        workspaceId: "workspace",
-        sessionId: "session",
-        view: "core:workspace.git",
-        tool: "core:workspace.git",
-        surface: { selectedDiffPath: "src/main.ts" },
-      },
+      navigation: { sessionId: "session", surface: { selectedDiffPath: "src/main.ts" } },
     });
-  });
-
-  it("does not create a tab without a complete selected context", () => {
-    expect(openSessionTabFromState({ ...initialAppState(), selectedSession: session("session") })).toBeUndefined();
+    expect(blankAppTabLocationFromState(state)).toMatchObject({
+      machineId: "remote",
+      projectId: "project",
+      workspaceId: "workspace",
+      sessionId: undefined,
+      navigation: { sessionId: undefined, view: "chat" },
+    });
   });
 });
 
-function tab(sessionId: string, machineId = "local"): OpenSessionTab {
+function appTab(id: string, candidate: AppTabLocation): AppTab {
+  return { ...candidate, id };
+}
+
+function location(sessionId: string, machineId = "local"): AppTabLocation {
   return {
-    key: `${machineId}:${sessionId}`,
     machineId,
     machineName: machineId === "local" ? "local" : "Remote",
     projectId: "project",
@@ -218,6 +218,15 @@ function tab(sessionId: string, machineId = "local"): OpenSessionTab {
   };
 }
 
+function blankLocation(): AppTabLocation {
+  const candidate = location("unused");
+  return { ...candidate, sessionId: undefined, sessionPath: undefined, sessionName: undefined, navigation: { ...candidate.navigation, sessionId: undefined } };
+}
+
+function legacyTab(sessionId: string) {
+  return { key: `local:${sessionId}`, ...location(sessionId) };
+}
+
 function machine(id: string): Machine {
   return { id, name: id, kind: id === "local" ? "local" : "remote", createdAt: "now", updatedAt: "now" };
 }
@@ -231,7 +240,7 @@ function workspace(id: string, projectId: string): Workspace {
 }
 
 function session(id: string): SessionInfo {
-  return { id, path: `/tmp/project/.pi/sessions/${id}`, cwd: "/tmp/project", name: "Session", created: "now", modified: "now", messageCount: 0, firstMessage: "" };
+  return { id, path: `/tmp/project/.pi/sessions/${id}`, cwd: "/tmp/project", name: id, created: "now", modified: "now", messageCount: 0, firstMessage: "" };
 }
 
 function sessionStatus(sessionId: string, isStreaming: boolean): SessionStatus {
@@ -247,19 +256,16 @@ function sessionStatus(sessionId: string, isStreaming: boolean): SessionStatus {
   };
 }
 
+function idSequence(...ids: string[]): () => string {
+  let index = 0;
+  return () => ids[index++] ?? `tab-${String(index)}`;
+}
+
 function memoryStorage(initial: Record<string, string> = {}): KeyValueStorage {
   const values = new Map(Object.entries(initial));
   return {
     getItem: (key) => values.get(key) ?? null,
     setItem: (key, value) => { values.set(key, value); },
     removeItem: (key) => { values.delete(key); },
-  };
-}
-
-function throwingStorage(): KeyValueStorage {
-  return {
-    getItem: () => { throw new DOMException("Storage unavailable", "SecurityError"); },
-    setItem: () => { throw new DOMException("Storage unavailable", "SecurityError"); },
-    removeItem: () => { throw new DOMException("Storage unavailable", "SecurityError"); },
   };
 }

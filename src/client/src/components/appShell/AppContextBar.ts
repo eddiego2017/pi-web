@@ -97,7 +97,7 @@ export class AppContextBar extends LitElement {
   private renderSessionSwitchButton() {
     if (this.onShowSessions === undefined) return null;
     return html`
-      <button type="button" class="context-action-button session-switch-button" title="Switch open sessions" aria-label="Switch open sessions" @click=${(event: MouseEvent) => { event.stopPropagation(); this.onShowSessions?.(); }}>
+      <button type="button" class="context-action-button session-switch-button" title="Switch tabs" aria-label="Switch tabs" @click=${(event: MouseEvent) => { event.stopPropagation(); this.onShowSessions?.(); }}>
         <svg class="context-action-icon session-switch-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
           <rect x="7" y="4" width="13" height="13" rx="2"></rect>
           <rect x="4" y="7" width="13" height="13" rx="2"></rect>

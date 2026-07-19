@@ -56,6 +56,7 @@ export interface SessionControllerDependencies {
   replacePromptEditorText?: (replacement: PromptEditorTextReplacement) => void | Promise<void>;
   onSelectedSessionReady?: (selection: SelectedSessionReady) => void;
   onSessionsDeleted?: (machineId: string, sessionIds: readonly string[]) => void;
+  onSessionReplaced?: (machineId: string, previousSessionId: string, session: SessionInfo) => void;
   onWorkspaceSessionsLoaded?: (machineId: string, workspaceId: string, sessions: readonly SessionInfo[]) => void;
 }
 
@@ -110,6 +111,7 @@ export class SessionController {
   private readonly replacePromptEditorText: SessionControllerDependencies["replacePromptEditorText"];
   private readonly onSelectedSessionReady: SessionControllerDependencies["onSelectedSessionReady"];
   private readonly onSessionsDeleted: NonNullable<SessionControllerDependencies["onSessionsDeleted"]>;
+  private readonly onSessionReplaced: NonNullable<SessionControllerDependencies["onSessionReplaced"]>;
   private readonly onWorkspaceSessionsLoaded: NonNullable<SessionControllerDependencies["onWorkspaceSessionsLoaded"]>;
   private selectionSeq = 0;
   private disposed = false;
@@ -143,6 +145,7 @@ export class SessionController {
     this.replacePromptEditorText = deps.replacePromptEditorText;
     this.onSelectedSessionReady = deps.onSelectedSessionReady;
     this.onSessionsDeleted = deps.onSessionsDeleted ?? (() => undefined);
+    this.onSessionReplaced = deps.onSessionReplaced ?? (() => undefined);
     this.onWorkspaceSessionsLoaded = deps.onWorkspaceSessionsLoaded ?? (() => undefined);
   }
 
@@ -1189,6 +1192,7 @@ export class SessionController {
     rememberCachedNewSession(session, pending.machineId);
     moveDraft(machineSessionKey(pending.machineId, tempId), machineSessionKey(pending.machineId, session.id));
     const cachedSession = markCachedNewSessionInfo(session, pending.machineId);
+    this.onSessionReplaced(pending.machineId, tempId, cachedSession);
     if (!this.isCurrentPendingStart(pending)) {
       this.setState({ clientQueuedSessionMessages: omitKey(this.getState().clientQueuedSessionMessages, tempId) });
       await this.flushQueuedPendingSends(cachedSession, pending.machineId, queuedSends);
@@ -1296,6 +1300,7 @@ export class SessionController {
       moveDraft(this.sessionCacheKey(session.id), this.sessionCacheKey(replacement.id));
       forgetCachedNewSession(session.id, machineId);
       const cachedReplacement = markCachedNewSessionInfo(replacement, machineId);
+      this.onSessionReplaced(machineId, session.id, cachedReplacement);
       this.setState({ sessions: [cachedReplacement, ...this.getState().sessions.filter((candidate) => candidate.id !== session.id)], error: "" });
       await this.selectSession(cachedReplacement, { updateUrl: false });
       this.updateUrl(options?.updateUrl === false ? { replace: true } : undefined);

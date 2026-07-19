@@ -136,6 +136,7 @@ describe("routeFromMachineNavigationSnapshot", () => {
       projectId: "project",
       workspaceId: "workspace",
       sessionId: "session",
+      sessionSpecified: true,
       tool: "git:workspace.git",
       view: undefined,
     });
