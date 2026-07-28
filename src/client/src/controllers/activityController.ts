@@ -29,6 +29,11 @@ export class ActivityController {
     const isSelectedMachine = selectedMachineId(state) === machineId;
     const currentMachineActivities = state.machineActivities[machineId] ?? (isSelectedMachine ? state.workspaceActivities : {});
     const nextMachineActivities = applyWorkspaceActivityToMap(currentMachineActivities, activity);
+    // A remote machine may run an older server that republishes an unchanged
+    // summary per streamed token. Only `updatedAt` differs then, and nothing
+    // renders it, so committing new state objects would rebuild the whole app
+    // for no visible change.
+    if (workspaceActivityMapsRenderEqual(currentMachineActivities, nextMachineActivities)) return;
     this.setState({
       machineActivities: { ...state.machineActivities, [machineId]: nextMachineActivities },
       ...(isSelectedMachine ? { workspaceActivities: nextMachineActivities } : {}),
@@ -52,6 +57,18 @@ export function indexWorkspaceActivities(snapshot: WorkspaceActivityResponse): R
     if (isWorkspaceActivityActive(activity)) activities[activity.cwd] = activity;
   }
   return activities;
+}
+
+function workspaceActivityMapsRenderEqual(current: Record<string, WorkspaceActivity>, next: Record<string, WorkspaceActivity>): boolean {
+  const cwds = Object.keys(next);
+  if (cwds.length !== Object.keys(current).length) return false;
+  return cwds.every((cwd) => {
+    const before = current[cwd];
+    const after = next[cwd];
+    return after !== undefined
+      && before?.hasSessionActivity === after.hasSessionActivity
+      && before.hasTerminalActivity === after.hasTerminalActivity;
+  });
 }
 
 export function applyWorkspaceActivityToMap(current: Record<string, WorkspaceActivity>, activity: WorkspaceActivity): Record<string, WorkspaceActivity> {

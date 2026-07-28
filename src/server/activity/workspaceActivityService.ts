@@ -18,6 +18,7 @@ interface TerminalRecord {
 export class WorkspaceActivityService {
   private readonly sessions = new Map<string, SessionRecord>();
   private readonly terminals = new Map<string, TerminalRecord>();
+  private readonly publishedSummaries = new Map<string, string>();
 
   constructor(private readonly publisher?: WorkspaceActivityPublisher) {}
 
@@ -91,7 +92,17 @@ export class WorkspaceActivityService {
 
   private publishCwd(cwd: string | undefined): void {
     if (cwd === undefined || cwd === "") return;
-    this.publisher?.publishRealtime({ type: "workspace.activity", activity: this.summaryForCwd(cwd) });
+    const activity = this.summaryForCwd(cwd);
+    // A streaming session republishes status/activity on every token, but the
+    // workspace-level flags only flip when a run or terminal starts and stops.
+    // Clients rebuild whole-app activity state per event, so an unchanged
+    // summary costs a render per token; publish only real transitions. Clients
+    // resynchronize from the full snapshot when a realtime socket reconnects,
+    // so skipped no-op events cannot leave them stale.
+    const signature = `${String(activity.hasSessionActivity)}|${String(activity.hasTerminalActivity)}`;
+    if (this.publishedSummaries.get(cwd) === signature) return;
+    this.publishedSummaries.set(cwd, signature);
+    this.publisher?.publishRealtime({ type: "workspace.activity", activity });
   }
 
   private activeCwds(): string[] {

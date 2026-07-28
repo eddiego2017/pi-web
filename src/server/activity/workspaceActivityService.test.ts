@@ -45,6 +45,39 @@ describe("WorkspaceActivityService", () => {
     expect(events.at(-1)).toMatchObject({ type: "workspace.activity", activity: { cwd: "/repo", hasSessionActivity: false } });
   });
 
+  it("does not republish an unchanged workspace summary while a session streams", () => {
+    const events: RealtimeEvent[] = [];
+    const service = new WorkspaceActivityService({ publishRealtime: (event) => events.push(event) });
+
+    service.applySessionStatus("/repo", status({ isStreaming: true }));
+    service.applySessionActivity("/repo", { sessionId: "s1", phase: "active", label: "receiving response", at: "t1" });
+    service.applySessionActivity("/repo", { sessionId: "s1", phase: "active", label: "receiving response", at: "t2" });
+    service.applySessionStatus("/repo", status({ isStreaming: true }));
+
+    expect(events).toHaveLength(1);
+
+    service.applySessionStatus("/repo", status({ isStreaming: false }));
+
+    expect(events).toHaveLength(2);
+    expect(events.at(-1)).toMatchObject({ type: "workspace.activity", activity: { cwd: "/repo", hasSessionActivity: false } });
+
+    service.applySessionStatus("/repo", status({ isStreaming: true }));
+
+    expect(events).toHaveLength(3);
+    expect(events.at(-1)).toMatchObject({ type: "workspace.activity", activity: { cwd: "/repo", hasSessionActivity: true } });
+  });
+
+  it("publishes when a terminal changes a workspace that already has session activity", () => {
+    const events: RealtimeEvent[] = [];
+    const service = new WorkspaceActivityService({ publishRealtime: (event) => events.push(event) });
+
+    service.applySessionStatus("/repo", status({ isStreaming: true }));
+    service.updateTerminal({ id: "t1", cwd: "/repo", exited: false });
+
+    expect(events).toHaveLength(2);
+    expect(events.at(-1)).toMatchObject({ activity: { cwd: "/repo", hasSessionActivity: true, hasTerminalActivity: true } });
+  });
+
   it("clears stale active activity when an idle status arrives", () => {
     const events: RealtimeEvent[] = [];
     const service = new WorkspaceActivityService({ publishRealtime: (event) => events.push(event) });

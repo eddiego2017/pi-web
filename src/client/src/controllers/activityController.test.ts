@@ -105,4 +105,28 @@ describe("ActivityController", () => {
       { "/snapshot": activity("/snapshot"), "/live": activity("/live") },
     ]);
   });
+
+  it("ignores repeated activity that only changes the timestamp", () => {
+    let state: AppState = { ...initialAppState(), selectedMachine: { id: "local", name: "Local", kind: "local", createdAt: "now", updatedAt: "now" } };
+    const onActivityApplied = vi.fn();
+    const controller = new ActivityController(() => state, (patch) => { state = { ...state, ...patch }; }, { onActivityApplied });
+
+    controller.applyWorkspaceActivity(activity("/local", { updatedAt: "t1" }));
+    const afterFirst = state;
+
+    controller.applyWorkspaceActivity(activity("/local", { updatedAt: "t2" }));
+
+    expect(state).toBe(afterFirst);
+    expect(onActivityApplied).toHaveBeenCalledTimes(1);
+
+    controller.applyWorkspaceActivity(activity("/local", { updatedAt: "t3", hasTerminalActivity: true }));
+
+    expect(state).not.toBe(afterFirst);
+    expect(state.workspaceActivities["/local"]).toMatchObject({ hasTerminalActivity: true });
+
+    controller.applyWorkspaceActivity(activity("/local", { updatedAt: "t4", hasSessionActivity: false, hasTerminalActivity: false }));
+
+    expect(state.workspaceActivities).toEqual({});
+    expect(onActivityApplied).toHaveBeenCalledTimes(3);
+  });
 });
