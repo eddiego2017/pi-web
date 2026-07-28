@@ -14,7 +14,19 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("PiWebApp queued-message clear wiring", () => {
+describe("PiWebApp chat wiring", () => {
+  it("keeps empty queue and load-more callbacks stable across app renders", () => {
+    const app = createApp();
+    const state = stateWithQueuedSession();
+    setAppState(app, state);
+
+    const firstRender = renderChatView(app, state);
+    const secondRender = renderChatView(app, state);
+
+    expect(templateValueAfterMarker(secondRender, ".clientQueuedMessages=")).toBe(templateValueAfterMarker(firstRender, ".clientQueuedMessages="));
+    expect(templateValueAfterMarker(secondRender, ".onLoadMore=")).toBe(templateValueAfterMarker(firstRender, ".onLoadMore="));
+  });
+
   it("passes a stable clear-queue callback through to SessionController", () => {
     const app = createApp();
     const state = stateWithQueuedSession();

@@ -336,9 +336,9 @@ export class PromptEditor extends LitElement {
   private async refreshCompletions() {
     const trigger = this.currentTrigger();
     const version = ++this.requestVersion;
-    this.selectedIndex = 0;
+    if (this.selectedIndex !== 0) this.selectedIndex = 0;
     if (trigger === undefined) {
-      this.completions = [];
+      this.clearCompletionState();
       return;
     }
     if (trigger.kind === "command" && this.sessionId !== undefined && this.sessionId !== "" && this.cwd !== undefined && this.cwd !== "") {
@@ -395,8 +395,17 @@ export class PromptEditor extends LitElement {
 
   private closeCompletions(): boolean {
     if (!this.completions.length) return false;
-    this.completions = [];
+    this.clearCompletionState();
     return true;
+  }
+
+  private clearCompletionState(): void {
+    // Ordinary prose has no completion trigger. Keep the existing empty array
+    // and selection so each keystroke remains entirely inside CodeMirror
+    // instead of scheduling a Lit render around a large conversation.
+    if (this.completions.length === 0 && this.selectedIndex === 0) return;
+    this.completions = [];
+    this.selectedIndex = 0;
   }
 
   private handleEditorKeyDown(event: KeyboardEvent, view: EditorView): boolean {
