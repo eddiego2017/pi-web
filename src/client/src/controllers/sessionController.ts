@@ -1334,29 +1334,36 @@ export class SessionController {
   }
 
   private applyActivity(activity: SessionActivity) {
+    const state = this.getState();
+    if (sessionActivitiesEqual(state.sessionActivities[activity.sessionId], activity)) return;
     this.setState({
-      sessionActivities: { ...this.getState().sessionActivities, [activity.sessionId]: activity },
-      activity: this.getState().selectedSession?.id === activity.sessionId ? activity : this.getState().activity,
+      sessionActivities: { ...state.sessionActivities, [activity.sessionId]: activity },
+      activity: state.selectedSession?.id === activity.sessionId ? activity : state.activity,
     });
   }
 
   private applyStatus(status: SessionStatus) {
     const state = this.getState();
     const isSelected = state.selectedSession?.id === status.sessionId;
+    const statusChanged = !sessionStatusesEqual(state.sessionStatuses[status.sessionId], status);
+    const selectedStatusChanged = isSelected && !sessionStatusesEqual(state.status, status);
+    const selectedAskChanged = isSelected && !jsonValuesEqual(state.pendingAsk, status.pendingAsk);
+    const selectedDialogs = status.pendingDialogs ?? [];
+    const selectedDialogsChanged = isSelected && !jsonValuesEqual(state.pendingDialogs, selectedDialogs);
     const clearsStaleActivity = state.sessionActivities[status.sessionId]?.phase === "active" && !isSessionActive(status);
+    const messageCountPatch = sessionMessageCountPatch(state, status.sessionId, status.messageCount);
+    if (!statusChanged && !selectedStatusChanged && !selectedAskChanged && !selectedDialogsChanged && !clearsStaleActivity && Object.keys(messageCountPatch).length === 0) return;
     this.setState({
-      sessionStatuses: { ...state.sessionStatuses, [status.sessionId]: status },
-      ...sessionMessageCountPatch(state, status.sessionId, status.messageCount),
+      ...(statusChanged ? { sessionStatuses: { ...state.sessionStatuses, [status.sessionId]: status } } : {}),
+      ...messageCountPatch,
       ...(clearsStaleActivity ? { sessionActivities: omitSessionActivity(state.sessionActivities, status.sessionId) } : {}),
-      status: isSelected ? status : state.status,
-      activity: isSelected && clearsStaleActivity ? undefined : state.activity,
-      // The daemon owns whether an ask is open, so every status it publishes is
-      // authoritative for the selected session's card, including its removal.
-      ...(isSelected ? { pendingAsk: status.pendingAsk } : {}),
-      // Same for extension dialogs: the status projection is authoritative for
-      // the open list. Closed-card outcomes are event/response-driven instead,
-      // so a status without the dialog simply drops it from the open list.
-      ...(isSelected ? { pendingDialogs: status.pendingDialogs ?? [] } : {}),
+      ...(selectedStatusChanged ? { status } : {}),
+      ...(isSelected && clearsStaleActivity ? { activity: undefined } : {}),
+      // The daemon owns whether an ask is open, so every changed status it
+      // publishes is authoritative for the selected session's card.
+      ...(selectedAskChanged ? { pendingAsk: status.pendingAsk } : {}),
+      // Same for extension dialogs. Closed-card outcomes remain event/response-driven.
+      ...(selectedDialogsChanged ? { pendingDialogs: selectedDialogs } : {}),
     });
   }
 
@@ -1490,11 +1497,15 @@ export class SessionController {
   }
 
   private queueStatusUpdate(status: SessionStatus): void {
+    const latest = this.pendingStatusBySession.get(status.sessionId) ?? this.getState().sessionStatuses[status.sessionId];
+    if (sessionStatusesEqual(latest, status)) return;
     this.pendingStatusBySession.set(status.sessionId, status);
     this.schedulePendingFlush();
   }
 
   private queueActivityUpdate(activity: SessionActivity): void {
+    const latest = this.pendingActivityBySession.get(activity.sessionId) ?? this.getState().sessionActivities[activity.sessionId];
+    if (sessionActivitiesEqual(latest, activity)) return;
     this.pendingActivityBySession.set(activity.sessionId, activity);
     this.schedulePendingFlush();
   }
@@ -1794,6 +1805,52 @@ function bulkFailureMessages(failures: readonly SessionBulkFailure[]): string[] 
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function sessionActivitiesEqual(a: SessionActivity | undefined, b: SessionActivity | undefined): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  return a.sessionId === b.sessionId
+    && a.phase === b.phase
+    && a.label === b.label
+    && a.detail === b.detail
+    && a.startup === b.startup;
+}
+
+function sessionStatusesEqual(a: SessionStatus | undefined, b: SessionStatus | undefined): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  return a.sessionId === b.sessionId
+    && a.persisted === b.persisted
+    && jsonValuesEqual(a.model, b.model)
+    && a.thinkingLevel === b.thinkingLevel
+    && a.isStreaming === b.isStreaming
+    && a.isCompacting === b.isCompacting
+    && a.isBashRunning === b.isBashRunning
+    && a.pendingMessageCount === b.pendingMessageCount
+    && queuedMessagesEqual(a.queuedMessages, b.queuedMessages)
+    && a.messageCount === b.messageCount
+    && a.tokens.input === b.tokens.input
+    && a.tokens.output === b.tokens.output
+    && a.tokens.cacheRead === b.tokens.cacheRead
+    && a.tokens.cacheWrite === b.tokens.cacheWrite
+    && a.tokens.total === b.tokens.total
+    && a.cost === b.cost
+    && jsonValuesEqual(a.contextUsage, b.contextUsage)
+    && jsonValuesEqual(a.warnings, b.warnings)
+    && jsonValuesEqual(a.pendingAsk, b.pendingAsk)
+    && jsonValuesEqual(a.pendingDialogs, b.pendingDialogs);
+}
+
+function queuedMessagesEqual(a: SessionStatus["queuedMessages"], b: SessionStatus["queuedMessages"]): boolean {
+  return a === b || (a.length === b.length && a.every((message, index) => {
+    const other = b[index];
+    return other?.kind === message.kind && other.text === message.text;
+  }));
+}
+
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
+  return a === b || JSON.stringify(a) === JSON.stringify(b);
 }
 
 function sessionMessageCountPatch(state: AppState, sessionId: string, messageCount: number | undefined): Pick<Partial<AppState>, "sessions" | "selectedSession"> {

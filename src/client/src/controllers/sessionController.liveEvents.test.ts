@@ -30,6 +30,58 @@ describe("SessionController live events", () => {
     expect(state.status?.messageCount).toBe(3);
   });
 
+  it("ignores repeated status and timestamp-only activity updates after they are applied", () => {
+    const setStateCalls: Partial<AppState>[] = [];
+    const firstStatus = { ...status(oldSession.id), isStreaming: true };
+    const firstActivity: SessionActivity = { sessionId: oldSession.id, phase: "active", label: "receiving response", at: "t1" };
+    let state: AppState = { ...initialAppState(), selectedSession: oldSession, sessions: [oldSession] };
+    const controller = new SessionController(
+      () => state,
+      (patch) => { setStateCalls.push(patch); state = { ...state, ...patch }; },
+      () => undefined,
+      undefined,
+      { socket: new FakeSocket() },
+    );
+
+    controller.applyGlobalEvent({ type: "activity.update", activity: firstActivity });
+    controller.applyGlobalEvent({ type: "status.update", status: firstStatus });
+    controller.flushPendingUpdates();
+    setStateCalls.length = 0;
+
+    controller.applyGlobalEvent({ type: "activity.update", activity: { ...firstActivity, at: "t2" } });
+    controller.applyGlobalEvent({ type: "status.update", status: { ...firstStatus, queuedMessages: [], tokens: { ...firstStatus.tokens } } });
+    runPendingAnimationFrames();
+
+    expect(setStateCalls).toHaveLength(0);
+    expect(state.sessionActivities[oldSession.id]).toBe(firstActivity);
+    expect(state.sessionStatuses[oldSession.id]).toBe(firstStatus);
+  });
+
+  it("applies activity changes that affect the UI", () => {
+    const setStateCalls: Partial<AppState>[] = [];
+    const firstActivity: SessionActivity = { sessionId: oldSession.id, phase: "active", label: "receiving response", at: "t1" };
+    let state: AppState = {
+      ...initialAppState(),
+      selectedSession: oldSession,
+      sessions: [oldSession],
+      activity: firstActivity,
+      sessionActivities: { [oldSession.id]: firstActivity },
+    };
+    const controller = new SessionController(
+      () => state,
+      (patch) => { setStateCalls.push(patch); state = { ...state, ...patch }; },
+      () => undefined,
+      undefined,
+      { socket: new FakeSocket() },
+    );
+
+    controller.applyGlobalEvent({ type: "activity.update", activity: { ...firstActivity, label: "running tool", detail: "read", at: "t2" } });
+    controller.flushPendingUpdates();
+
+    expect(setStateCalls).toHaveLength(1);
+    expect(state.activity).toMatchObject({ label: "running tool", detail: "read", at: "t2" });
+  });
+
   it("applies the latest activity per session on flush", () => {
     const setStateCalls: Partial<AppState>[] = [];
     let state: AppState = { ...initialAppState(), selectedSession: oldSession, sessions: [oldSession] };
