@@ -33,7 +33,7 @@ describe("AppTabStore", () => {
     ]);
   });
 
-  it("persists tab order and the active tab in page-scoped storage", () => {
+  it("persists tab order and the active tab in browser-shared storage", () => {
     const storage = memoryStorage();
     const first = new AppTabStore(storage, undefined, idSequence("tab-one", "tab-two"));
     first.create(location("one"));
@@ -54,18 +54,75 @@ describe("AppTabStore", () => {
     });
   });
 
+  it("migrates page-scoped v3 tabs into browser-shared storage", () => {
+    const shared = memoryStorage();
+    const pageScoped = memoryStorage({
+      [APP_TABS_STORAGE_KEY]: JSON.stringify({ version: 3, activeTabId: "tab-one", tabs: [appTab("tab-one", location("one"))] }),
+    });
+
+    const store = new AppTabStore(shared, pageScoped);
+
+    expect(store.state()).toMatchObject({ activeTabId: "tab-one", tabs: [{ id: "tab-one", sessionId: "one" }] });
+    expect(JSON.parse(shared.getItem(APP_TABS_STORAGE_KEY) ?? "{}")).toMatchObject({ activeTabId: "tab-one" });
+  });
+
   it("copies legacy local-storage session tabs without disrupting older windows", () => {
-    const storage = memoryStorage();
-    const legacy = memoryStorage({
+    const storage = memoryStorage({
       [LEGACY_SESSION_TABS_STORAGE_KEY]: JSON.stringify({ version: 2, tabs: [legacyTab("one"), legacyTab("two")] }),
     });
-    const store = new AppTabStore(storage, legacy, idSequence("tab-one", "tab-two"));
+    const store = new AppTabStore(storage, undefined, idSequence("tab-one", "tab-two"));
 
     expect(store.state().tabs.map((tab) => [tab.id, tab.sessionId])).toEqual([
       ["tab-one", "one"],
       ["tab-two", "two"],
     ]);
-    expect(legacy.getItem(LEGACY_SESSION_TABS_STORAGE_KEY)).not.toBeNull();
+    expect(storage.getItem(LEGACY_SESSION_TABS_STORAGE_KEY)).not.toBeNull();
+  });
+
+  it("merges browser-window mutations by reloading shared storage first", () => {
+    const storage = memoryStorage();
+    const first = new AppTabStore(storage, undefined, idSequence("tab-one", "tab-three"));
+    const second = new AppTabStore(storage, undefined, idSequence("tab-two"));
+
+    first.create(location("one"));
+    second.create(location("two"));
+    first.create(location("three"));
+
+    expect(second.reload().tabs.map((tab) => [tab.id, tab.sessionId])).toEqual([
+      ["tab-one", "one"],
+      ["tab-two", "two"],
+      ["tab-three", "three"],
+    ]);
+  });
+
+  it("preserves in-memory tabs when shared persistence is unavailable", () => {
+    const store = new AppTabStore(throwingStorage(), undefined, idSequence("tab-one", "tab-two"));
+
+    store.create(location("one"));
+    store.create(location("two"));
+
+    expect(store.state().tabs.map((tab) => tab.sessionId)).toEqual(["one", "two"]);
+  });
+
+  it("does not overwrite tabs written by a future app version", () => {
+    const futureValue = JSON.stringify({ version: 4, activeTabId: "future", tabs: [appTab("future", location("future"))] });
+    const storage = memoryStorage({ [APP_TABS_STORAGE_KEY]: futureValue });
+    const store = new AppTabStore(storage, undefined, idSequence("tab-one"));
+
+    store.create(location("one"));
+
+    expect(store.state().tabs.map((tab) => tab.sessionId)).toEqual(["one"]);
+    expect(storage.getItem(APP_TABS_STORAGE_KEY)).toBe(futureValue);
+    expect(store.reload().tabs.map((tab) => tab.sessionId)).toEqual(["one"]);
+  });
+
+  it("replaces the shared tab set atomically", () => {
+    const store = new AppTabStore(memoryStorage(), undefined, idSequence("tab-one", "tab-blank"));
+    store.create(location("one"));
+
+    const state = store.replaceAll(blankLocation());
+
+    expect(state).toMatchObject({ activeTabId: "tab-blank", tabs: [{ id: "tab-blank", sessionId: undefined }] });
   });
 
   it("selects the right neighbor, then the left neighbor, when closing active tabs", () => {
@@ -119,6 +176,24 @@ describe("AppTabStore", () => {
       { sessionId: "two", name: "two", unavailable: true },
       { sessionId: undefined, name: undefined, unavailable: undefined },
     ]);
+  });
+
+  it("refreshes workspace metadata and marks tabs for removed workspaces unavailable", () => {
+    const store = new AppTabStore(memoryStorage(), undefined, idSequence("tab-one", "tab-blank"));
+    store.create(location("one"));
+    store.create(blankLocation());
+
+    store.reconcileProjectWorkspaces("local", "project", [{ id: "workspace", label: "feature", path: "/tmp/project-feature" }]);
+    expect(store.state().tabs.map((tab) => ({ label: tab.workspaceLabel, path: tab.workspacePath, unavailable: tab.unavailable }))).toEqual([
+      { label: "feature", path: "/tmp/project-feature", unavailable: undefined },
+      { label: "feature", path: "/tmp/project-feature", unavailable: undefined },
+    ]);
+
+    store.reconcileProjectWorkspaces("local", "project", []);
+    expect(store.state().tabs.every((tab) => tab.unavailable === true)).toBe(true);
+
+    store.reconcileProjectWorkspaces("local", "project", [{ id: "workspace", label: "feature", path: "/tmp/project-feature" }]);
+    expect(store.state().tabs.map((tab) => tab.unavailable)).toEqual([true, undefined]);
   });
 });
 
@@ -236,7 +311,7 @@ function project(id: string): Project {
 }
 
 function workspace(id: string, projectId: string): Workspace {
-  return { id, projectId, path: `/tmp/${projectId}`, label: "main", isMain: true, isGitRepo: true, isGitWorktree: false };
+  return { id, projectId, path: `/tmp/${projectId}`, label: "main", isMain: true, isGitRepo: true, isGitWorktree: false, effectiveConfig: {} };
 }
 
 function session(id: string): SessionInfo {
@@ -259,6 +334,14 @@ function sessionStatus(sessionId: string, isStreaming: boolean): SessionStatus {
 function idSequence(...ids: string[]): () => string {
   let index = 0;
   return () => ids[index++] ?? `tab-${String(index)}`;
+}
+
+function throwingStorage(): KeyValueStorage {
+  return {
+    getItem: () => { throw new Error("storage unavailable"); },
+    setItem: () => { throw new Error("storage unavailable"); },
+    removeItem: () => { throw new Error("storage unavailable"); },
+  };
 }
 
 function memoryStorage(initial: Record<string, string> = {}): KeyValueStorage {

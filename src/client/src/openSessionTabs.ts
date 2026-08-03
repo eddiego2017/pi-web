@@ -47,9 +47,11 @@ const LEGACY_SESSION_TABS_STORAGE_KEY = "pi-web:session-tabs:v2";
 export class AppTabStore {
   private tabs: AppTab[] = [];
   private activeTabId = "";
+  private writesBlocked = false;
+  private persistenceFailed = false;
   constructor(
-    private readonly storage: KeyValueStorage | undefined = browserSessionStorage(),
-    private readonly legacyStorage: KeyValueStorage | undefined = browserLocalStorage(),
+    private readonly storage: KeyValueStorage | undefined = browserLocalStorage(),
+    private readonly legacyStorage: KeyValueStorage | undefined = browserSessionStorage(),
     private readonly createId: () => string = createAppTabId,
   ) {
     this.initialize();
@@ -59,7 +61,31 @@ export class AppTabStore {
     return cloneAppTabsState(this.tabs, this.activeTabId);
   }
 
+  reload(): AppTabsState {
+    const loaded = loadAppTabs(this.storage);
+    if (loaded.kind === "unavailable") return this.state();
+    if (loaded.kind === "unsupported") {
+      this.writesBlocked = true;
+      return this.state();
+    }
+    this.writesBlocked = false;
+    if (loaded.kind === "missing") {
+      this.tabs = [];
+      this.activeTabId = "";
+      return this.state();
+    }
+    const activeTabId = this.tabs.some((tab) => tab.id === this.activeTabId)
+      && loaded.tabs.some((tab) => tab.id === this.activeTabId)
+      ? this.activeTabId
+      : loaded.activeTabId;
+    this.tabs = loaded.tabs;
+    this.activeTabId = activeTabId;
+    if (loaded.needsRepair) this.persist();
+    return this.state();
+  }
+
   create(location: AppTabLocation): AppTabsState {
+    this.reloadBeforeMutation();
     const tab = { ...cloneAppTabLocation(location), id: this.uniqueId() };
     this.tabs = [...this.tabs, tab];
     this.activeTabId = tab.id;
@@ -68,6 +94,7 @@ export class AppTabStore {
   }
 
   replaceActive(location: AppTabLocation): AppTabsState {
+    this.reloadBeforeMutation();
     const index = this.tabs.findIndex((tab) => tab.id === this.activeTabId);
     if (index < 0) return this.create(location);
     const id = this.activeTabId;
@@ -77,6 +104,7 @@ export class AppTabStore {
   }
 
   activate(tabId: string): AppTabsState {
+    this.reloadBeforeMutation();
     if (!this.tabs.some((tab) => tab.id === tabId) || tabId === this.activeTabId) return this.state();
     this.activeTabId = tabId;
     this.persist();
@@ -84,6 +112,7 @@ export class AppTabStore {
   }
 
   close(tabId: string): CloseAppTabResult {
+    this.reloadBeforeMutation();
     const closedIndex = this.tabs.findIndex((tab) => tab.id === tabId);
     if (closedIndex < 0) return this.state();
     const wasActive = tabId === this.activeTabId;
@@ -98,14 +127,8 @@ export class AppTabStore {
     };
   }
 
-  closeAll(): AppTabsState {
-    this.tabs = [];
-    this.activeTabId = "";
-    this.persist();
-    return this.state();
-  }
-
   updateSession(machineId: string, sessionId: string, patch: Pick<Partial<AppTab>, "sessionName" | "sessionPath" | "firstMessage" | "archived" | "unavailable">): AppTabsState {
+    this.reloadBeforeMutation();
     this.tabs = this.tabs.map((tab) => {
       if (tab.machineId !== machineId || tab.sessionId !== sessionId) return tab;
       return { ...tab, ...patch, navigation: cloneNavigation(tab.navigation) };
@@ -115,6 +138,7 @@ export class AppTabStore {
   }
 
   replaceSession(machineId: string, previousSessionId: string, session: SessionInfo): AppTabsState {
+    this.reloadBeforeMutation();
     this.tabs = this.tabs.map((tab) => {
       if (tab.machineId !== machineId || tab.sessionId !== previousSessionId) return tab;
       return {
@@ -130,6 +154,7 @@ export class AppTabStore {
   }
 
   reconcileWorkspaceSessions(machineId: string, workspaceId: string, sessions: readonly SessionInfo[]): AppTabsState {
+    this.reloadBeforeMutation();
     const sessionsById = new Map(sessions.map((session) => [session.id, session]));
     this.tabs = this.tabs.map((tab) => {
       if (tab.machineId !== machineId || tab.workspaceId !== workspaceId || tab.sessionId === undefined) return tab;
@@ -142,6 +167,30 @@ export class AppTabStore {
       if (sessionTabInfoMatches(tab, patch) && tab.unavailable !== true) return tab;
       return { ...tab, ...patch, unavailable: undefined, navigation: cloneNavigation(tab.navigation) };
     });
+    this.persist();
+    return this.state();
+  }
+
+  reconcileProjectWorkspaces(machineId: string, projectId: string, workspaces: readonly { id: string; label: string; path: string }[]): AppTabsState {
+    this.reloadBeforeMutation();
+    const workspacesById = new Map(workspaces.map((workspace) => [workspace.id, workspace]));
+    this.tabs = this.tabs.map((tab) => {
+      if (tab.machineId !== machineId || tab.projectId !== projectId || tab.workspaceId === undefined) return tab;
+      const workspace = workspacesById.get(tab.workspaceId);
+      if (workspace === undefined) return tab.unavailable === true ? tab : { ...tab, unavailable: true, navigation: cloneNavigation(tab.navigation) };
+      const unavailable = tab.sessionId === undefined ? undefined : tab.unavailable;
+      if (tab.workspaceLabel === workspace.label && tab.workspacePath === workspace.path && tab.unavailable === unavailable) return tab;
+      return { ...tab, workspaceLabel: workspace.label, workspacePath: workspace.path, unavailable, navigation: cloneNavigation(tab.navigation) };
+    });
+    this.persist();
+    return this.state();
+  }
+
+  replaceAll(location: AppTabLocation): AppTabsState {
+    this.reloadBeforeMutation();
+    const tab = { ...cloneAppTabLocation(location), id: this.uniqueId() };
+    this.tabs = [tab];
+    this.activeTabId = tab.id;
     this.persist();
     return this.state();
   }
@@ -163,19 +212,35 @@ export class AppTabStore {
   }
 
   private initialize(): void {
-    const loaded = loadAppTabs(this.storage);
-    if (loaded !== undefined) {
-      this.tabs = loaded.tabs;
-      this.activeTabId = loaded.activeTabId;
-      if (loaded.needsRepair) this.persist();
+    const current = loadAppTabs(this.storage);
+    if (current.kind === "loaded") {
+      this.tabs = current.tabs;
+      this.activeTabId = current.activeTabId;
+      if (current.needsRepair) this.persist();
+      return;
+    }
+    if (current.kind === "unsupported") {
+      this.writesBlocked = true;
       return;
     }
 
-    const legacyTabs = loadLegacySessionTabs(this.legacyStorage);
+    const pageScoped = loadAppTabs(this.legacyStorage);
+    if (pageScoped.kind === "loaded") {
+      this.tabs = pageScoped.tabs;
+      this.activeTabId = pageScoped.activeTabId;
+      this.persist();
+      return;
+    }
+
+    const legacyTabs = loadLegacySessionTabs(this.storage);
     if (legacyTabs.length === 0) return;
     this.tabs = legacyTabs.map((location) => ({ ...location, id: this.uniqueId() }));
     this.activeTabId = this.tabs[0]?.id ?? "";
     this.persist();
+  }
+
+  private reloadBeforeMutation(): void {
+    if (!this.persistenceFailed) this.reload();
   }
 
   private uniqueId(): string {
@@ -185,6 +250,7 @@ export class AppTabStore {
   }
 
   private markUnavailable(predicate: (tab: AppTab) => boolean): AppTabsState {
+    this.reloadBeforeMutation();
     this.tabs = this.tabs.map((tab) => {
       if (!predicate(tab) || tab.unavailable === true) return tab;
       return { ...tab, unavailable: true, navigation: cloneNavigation(tab.navigation) };
@@ -194,16 +260,18 @@ export class AppTabStore {
   }
 
   private persist(): boolean {
-    if (this.storage === undefined) return false;
+    if (this.storage === undefined || this.writesBlocked) return false;
     try {
       if (this.tabs.length === 0) this.storage.removeItem(APP_TABS_STORAGE_KEY);
       else {
         const stored: StoredAppTabs = { version: 3, activeTabId: this.activeTabId, tabs: this.tabs };
         this.storage.setItem(APP_TABS_STORAGE_KEY, JSON.stringify(stored));
       }
+      this.persistenceFailed = false;
       return true;
     } catch {
       // Persistence is best-effort; tabs remain usable in this page's memory.
+      this.persistenceFailed = true;
       return false;
     }
   }
@@ -276,9 +344,32 @@ export function appTabLocationMatchesState(tab: AppTab, state: AppState): boolea
     && tab.sessionId === state.selectedSession?.id;
 }
 
-function loadAppTabs(storage: KeyValueStorage | undefined): { tabs: AppTab[]; activeTabId: string; needsRepair: boolean } | undefined {
-  const value = readStoredValue(storage, APP_TABS_STORAGE_KEY);
-  if (!isRecord(value) || value["version"] !== 3 || !Array.isArray(value["tabs"])) return undefined;
+type AppTabsLoadResult =
+  | { kind: "loaded"; tabs: AppTab[]; activeTabId: string; needsRepair: boolean }
+  | { kind: "missing" }
+  | { kind: "unavailable" }
+  | { kind: "unsupported" };
+
+function loadAppTabs(storage: KeyValueStorage | undefined): AppTabsLoadResult {
+  if (storage === undefined) return { kind: "unavailable" };
+  let raw: string | null;
+  try {
+    raw = storage.getItem(APP_TABS_STORAGE_KEY);
+  } catch {
+    return { kind: "unavailable" };
+  }
+  if (raw === null || raw === "") return { kind: "missing" };
+
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return { kind: "unavailable" };
+  }
+  if (!isRecord(value)) return { kind: "unavailable" };
+  const version = value["version"];
+  if (version !== 3) return typeof version === "number" && version > 3 ? { kind: "unsupported" } : { kind: "unavailable" };
+  if (!Array.isArray(value["tabs"])) return { kind: "unavailable" };
   const parsed = value["tabs"].map(parseAppTab).filter((tab): tab is AppTab => tab !== undefined);
   const seen = new Set<string>();
   const tabs = parsed.filter((tab) => {
@@ -289,6 +380,7 @@ function loadAppTabs(storage: KeyValueStorage | undefined): { tabs: AppTab[]; ac
   const storedActiveTabId = typeof value["activeTabId"] === "string" ? value["activeTabId"] : "";
   const activeTabId = tabs.some((tab) => tab.id === storedActiveTabId) ? storedActiveTabId : tabs[0]?.id ?? "";
   return {
+    kind: "loaded",
     tabs,
     activeTabId,
     needsRepair: JSON.stringify(value["tabs"]) !== JSON.stringify(tabs) || storedActiveTabId !== activeTabId,

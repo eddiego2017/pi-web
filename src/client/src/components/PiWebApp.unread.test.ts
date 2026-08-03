@@ -112,6 +112,25 @@ describe("PiWebApp session unread wiring", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  it("does not acknowledge a selected chat hidden behind the open-tabs dialog", async () => {
+    const fetchMock = stubJsonFetch({ catalogId: "catalog-a", catalogRevision: 2, sessions: [] });
+    const app = createApp();
+    enableUnread(app);
+    const selected = session("selected");
+    setAppState(app, { ...initialAppState(), sessions: [selected], selectedSession: selected, mainView: "chat" });
+    exposeSelectedChat(app);
+    if (!Reflect.set(app, "openSessionsDialogOpen", true)) throw new Error("Could not open the tabs dialog");
+
+    handleRealtimeEvent(app, unreadEvent(1, unreadSummary(selected, 1)));
+    expect([...navigationUnreadSessionIds(app)]).toEqual([selected.id]);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    if (!Reflect.set(app, "openSessionsDialogOpen", false)) throw new Error("Could not close the tabs dialog");
+    invokeUpdated(app);
+    await vi.waitFor(() => { expect(navigationUnreadSessionIds(app).size).toBe(0); });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
   it("applies another client's authoritative clear without issuing a redundant acknowledgement", () => {
     const fetchMock = stubJsonFetch({ catalogId: "catalog-a", catalogRevision: 2, sessions: [] });
     const app = createApp();

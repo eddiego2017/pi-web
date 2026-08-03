@@ -13,12 +13,14 @@ export interface WorkspaceControllerDependencies {
   api?: Pick<typeof defaultApi, "sessions" | "workspaces">;
   onBackgroundError?: (message: string, error: unknown) => void;
   topologyRefreshDebounceMs?: number;
+  onProjectWorkspacesLoaded?: (machineId: string, projectId: string, workspaces: readonly Workspace[]) => void;
   onWorkspaceSessionsLoaded?: (machineId: string, workspaceId: string, sessions: readonly SessionInfo[]) => void;
 }
 
 export class WorkspaceController {
   private readonly api: Pick<typeof defaultApi, "sessions" | "workspaces">;
   private readonly onBackgroundError: (message: string, error: unknown) => void;
+  private readonly onProjectWorkspacesLoaded: NonNullable<WorkspaceControllerDependencies["onProjectWorkspacesLoaded"]>;
   private readonly onWorkspaceSessionsLoaded: NonNullable<WorkspaceControllerDependencies["onWorkspaceSessionsLoaded"]>;
   private readonly topologyRefreshes: TrailingRefreshCoordinator<string>;
 
@@ -32,6 +34,7 @@ export class WorkspaceController {
   ) {
     this.api = deps.api ?? defaultApi;
     this.onBackgroundError = deps.onBackgroundError ?? ((message, error) => { console.warn(message, error); });
+    this.onProjectWorkspacesLoaded = deps.onProjectWorkspacesLoaded ?? (() => undefined);
     this.onWorkspaceSessionsLoaded = deps.onWorkspaceSessionsLoaded ?? (() => undefined);
     this.topologyRefreshes = new TrailingRefreshCoordinator(
       deps.topologyRefreshDebounceMs ?? WORKSPACE_TOPOLOGY_REFRESH_DEBOUNCE_MS,
@@ -57,6 +60,7 @@ export class WorkspaceController {
     try {
       const workspaces = await this.api.workspaces(project.id, machineId);
       if (selectedMachineId(this.getState()) !== machineId || this.getState().selectedProject?.id !== project.id) return;
+      this.onProjectWorkspacesLoaded(machineId, project.id, workspaces);
       this.setState({ workspaces, workspacesByProjectId: { ...this.getState().workspacesByProjectId, [project.id]: workspaces }, isLoadingWorkspaces: false });
       const workspace = selectPreferredWorkspace(workspaces, { targetWorkspaceId: target?.workspaceId, latestWorkspaceId: this.workspaceSelection.latestWorkspaceId(machineProjectKey(machineId, project.id)) });
       if (workspace) await this.selectWorkspace(workspace, { sessionId: target?.sessionId, sessionSpecified: target?.sessionSpecified, updateUrl: target?.updateUrl });
@@ -141,6 +145,7 @@ export class WorkspaceController {
 
   private applyProjectWorkspaces(projectId: string, workspaces: Workspace[]): void {
     const state = this.getState();
+    this.onProjectWorkspacesLoaded(selectedMachineId(state), projectId, workspaces);
     const workspacesByProjectId = { ...state.workspacesByProjectId, [projectId]: workspaces };
     if (state.selectedProject?.id !== projectId) {
       this.setState({ workspacesByProjectId });

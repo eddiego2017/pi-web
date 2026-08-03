@@ -17,7 +17,7 @@ import { SessionController } from "../controllers/sessionController";
 import { SessionNotificationController } from "../controllers/sessionNotificationController";
 import { WorkspaceController } from "../controllers/workspaceController";
 import { emptyMachineNavigationSnapshot, machineNavigationSnapshotFromState, routeFromMachineNavigationSnapshot, SessionStorageMachineNavigationMemory, type MachineNavigationSnapshot, type WorkspaceRouteSurface } from "../controllers/machineNavigationMemory";
-import { appTabLocationFromState, appTabLocationMatchesState, AppTabStore, blankAppTabLocationFromState, navigationForAppTab, sessionInfoPatch, type AppTab, type AppTabsState } from "../openSessionTabs";
+import { appTabLocationFromState, appTabLocationMatchesState, APP_TABS_STORAGE_KEY, AppTabStore, blankAppTabLocationFromState, navigationForAppTab, sessionInfoPatch, type AppTab, type AppTabsState } from "../openSessionTabs";
 import { SessionStorageSessionSelectionMemory } from "../controllers/sessionSelection";
 import { SessionStorageTerminalSelectionMemory } from "../controllers/terminalSelection";
 import { SessionStorageWorkspaceSelectionMemory } from "../controllers/workspaceSelection";
@@ -180,7 +180,10 @@ export class PiWebApp extends LitElement {
     () => { this.updateUrl(); },
     this.sessions,
     new SessionStorageWorkspaceSelectionMemory(),
-    { onWorkspaceSessionsLoaded: (machineId, workspaceId, sessions) => { this.reconcileWorkspaceSessionTabs(machineId, workspaceId, sessions); } },
+    {
+      onProjectWorkspacesLoaded: (machineId, projectId, workspaces) => { this.reconcileProjectWorkspaceTabs(machineId, projectId, workspaces); },
+      onWorkspaceSessionsLoaded: (machineId, workspaceId, sessions) => { this.reconcileWorkspaceSessionTabs(machineId, workspaceId, sessions); },
+    },
   );
   private readonly projects = new ProjectController(
     () => this.state,
@@ -272,6 +275,10 @@ export class PiWebApp extends LitElement {
   };
   private readonly onSystemLightThemeChange = () => {
     if (this.themePreference.auto) this.applyPreferredTheme(false);
+  };
+  private readonly onAppTabsStorage = (event: StorageEvent) => {
+    if (event.key !== null && event.key !== APP_TABS_STORAGE_KEY) return;
+    void this.applyExternalAppTabsChange();
   };
   private get routeRestoreInProgress(): boolean {
     return this.routeRestoreDepth > 0;
@@ -372,6 +379,7 @@ export class PiWebApp extends LitElement {
     window.addEventListener("pageshow", this.onPageShow);
     this.browserResume.connect();
     window.addEventListener("keydown", this.onKeyDown, GLOBAL_SHORTCUT_LISTENER_OPTIONS);
+    window.addEventListener("storage", this.onAppTabsStorage);
     this.systemLightThemeMedia?.addEventListener("change", this.onSystemLightThemeChange);
     this.applyPreferredTheme(false);
     this.connectRealtime();
@@ -392,6 +400,7 @@ export class PiWebApp extends LitElement {
     window.removeEventListener("pageshow", this.onPageShow);
     this.browserResume.disconnect();
     window.removeEventListener("keydown", this.onKeyDown, GLOBAL_SHORTCUT_LISTENER_OPTIONS);
+    window.removeEventListener("storage", this.onAppTabsStorage);
     this.systemLightThemeMedia?.removeEventListener("change", this.onSystemLightThemeChange);
     this.keyboard.reset();
     this.auth.dispose();
@@ -1447,6 +1456,26 @@ export class PiWebApp extends LitElement {
     this.writeWorkspaceRouteSurfaceToUrl(tab.navigation.surface);
   }
 
+  private async applyExternalAppTabsChange(): Promise<void> {
+    const previousTabs = this.appTabs;
+    const previousActiveTabId = this.activeAppTabId;
+    const previousIndex = previousTabs.findIndex((tab) => tab.id === previousActiveTabId);
+    const state = this.appTabStore.reload();
+    this.applyAppTabsState(state);
+    if (previousActiveTabId === "" || previousIndex < 0 || state.tabs.some((tab) => tab.id === previousActiveTabId)) return;
+
+    const nextTab = state.tabs[previousIndex] ?? state.tabs[previousIndex - 1];
+    if (nextTab !== undefined) {
+      await this.selectAppTab(nextTab, { rememberCurrent: false });
+      return;
+    }
+    this.replaceAllAppTabsWithBlank();
+  }
+
+  private reconcileProjectWorkspaceTabs(machineId: string, projectId: string, workspaces: readonly Workspace[]): void {
+    this.applyAppTabsState(this.appTabStore.reconcileProjectWorkspaces(machineId, projectId, workspaces));
+  }
+
   private reconcileWorkspaceSessionTabs(machineId: string, workspaceId: string, sessions: readonly SessionInfo[]): void {
     this.applyAppTabsState(this.appTabStore.reconcileWorkspaceSessions(machineId, workspaceId, sessions));
   }
@@ -1478,8 +1507,15 @@ export class PiWebApp extends LitElement {
 
   private closeAllAppTabs(): void {
     this.appTabSelectionSeq += 1;
-    this.applyAppTabsState(this.appTabStore.closeAll());
-    this.createBlankAppTab();
+    this.replaceAllAppTabsWithBlank();
+  }
+
+  private replaceAllAppTabsWithBlank(): void {
+    this.applyAppTabsState(this.appTabStore.replaceAll(blankAppTabLocationFromState(this.state)));
+    this.openSessionsDialogOpen = false;
+    this.sessions.deselectSession({ updateUrl: false });
+    if (this.appShell.isMobileNavigationLayout) this.openNavigationSection("sessions");
+    this.updateUrl({ replace: true });
   }
 
   private async focusNavigationTarget(target: NavigationFocusTarget): Promise<void> {

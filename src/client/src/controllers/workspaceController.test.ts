@@ -42,6 +42,7 @@ interface Harness {
   clearActiveSession: ReturnType<typeof vi.fn>;
   updateUrl: ReturnType<typeof vi.fn>;
   backgroundErrors: { message: string; error: unknown }[];
+  projectWorkspacesLoaded: { machineId: string; projectId: string; workspaces: readonly Workspace[] }[];
   setState: (patch: Partial<AppState>) => void;
 }
 
@@ -60,6 +61,7 @@ function harness(
   };
   const updateUrl = vi.fn();
   const backgroundErrors: { message: string; error: unknown }[] = [];
+  const projectWorkspacesLoaded: { machineId: string; projectId: string; workspaces: readonly Workspace[] }[] = [];
   const controller = new WorkspaceController(
     () => state,
     setState,
@@ -70,9 +72,10 @@ function harness(
       api: { workspaces: loadWorkspaces, sessions: vi.fn<(path: string, machineId?: string) => Promise<SessionInfo[]>>().mockResolvedValue([]) },
       onBackgroundError: (message, error) => { backgroundErrors.push({ message, error }); },
       topologyRefreshDebounceMs: options.topologyRefreshDebounceMs ?? 0,
+      onProjectWorkspacesLoaded: (machineId, projectId, workspaces) => { projectWorkspacesLoaded.push({ machineId, projectId, workspaces }); },
     },
   );
-  return { controller, state: () => state, clearActiveSession, updateUrl, backgroundErrors, setState };
+  return { controller, state: () => state, clearActiveSession, updateUrl, backgroundErrors, projectWorkspacesLoaded, setState };
 }
 
 afterEach(() => {
@@ -102,6 +105,7 @@ describe("WorkspaceController.refreshSelectedProjectTopology", () => {
     expect(loadWorkspaces).toHaveBeenCalledWith(repo.id, "local");
     expect(test.state().workspaces).toEqual([main, created]);
     expect(test.state().workspacesByProjectId[repo.id]).toEqual([main, created]);
+    expect(test.projectWorkspacesLoaded).toEqual([{ machineId: "local", projectId: repo.id, workspaces: [main, created] }]);
   });
 
   it("preserves the selection and workspace-scoped state when the selected workspace still exists", async () => {
