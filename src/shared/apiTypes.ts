@@ -1299,18 +1299,22 @@ export interface MessagePage {
 }
 
 /**
- * Join-time snapshot of a session's in-flight assistant stream. `seq` is the
- * `SessionEventHub` watermark captured together with `partial` in a single tick,
- * so a joining client can seed `partial` and then apply only buffered live events
- * with `seq > snapshot.seq` (exactly-once). `partial` is a browser-projected
- * in-flight `AssistantMessage` (thinking signatures stripped), or `null` when the
- * session is not mid assistant-message stream.
+ * Join-time snapshot of a session's in-flight stream. `seq` is the
+ * `SessionEventHub` watermark captured together with the snapshot state in one
+ * synchronous tick, so a joining client can seed it and then apply only buffered
+ * live events with `seq > snapshot.seq` (exactly-once).
  */
 export interface SessionStreamSnapshot {
   seq: number;
-  /** Browser-projected in-flight `AssistantMessage`, or `null` when idle. */
+  /** Browser-projected in-flight `AssistantMessage`, or `null` when idle or running tools. */
   partial: unknown;
+  /** Latest start/update events for tools still running at the watermark. */
+  tools: SessionStreamToolSnapshotEvent[];
 }
+
+export type SessionStreamToolSnapshotEvent =
+  | Extract<SessionUiEventBody, { type: "tool.start" }>
+  | Extract<SessionUiEventBody, { type: "tool.update" }>;
 
 export type CommandResult =
   | { type: "done"; message?: string; session?: SessionInfo; promptDraft?: string }

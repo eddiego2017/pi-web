@@ -1,7 +1,8 @@
 import { normalizeMessages } from "./chatMessages";
-import { applyTranscriptEvent, seedStreamingPartial } from "./chatTranscript";
+import { applyTranscriptEvent, seedStreamingSnapshot } from "./chatTranscript";
 import { mergeChatHistory, readChatHistoryCache, removeChatHistoryCache, writeChatHistoryCache, type RawMessagePage } from "./chatHistoryCache";
 import type { ChatLine } from "./components/shared";
+import type { SessionStreamSnapshot } from "./api";
 import type { SessionUiEvent } from "./sessionSocket";
 
 export interface ChatTranscriptView {
@@ -45,13 +46,9 @@ export class ChatTranscriptStore {
     return applyTranscriptEvent(messages, event);
   }
 
-  /**
-   * Seed the join-time in-flight partial assistant message on top of the
-   * committed history view. Returns a new in-memory message list; the raw
-   * history cache is deliberately untouched so the partial never persists.
-   */
-  seedStreamingPartial(messages: ChatLine[], partial: unknown): ChatLine[] {
-    return seedStreamingPartial(messages, partial);
+  /** Seed join-time stream state without writing it to the raw history cache. */
+  seedStreamingSnapshot(messages: ChatLine[], snapshot: SessionStreamSnapshot): ChatLine[] {
+    return seedStreamingSnapshot(messages, snapshot);
   }
 
   discard(sessionId: string): void {

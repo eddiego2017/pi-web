@@ -1,6 +1,7 @@
 import { appendText, appendThinking, askUserRecordFromToolDetails, normalizeMessage, normalizeMessages, previewFromDetails, summarizeArgs, textMessage } from "./chatMessages";
 import type { ChatLine, ToolExecutionPart } from "./components/shared";
 import { appendShellChunk, finalizeShellMessage, shellStartMessage } from "./shellMessages";
+import type { SessionStreamSnapshot } from "./api";
 import type { SessionUiEvent } from "./sessionSocket";
 
 type ToolResultImage = Extract<ChatLine["parts"][number], { type: "image" }>;
@@ -21,23 +22,14 @@ interface ToolResultUpdate {
 }
 
 /**
- * Seed the in-flight partial assistant message on top of committed history at
- * join time. `partial` is the browser-projected `AssistantMessage` from the
- * stream snapshot (or `null`/`undefined` when the session is not mid
- * assistant-message stream). The partial is normalized the same way a streamed
- * message is (text/thinking parts plus any in-progress tool call parts kept on
- * the assistant line), so live `assistant.delta`/`assistant.thinking.delta`
- * events append onto it and `message.end` reconciles it into the finalized shape.
- * This returns a new in-memory message list only; it never writes to the raw
- * history cache.
+ * Seed join-time in-flight stream state on top of committed history. The
+ * assistant partial is normalized like history, then running-tool snapshot
+ * events merge by tool call id so an already committed pending card gains its
+ * latest output instead of being duplicated. This is in-memory only.
  */
-export function seedStreamingPartial(messages: ChatLine[], partial: unknown): ChatLine[] {
-  if (partial === null || partial === undefined) return messages;
-  // Normalize the same way committed history is (coalescing an in-progress tool
-  // call into a `toolExecution` line) so the seeded partial renders identically
-  // to its finalized form and live `tool.*` events can target it by call id.
-  const lines = normalizeMessages([partial]);
-  return lines.length === 0 ? messages : [...messages, ...lines];
+export function seedStreamingSnapshot(messages: ChatLine[], snapshot: Pick<SessionStreamSnapshot, "partial" | "tools">): ChatLine[] {
+  const lines = snapshot.partial === null || snapshot.partial === undefined ? messages : [...messages, ...normalizeMessages([snapshot.partial])];
+  return snapshot.tools.reduce((next, event) => applyTranscriptEvent(next, event) ?? next, lines);
 }
 
 export function applyTranscriptEvent(messages: ChatLine[], event: SessionUiEvent): ChatLine[] | undefined {
@@ -119,7 +111,20 @@ function parseSkillReadPath(path: string | undefined): { name: string; path: str
 function appendToolExecutionStart(messages: ChatLine[], event: Extract<SessionUiEvent, { type: "tool.start" }>): ChatLine[] {
   const skillRead = event.toolName === "read" ? parseSkillReadPath(getString(event.args, "path")) : undefined;
   if (skillRead !== undefined) {
+    if (event.toolCallId !== "" && messages.some((line) => line.parts.some((part) => part.type === "skillRead" && part.toolCallId === event.toolCallId))) {
+      return messages;
+    }
     return appendLine(messages, { role: "skill", parts: [{ type: "skillRead", ...skillRead, ...(event.toolCallId === "" ? {} : { toolCallId: event.toolCallId }) }] });
+  }
+
+  if (event.toolCallId !== "" && hasToolExecution(messages, event.toolCallId)) {
+    return updateToolExecution(messages, event.toolCallId, (part) => ({
+      ...part,
+      toolName: event.toolName || part.toolName,
+      summary: event.summary || part.summary,
+      ...(event.args === undefined ? {} : { args: event.args }),
+      status: part.status === "pending" || part.status === "running" ? "running" : part.status,
+    }));
   }
 
   const part: ToolExecutionPart = {
@@ -197,6 +202,10 @@ function lineHasAskUserRecord(
   return line?.parts.some((part) => part.type === "askUserRecord"
     && part.outcome.askId === record.outcome.askId
     && part.outcome.reason === record.outcome.reason) === true;
+}
+
+function hasToolExecution(messages: ChatLine[], toolCallId: string): boolean {
+  return messages.some((line) => line.parts.some((part) => part.type === "toolExecution" && part.toolCallId === toolCallId));
 }
 
 function updateToolExecution(

@@ -50,7 +50,7 @@ function selectableApi(sessionStatus: SessionStatus): typeof defaultApi {
     ...defaultApi,
     messages: () => Promise.resolve(emptyPage),
     status: () => Promise.resolve(sessionStatus),
-    streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+    streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
     thinkingLevels: () => Promise.resolve({ levels: [] }),
   };
 }

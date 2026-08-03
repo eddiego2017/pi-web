@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ASK_USER_ANSWERS_CUSTOM_TYPE, type AskUserOutcome } from "../../shared/apiTypes";
 import { groupChatMessages } from "./chatGroups";
 import { normalizeMessages, textMessage } from "./chatMessages";
-import { applyTranscriptEvent, seedStreamingPartial } from "./chatTranscript";
+import { applyTranscriptEvent, seedStreamingSnapshot } from "./chatTranscript";
 import type { ChatLine } from "./components/shared";
 
 const askUserOutcome: AskUserOutcome = {
@@ -555,16 +555,18 @@ describe("applyTranscriptEvent", () => {
     ]);
   });
 
-  it("seeds a null or undefined partial as a no-op", () => {
+  it("seeds empty stream state as a no-op", () => {
     const messages = [textMessage("user", "question")];
-    expect(seedStreamingPartial(messages, null)).toBe(messages);
-    expect(seedStreamingPartial(messages, undefined)).toBe(messages);
+    expect(seedStreamingSnapshot(messages, { partial: null, tools: [] })).toBe(messages);
   });
 
   it("seeds an in-flight assistant partial with text and thinking so live deltas append onto it", () => {
-    const seeded = seedStreamingPartial([textMessage("user", "question")], {
-      role: "assistant",
-      content: [{ type: "thinking", thinking: "plan" }, { type: "text", text: "partial" }],
+    const seeded = seedStreamingSnapshot([textMessage("user", "question")], {
+      partial: {
+        role: "assistant",
+        content: [{ type: "thinking", thinking: "plan" }, { type: "text", text: "partial" }],
+      },
+      tools: [],
     });
 
     expect(seeded).toEqual([
@@ -579,15 +581,39 @@ describe("applyTranscriptEvent", () => {
     ]);
   });
 
-  it("seeds an in-progress tool call from the partial as a tool execution line", () => {
-    const seeded = seedStreamingPartial([textMessage("user", "run it")], {
-      role: "assistant",
-      content: [{ type: "toolCall", id: "tool-1", name: "bash", arguments: { command: "ls" } }],
+  it("merges a running-tool snapshot with its call in the assistant partial", () => {
+    const seeded = seedStreamingSnapshot([textMessage("user", "run it")], {
+      partial: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tool-1", name: "bash", arguments: { command: "ls" } }],
+      },
+      tools: [
+        { type: "tool.start", toolName: "bash", toolCallId: "tool-1", summary: "ls", args: { command: "ls" } },
+        { type: "tool.update", toolName: "bash", toolCallId: "tool-1", text: "partial output" },
+      ],
     });
 
     expect(seeded).toEqual([
       textMessage("user", "run it"),
+      { role: "tool", parts: [{ type: "toolExecution", toolCallId: "tool-1", toolName: "bash", summary: "ls", args: { command: "ls" }, status: "running", resultText: "partial output" }] },
+    ]);
+  });
+
+  it("merges a running-tool snapshot into the pending card already committed in history", () => {
+    const history: ChatLine[] = [
+      textMessage("user", "run it"),
       { role: "tool", parts: [{ type: "toolExecution", toolCallId: "tool-1", toolName: "bash", summary: "ls", args: { command: "ls" }, status: "pending" }] },
+    ];
+
+    expect(seedStreamingSnapshot(history, {
+      partial: null,
+      tools: [
+        { type: "tool.start", toolName: "bash", toolCallId: "tool-1", summary: "ls", args: { command: "ls" } },
+        { type: "tool.update", toolName: "bash", toolCallId: "tool-1", text: "partial output" },
+      ],
+    })).toEqual([
+      textMessage("user", "run it"),
+      { role: "tool", parts: [{ type: "toolExecution", toolCallId: "tool-1", toolName: "bash", summary: "ls", args: { command: "ls" }, status: "running", resultText: "partial output" }] },
     ]);
   });
 

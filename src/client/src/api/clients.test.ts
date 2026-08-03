@@ -412,6 +412,7 @@ describe("session API compatibility", () => {
     await expect(sessionsApi.streamSnapshot({ id: "s /?", cwd: "/repo with spaces" }, "remote /?")).resolves.toEqual({
       seq: 12,
       partial: { role: "assistant", content: [{ type: "text", text: "streaming" }] },
+      tools: [],
     });
 
     expect(fetchMock).toHaveBeenCalledOnce();

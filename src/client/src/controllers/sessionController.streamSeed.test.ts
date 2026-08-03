@@ -15,7 +15,7 @@ describe("SessionController stream seed + watermark reconciliation", () => {
       ...defaultApi,
       messages: () => Promise.resolve({ messages: [{ role: "user", content: "question" }], start: 0, total: 1 }),
       status: () => Promise.resolve({ ...status(oldSession.id), isStreaming: true }),
-      streamSnapshot: () => Promise.resolve({ seq: 4, partial: assistantPartial("streaming answer") }),
+      streamSnapshot: () => Promise.resolve({ seq: 4, partial: assistantPartial("streaming answer"), tools: [] }),
     };
     const controller = new SessionController(
       () => state,
@@ -42,7 +42,7 @@ describe("SessionController stream seed + watermark reconciliation", () => {
       ...defaultApi,
       messages: () => Promise.resolve({ messages: [{ role: "user", content: "question" }], start: 0, total: 1 }),
       status: () => Promise.resolve({ ...status(oldSession.id), isStreaming: true }),
-      streamSnapshot: () => Promise.resolve({ seq: 4, partial: assistantPartial("seed") }),
+      streamSnapshot: () => Promise.resolve({ seq: 4, partial: assistantPartial("seed"), tools: [] }),
     };
     const controller = new SessionController(
       () => state,
@@ -95,7 +95,7 @@ describe("SessionController stream seed + watermark reconciliation", () => {
 
     page.resolve({ messages: [{ role: "user", content: "question" }], start: 0, total: 1 });
     statusResult.resolve({ ...status(oldSession.id), isStreaming: true });
-    snapshot.resolve({ seq: 4, partial: assistantPartial("seed") });
+    snapshot.resolve({ seq: 4, partial: assistantPartial("seed"), tools: [] });
     await selecting;
     runPendingAnimationFrames();
 
@@ -105,7 +105,7 @@ describe("SessionController stream seed + watermark reconciliation", () => {
     ]);
   });
 
-  it("handles a mid-tool join: null partial, committed tool call in history, live tool.update filtered by seq", async () => {
+  it("seeds a running tool's latest output and filters later updates by the same watermark", async () => {
     const socket = new EmitSocket();
     let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, sessions: [oldSession] };
     const api: typeof defaultApi = {
@@ -119,9 +119,16 @@ describe("SessionController stream seed + watermark reconciliation", () => {
         total: 2,
       }),
       status: () => Promise.resolve({ ...status(oldSession.id), isStreaming: true, isBashRunning: true }),
-      // Mid tool execution the assistant-message stream has ended, so the
-      // snapshot carries no partial; the tool call is already in history.
-      streamSnapshot: () => Promise.resolve({ seq: 7, partial: null }),
+      // Mid tool execution the assistant message is committed in history while
+      // transient output is carried by the atomic stream snapshot.
+      streamSnapshot: () => Promise.resolve({
+        seq: 7,
+        partial: null,
+        tools: [
+          { type: "tool.start", toolName: "bash", toolCallId: "tool-1", summary: "ls", args: { command: "ls" } },
+          { type: "tool.update", toolName: "bash", toolCallId: "tool-1", text: "snapshot output" },
+        ],
+      }),
     };
     const controller = new SessionController(
       () => state,
@@ -134,7 +141,7 @@ describe("SessionController stream seed + watermark reconciliation", () => {
     await controller.selectSession(oldSession, { updateUrl: false });
 
     const toolLine = state.messages.find((line) => line.parts.some((part) => part.type === "toolExecution"));
-    expect(toolLine?.parts[0]).toMatchObject({ type: "toolExecution", toolCallId: "tool-1", toolName: "bash" });
+    expect(toolLine?.parts[0]).toMatchObject({ type: "toolExecution", toolCallId: "tool-1", toolName: "bash", status: "running", resultText: "snapshot output" });
 
     // Reflected in the snapshot watermark (seq <= 7): dropped.
     socket.emit({ type: "tool.update", toolName: "bash", toolCallId: "tool-1", text: "stale", content: undefined, details: undefined, seq: 7 });
@@ -193,7 +200,7 @@ describe("SessionController stream seed + watermark reconciliation", () => {
       ...defaultApi,
       messages: () => Promise.resolve({ messages: [{ role: "user", content: "question" }], start: 0, total: 1 }),
       status: () => Promise.resolve(status(oldSession.id)),
-      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
     };
     const controller = new SessionController(
       () => state,

@@ -426,9 +426,13 @@ describe("PiSessionService lifecycle, listing, and reload", () => {
     });
 
     await service.start("/workspace");
+    fake.emit({ type: "tool_execution_start", toolName: "bash", toolCallId: "old-tool", args: { command: "sleep 1" } });
+    expect((await service.streamSnapshot(sessionRef("session-1"))).tools).toHaveLength(1);
+
     Object.defineProperty(fake.runtime, "session", { configurable: true, value: replacement.session });
     await rebindSession?.(replacement.session);
 
+    expect((await service.streamSnapshot(sessionRef("session-2"))).tools).toEqual([]);
     expect(fake.calls.bindExtensions).toHaveLength(1);
     expect(replacement.calls.bindExtensions).toHaveLength(1);
     expect(replacementSessionStartText).toBe("replacement started");
@@ -1168,13 +1172,13 @@ describe("PiSessionService.streamSnapshot", () => {
 
       const snapshot = await service.streamSnapshot(sessionRef("snap-idle"));
 
-      expect(snapshot).toEqual({ seq: 0, partial: null });
+      expect(snapshot).toEqual({ seq: 0, partial: null, tools: [] });
     } finally {
       await service.dispose();
     }
   });
 
-  it("projects the in-flight partial and matches the event watermark mid-stream", async () => {
+  it("projects the in-flight partial and running tool state at one event watermark", async () => {
     const hub = new CapturingSessionEventHub();
     const streamingMessage = {
       role: "assistant",
@@ -1194,7 +1198,13 @@ describe("PiSessionService.streamSnapshot", () => {
     });
     try {
       await service.start("/workspace");
-      // Advance the per-session watermark to a known value.
+      fake.emit({ type: "tool_execution_start", toolName: "edit", toolCallId: "call-1", args: { path: "a.ts" } });
+      fake.emit({
+        type: "tool_execution_update",
+        toolName: "edit",
+        toolCallId: "call-1",
+        partialResult: { content: [{ type: "text", text: "preview" }], details: { preview: { diff: "+line" } } },
+      });
       hub.setSeq("snap-live", 5);
 
       const snapshot = await service.streamSnapshot(sessionRef("snap-live"));
@@ -1208,6 +1218,10 @@ describe("PiSessionService.streamSnapshot", () => {
           { type: "toolCall", id: "call-1", name: "edit", arguments: { path: "a.ts" } },
         ],
       });
+      expect(snapshot.tools).toEqual([
+        { type: "tool.start", toolName: "edit", toolCallId: "call-1", summary: "a.ts", args: { path: "a.ts" } },
+        { type: "tool.update", toolName: "edit", toolCallId: "call-1", text: "preview", content: [{ type: "text", text: "preview" }], details: { preview: { diff: "+line" } } },
+      ]);
       // The runtime message is not mutated by the browser projection.
       expect(streamingMessage.content[0]).toHaveProperty("thinkingSignature", "opaque");
     } finally {

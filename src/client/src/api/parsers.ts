@@ -558,7 +558,16 @@ export function parseSessionStreamSnapshot(value: unknown): SessionStreamSnapsho
   return {
     seq: requireNumber(record, "seq"),
     partial: record["partial"] ?? null,
+    tools: record["tools"] === undefined ? [] : arrayOf(parseSessionStreamToolSnapshotEvent)(record["tools"]),
   };
+}
+
+function parseSessionStreamToolSnapshotEvent(value: unknown): SessionStreamSnapshot["tools"][number] {
+  const event = parseSessionStreamEvent(value);
+  if (event.type !== "tool.start" && event.type !== "tool.update") {
+    throw new Error("Expected running tool snapshot event");
+  }
+  return event;
 }
 
 export function parseSessionUnreadCatalogSnapshot(value: unknown): SessionUnreadCatalogSnapshot {

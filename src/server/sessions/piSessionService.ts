@@ -59,6 +59,7 @@ import type {
   SessionWarning,
 } from "../../shared/apiTypes.js";
 import type { SessionRouteRef, SessionRouteService } from "./sessionService.js";
+import { StreamingToolSnapshotStore } from "./streamingToolSnapshots.js";
 
 import { type AuthChange } from "./authService.js";
 import { canonicalizeStoredCwd, cwdPathsEqual } from "../workingDirectory.js";
@@ -896,6 +897,7 @@ export class PiSessionService implements SessionRouteService {
   private readonly unreadStore: SessionUnreadStore;
   private readonly pendingAskStore: PendingAskStore;
   private readonly pendingExtensionDialogStore: PendingExtensionDialogStore;
+  private readonly streamingTools = new StreamingToolSnapshotStore();
   private readonly extensionDialogsTimeoutMs: number;
   /** The parked extension Promise resolvers behind the store's open dialogs. */
   private readonly dialogWaiters = new ExtensionDialogWaiters();
@@ -1098,6 +1100,7 @@ export class PiSessionService implements SessionRouteService {
       this.endSessionExtensionDialogs(active.runtime.session.sessionId);
     }
     this.active.clear();
+    for (const active of activeSessions) this.streamingTools.clear(active.runtime.session.sessionId);
     this.pendingSessionOpens.clear();
     this.startupSessions.clear();
     this.activities.clear();
@@ -1871,23 +1874,19 @@ export class PiSessionService implements SessionRouteService {
   }
 
   /**
-   * Join-time snapshot of the in-flight assistant stream. The `seq` watermark and
-   * the partial are read together in one synchronous tick (no await between the
-   * `currentSeq` read and the `state.streamingMessage` read) so a joining client
-   * can seed the partial and then apply only buffered live events with
-   * `seq > snapshot.seq`. The partial is browser-projected to strip thinking
-   * signatures; it is `null` when no assistant message is mid-stream.
+   * Join-time snapshot of in-flight assistant and running-tool UI state. The
+   * watermark and both state sources are read synchronously after the session is
+   * open, so later socket events can be applied exactly once.
    */
   async streamSnapshot(ref: PiSessionRef): Promise<SessionStreamSnapshot> {
     const session = await this.getOrOpen(ref);
-    // Single consistent tick: capture the watermark and the partial together so
-    // the seq matches the partial the client seeds against.
     const seq = this.events.currentSeq(session.sessionId);
     const streamingMessage = session.state.streamingMessage;
     const partial = streamingMessage === undefined || streamingMessage === null
       ? null
       : annotateAssistantThinkingLevel(projectBrowserMessage(streamingMessage), session.thinkingLevel);
-    return { seq, partial };
+    const tools = this.streamingTools.snapshot(session.sessionId);
+    return { seq, partial, tools };
   }
 
   async availableModels(ref: PiSessionRef): Promise<ClientSessionModel[]> {
@@ -2686,6 +2685,7 @@ export class PiSessionService implements SessionRouteService {
     this.endSessionExtensionDialogs(sessionId);
     this.active.delete(sessionId);
     this.activities.delete(sessionId);
+    this.streamingTools.clear(sessionId);
     this.workspaceActivity?.removeSession(sessionId, active.runtime.session.sessionManager.getCwd());
     this.clearAuthLossWarningsForSession(sessionId);
     this.clearCompactionPromptQueue(sessionId);
@@ -2973,6 +2973,7 @@ export class PiSessionService implements SessionRouteService {
         if (candidate !== active) continue;
         this.active.delete(sessionId);
         this.activities.delete(sessionId);
+        this.streamingTools.clear(sessionId);
         this.clearAuthLossWarningsForSession(sessionId);
         this.clearCompactionPromptQueue(sessionId);
         removedActive = true;
@@ -3201,11 +3202,14 @@ export class PiSessionService implements SessionRouteService {
     for (const [sessionId, candidate] of this.active.entries()) {
       if (candidate === active) {
         this.active.delete(sessionId);
+        this.streamingTools.clear(sessionId);
         if (sessionId !== session.sessionId) this.clearCompactionPromptQueue(sessionId);
       }
     }
     active.unsubscribe = session.subscribe((event) => {
-      this.events.publish(session.sessionId, toClientEvent(event, session.thinkingLevel));
+      const clientEvent = toClientEvent(event, session.thinkingLevel);
+      this.streamingTools.observe(session.sessionId, clientEvent);
+      this.events.publish(session.sessionId, clientEvent);
       this.publishActivityForEvent(session, event);
       const eventType = getString(event, "type");
       if (eventType === "agent_end") this.abortRunScopedExtensionDialogs(session.sessionId);

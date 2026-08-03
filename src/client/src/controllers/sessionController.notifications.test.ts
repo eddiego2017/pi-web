@@ -55,7 +55,7 @@ describe("SessionController notification event boundary", () => {
           ...defaultApi,
           messages: vi.fn(() => Promise.resolve(emptyPage)),
           status: vi.fn(() => Promise.resolve(status(oldSession.id))),
-          streamSnapshot: vi.fn(() => Promise.resolve({ seq: 0, partial: null })),
+          streamSnapshot: vi.fn(() => Promise.resolve({ seq: 0, partial: null, tools: [] })),
         },
       },
     );
@@ -82,7 +82,7 @@ describe("SessionController notification event boundary", () => {
       ...defaultApi,
       messages: vi.fn(() => Promise.resolve(emptyPage)),
       status: vi.fn(() => Promise.resolve(status(oldSession.id))),
-      streamSnapshot: vi.fn(() => Promise.resolve({ seq: 100, partial: null })),
+      streamSnapshot: vi.fn(() => Promise.resolve({ seq: 100, partial: null, tools: [] })),
     };
     const controller = new SessionController(
       () => state,

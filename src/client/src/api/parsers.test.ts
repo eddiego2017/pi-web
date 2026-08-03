@@ -290,17 +290,22 @@ describe("API parsers", () => {
     expect(() => parseMessagePage(["a", "b"])).toThrow("Expected array response");
   });
 
-  it("parses a session stream snapshot, defaulting a missing partial to null", () => {
-    expect(parseSessionStreamSnapshot({ seq: 7, partial: { role: "assistant", content: [{ type: "text", text: "hi" }] } })).toEqual({
+  it("parses assistant and running-tool stream snapshot state with empty defaults", () => {
+    const toolStart = { type: "tool.start", toolName: "bash", toolCallId: "tool-1", summary: "ls", args: { command: "ls" } };
+    const toolUpdate = { type: "tool.update", toolName: "bash", toolCallId: "tool-1", text: "partial" };
+    expect(parseSessionStreamSnapshot({ seq: 7, partial: { role: "assistant", content: [{ type: "text", text: "hi" }] }, tools: [toolStart, toolUpdate] })).toEqual({
       seq: 7,
       partial: { role: "assistant", content: [{ type: "text", text: "hi" }] },
+      tools: [toolStart, toolUpdate],
     });
-    expect(parseSessionStreamSnapshot({ seq: 0, partial: null })).toEqual({ seq: 0, partial: null });
-    expect(parseSessionStreamSnapshot({ seq: 3 })).toEqual({ seq: 3, partial: null });
+    expect(parseSessionStreamSnapshot({ seq: 0, partial: null, tools: [] })).toEqual({ seq: 0, partial: null, tools: [] });
+    expect(parseSessionStreamSnapshot({ seq: 3 })).toEqual({ seq: 3, partial: null, tools: [] });
   });
 
-  it("rejects a session stream snapshot without a numeric seq", () => {
-    expect(() => parseSessionStreamSnapshot({ partial: null })).toThrow("Expected number field: seq");
+  it("rejects malformed session stream snapshots", () => {
+    expect(() => parseSessionStreamSnapshot({ partial: null, tools: [] })).toThrow("Expected number field: seq");
+    expect(() => parseSessionStreamSnapshot({ seq: 1, tools: {} })).toThrow();
+    expect(() => parseSessionStreamSnapshot({ seq: 1, tools: [{ type: "tool.end", toolName: "bash", toolCallId: "tool-1", text: "done", isError: false }] })).toThrow("Expected running tool snapshot event");
   });
 
   it("strictly parses unread snapshots and identity-matched deltas", () => {

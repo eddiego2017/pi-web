@@ -73,7 +73,7 @@ function pendingStartController(state: { current: AppState }, api: Partial<typeo
         startSession: () => startRequest.promise,
         messages: () => Promise.resolve(emptyPage),
         status: (session) => Promise.resolve(status(sessionLookupId(session))),
-        streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+        streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
         thinkingLevels: () => Promise.resolve({ levels: [] }),
         ...api,
       },

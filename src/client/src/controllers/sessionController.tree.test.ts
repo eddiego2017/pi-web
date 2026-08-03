@@ -102,7 +102,7 @@ describe("SessionController session tree navigation", () => {
         if (statusCalls === 2) return staleStatus.promise;
         return Promise.resolve({ ...status(oldSession.id), messageCount: statusCalls === 1 ? 1 : 2 });
       },
-      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
       thinkingLevels: () => Promise.resolve({ levels: [] }),
     };
     const transcripts = new ChatTranscriptStore({
@@ -165,7 +165,7 @@ describe("SessionController session tree navigation", () => {
       navigateTree: () => Promise.resolve({ cancelled: false, editorText: "edit after refresh" }),
       messages,
       status: () => Promise.resolve(status(oldSession.id)),
-      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
       thinkingLevels: () => Promise.resolve({ levels: [] }),
     };
     const controller = new SessionController(
@@ -203,7 +203,7 @@ describe("SessionController session tree navigation", () => {
       navigateTree: () => Promise.resolve({ cancelled: false, editorText: "recovered draft" }),
       messages: () => Promise.reject(new Error("authoritative history refresh failed")),
       status: () => Promise.resolve(status(oldSession.id)),
-      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
       thinkingLevels: () => Promise.resolve({ levels: [] }),
     };
     const controller = new SessionController(
@@ -236,7 +236,7 @@ describe("SessionController session tree navigation", () => {
       navigateTree: () => Promise.resolve({ cancelled: false, editorText: "recovered draft" }),
       messages: () => Promise.resolve(page("authoritative branch", 1)),
       status: () => Promise.resolve(status(oldSession.id)),
-      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
       thinkingLevels: () => Promise.resolve({ levels: [] }),
     };
     const controller = new SessionController(
@@ -264,7 +264,7 @@ describe("SessionController session tree navigation", () => {
       navigateTree: () => Promise.resolve({ cancelled: false }),
       messages: () => Promise.resolve(page("selected entry", 1)),
       status: () => Promise.resolve(status(oldSession.id)),
-      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
       thinkingLevels: () => Promise.resolve({ levels: [] }),
     };
     const controller = new SessionController(
@@ -315,7 +315,7 @@ describe("SessionController session tree navigation", () => {
       ...defaultApi,
       messages: () => Promise.reject(new Error("history refresh failed")),
       status: () => Promise.resolve(status(oldSession.id)),
-      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
       thinkingLevels: () => Promise.resolve({ levels: [] }),
     };
     const controller = new SessionController(
@@ -381,7 +381,7 @@ describe("SessionController session tree navigation", () => {
         return Promise.resolve(page(messageCalls === 1 ? "pre-navigation reselection" : "authoritative branch", 1));
       },
       status: () => Promise.resolve(status(oldSession.id)),
-      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
       thinkingLevels: () => Promise.resolve({ levels: [] }),
     };
     const controller = new SessionController(
@@ -421,7 +421,7 @@ describe("SessionController session tree navigation", () => {
         return messageCalls === 1 ? firstRefresh.promise : Promise.resolve(page("reselected authoritative branch", 1));
       },
       status: () => Promise.resolve(status(oldSession.id)),
-      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
       thinkingLevels: () => Promise.resolve({ levels: [] }),
     };
     const controller = new SessionController(
@@ -469,7 +469,7 @@ describe("SessionController session tree navigation", () => {
         return Promise.resolve(page("replacement authoritative", 1));
       },
       status: (session) => Promise.resolve(status(sessionLookupId(session))),
-      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
       thinkingLevels: () => Promise.resolve({ levels: [] }),
     };
     const transcripts = new ChatTranscriptStore({
@@ -537,7 +537,7 @@ describe("SessionController session tree navigation", () => {
       runCommand: () => command.promise,
       messages: () => Promise.resolve(page("replacement", 1)),
       status: () => Promise.resolve(status(replacementSession.id)),
-      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
       thinkingLevels: () => Promise.resolve({ levels: [] }),
     };
     const controller = new SessionController(
@@ -574,7 +574,7 @@ describe("SessionController session tree fork", () => {
       },
       messages: () => Promise.resolve(page("forked branch", 1)),
       status: () => Promise.resolve(status(replacementSession.id)),
-      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
       thinkingLevels: () => Promise.resolve({ levels: [] }),
     };
     const transcripts = new ChatTranscriptStore({

@@ -1033,14 +1033,12 @@ export class SessionController {
         this.notifications?.refreshSelectedSession(target.session, target.machineId) ?? Promise.resolve(),
       ]);
       if (!this.isCurrentRefreshTarget(target)) return;
-      // Seed the in-flight partial assistant message on top of committed history
-      // and record the snapshot's sequence as the watermark. Buffered/live events
-      // with `seq <= watermark` are already reflected here and are dropped by
-      // `applyEvent`; later events (`seq > watermark`) stream in on top. The
-      // partial is seeded into the in-memory transcript only, never the raw
-      // history cache, so it never persists.
+      // Seed in-flight assistant/tool state on top of committed history and use
+      // the atomically captured sequence as its watermark. Buffered/live events
+      // at or below it are already represented; later events continue the seed.
+      // Snapshot state remains in-memory and never enters the raw history cache.
       const history = this.transcripts.mergeHistory(key, page);
-      const messages = this.transcripts.seedStreamingPartial(history.messages, streamSnapshot.partial);
+      const messages = this.transcripts.seedStreamingSnapshot(history.messages, streamSnapshot);
       this.streamWatermark = { sessionId: target.session.id, seq: streamSnapshot.seq };
       this.setState({
         ...history,

@@ -17,7 +17,7 @@ describe("SessionController selected-session refresh", () => {
       ...defaultApi,
       messages: () => messages.promise,
       status: () => selectedStatus.promise,
-      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
       thinkingLevels: () => Promise.resolve({ levels: [] }),
     };
     const controller = new SessionController(
@@ -63,7 +63,7 @@ describe("SessionController selected-session refresh", () => {
         statusCalls += 1;
         return statusCalls === 1 ? firstStatus.promise : trailingStatus.promise;
       },
-      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
     };
     const controller = new SessionController(
       () => state,
@@ -108,7 +108,7 @@ describe("SessionController selected-session refresh", () => {
       ...defaultApi,
       messages: (session) => sessionLookupId(session) === oldSession.id ? stalePage.promise : Promise.resolve(replacementPage),
       status: (session) => sessionLookupId(session) === oldSession.id ? staleStatus.promise : Promise.resolve(status(replacementSession.id)),
-      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
       thinkingLevels: () => Promise.resolve({ levels: [] }),
     };
     const controller = new SessionController(
@@ -143,7 +143,7 @@ describe("SessionController selected-session refresh", () => {
       status: () => Promise.resolve({ ...status(oldSession.id), isStreaming: true }),
       streamSnapshot: (session) => {
         snapshotLookups.push(sessionLookupId(session));
-        return Promise.resolve({ seq: 5, partial: { role: "assistant", content: [{ type: "text", text: "partial" }] } });
+        return Promise.resolve({ seq: 5, partial: { role: "assistant", content: [{ type: "text", text: "partial" }] }, tools: [] });
       },
     };
     const controller = new SessionController(
