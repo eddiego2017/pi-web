@@ -37,6 +37,8 @@ export class WorkspaceController {
   private readonly onWorkspaceSessionsLoaded: NonNullable<WorkspaceControllerDependencies["onWorkspaceSessionsLoaded"]>;
   private readonly topologyRefreshes: TrailingRefreshCoordinator<string>;
   private readonly workspaceSessionCache = new Map<string, WorkspaceSessionCacheEntry>();
+  private readonly workspaceLoads = new Map<string, Promise<Workspace[]>>();
+  private readonly sessionLoads = new Map<string, Promise<SessionInfo[]>>();
   private selectionSeq = 0;
 
   constructor(
@@ -97,7 +99,7 @@ export class WorkspaceController {
     }
 
     try {
-      const workspaces = await this.api.workspaces(project.id, machineId);
+      const workspaces = await this.loadProjectWorkspaces(project.id, machineId);
       if (!this.isCurrentProjectSelection(machineId, project.id, selectionSeq)) return;
       this.onProjectWorkspacesLoaded(machineId, project.id, workspaces);
       this.setState({ workspaces, workspacesByProjectId: { ...this.getState().workspacesByProjectId, [project.id]: workspaces }, isLoadingWorkspaces: false });
@@ -128,8 +130,11 @@ export class WorkspaceController {
       : this.sessions.selectSession(cachedSession, { updateUrl: target?.updateUrl });
 
     try {
-      const listedSessions = mergeCachedNewSessions(workspace.path, await this.api.sessions(workspace.path, machineId), machineId);
+      const listedSessions = mergeCachedNewSessions(workspace.path, await this.loadWorkspaceSessions(workspace, machineId), machineId);
+      // A request that finishes after navigation is still useful on the next visit.
       this.rememberWorkspaceSessions(machineId, workspace, listedSessions);
+      // Superseded responses warm only the authoritative cache. They must not
+      // reconcile shared tabs or select a session for obsolete navigation.
       if (!this.isCurrentWorkspaceSelection(machineId, workspace, selectionSeq)) return;
       this.onWorkspaceSessionsLoaded(machineId, workspace.id, listedSessions);
 
@@ -197,6 +202,54 @@ export class WorkspaceController {
     return [...cached.sessions];
   }
 
+  /** Refresh the selected workspace's list without resetting workspace tools or the active session. */
+  async refreshSelectedWorkspaceSessions(): Promise<void> {
+    const state = this.getState();
+    const workspace = state.selectedWorkspace;
+    const project = state.selectedProject;
+    if (workspace === undefined || project?.id !== workspace.projectId) return;
+    const machineId = selectedMachineId(state);
+    try {
+      const listedSessions = mergeCachedNewSessions(workspace.path, await this.loadWorkspaceSessions(workspace, machineId), machineId);
+      this.rememberWorkspaceSessions(machineId, workspace, listedSessions);
+      const current = this.getState();
+      if (selectedMachineId(current) !== machineId || current.selectedProject?.id !== project.id || current.selectedWorkspace?.id !== workspace.id) return;
+      this.onWorkspaceSessionsLoaded(machineId, workspace.id, listedSessions);
+      const selected = current.selectedSession;
+      const refreshedSelected = selected === undefined ? undefined : listedSessions.find((session) => session.id === selected.id);
+      this.setState({ sessions: listedSessions, ...(refreshedSelected === undefined ? {} : { selectedSession: refreshedSelected }) });
+    } catch (error) {
+      const current = this.getState();
+      if (selectedMachineId(current) === machineId && current.selectedWorkspace?.id === workspace.id) {
+        this.onBackgroundError(`Failed to refresh sessions for workspace ${workspace.id} on ${machineId}`, error);
+      }
+    }
+  }
+
+  private loadProjectWorkspaces(projectId: string, machineId: string): Promise<Workspace[]> {
+    const key = machineProjectKey(machineId, projectId);
+    const existing = this.workspaceLoads.get(key);
+    if (existing !== undefined) return existing;
+    const request = this.api.workspaces(projectId, machineId);
+    this.workspaceLoads.set(key, request);
+    void request.finally(() => { this.clearSettledRequest(this.workspaceLoads, key, request); }).catch(() => undefined);
+    return request;
+  }
+
+  private loadWorkspaceSessions(workspace: Workspace, machineId: string): Promise<SessionInfo[]> {
+    const key = workspaceSessionKey(machineId, workspace);
+    const existing = this.sessionLoads.get(key);
+    if (existing !== undefined) return existing;
+    const request = this.api.sessions(workspace.path, machineId);
+    this.sessionLoads.set(key, request);
+    void request.finally(() => { this.clearSettledRequest(this.sessionLoads, key, request); }).catch(() => undefined);
+    return request;
+  }
+
+  private clearSettledRequest<T>(requests: Map<string, Promise<T>>, key: string, request: Promise<T>): void {
+    if (requests.get(key) === request) requests.delete(key);
+  }
+
   async refreshProjectWorkspaces(projectId: string): Promise<Workspace[]> {
     const project = this.getState().projects.find((candidate) => candidate.id === projectId);
     if (project === undefined) throw new Error("Project not found");
@@ -209,24 +262,17 @@ export class WorkspaceController {
    * Re-lists the selected project's workspaces so worktrees created or removed outside
    * PI WEB become visible, without disturbing the current selection.
    *
-   * Deliberately never routes through `selectWorkspace`: that has no already-selected
-   * guard, so re-picking the same workspace would still call `clearActiveSession()` and
-   * `resetWorkspaceScopedState()`, closing the session socket and blanking chat, file
-   * tree, plugin-owned panel state, and terminal selection. Callers run this on every browser resume,
-   * so applying the list through `applyProjectWorkspaces` alone is the invariant.
-   *
-   * If the selected workspace disappeared, the selection is left alone: the user is
-   * working there and the existing deletion path owns recovery.
+   * Deliberately never routes through `selectWorkspace`: re-picking the same workspace
+   * would close the session socket and reset chat, plugin panels, and terminal state.
+   * If the selected workspace disappeared, the existing deletion path owns recovery.
    */
   async refreshSelectedProjectTopology(): Promise<void> {
     const state = this.getState();
     const project = state.selectedProject;
     if (project === undefined) return;
     const machineId = selectedMachineId(state);
-    // Callers are independent (browser resume and the plugin-facing app refresh), so two
-    // refreshes for the same machine+project can overlap. Sharing one request keeps a slow
-    // earlier response from landing last and overwriting a newer list, which would make a
-    // just-created worktree disappear again.
+    // Browser resume and plugin refresh are independent callers. Serializing them keeps
+    // an older response from landing last and hiding a newly created worktree.
     await this.topologyRefreshes.request(machineProjectKey(machineId, project.id), async () => {
       try {
         const workspaces = await this.api.workspaces(project.id, machineId);
@@ -243,7 +289,6 @@ export class WorkspaceController {
     const workspaces = await this.refreshProjectWorkspaces(projectId);
     const state = this.getState();
     if (state.selectedProject?.id !== projectId || state.selectedWorkspace?.id !== workspaceId) return;
-
     const fallback = selectFallbackWorkspace(workspaces);
     if (fallback !== undefined) await this.selectWorkspace(fallback);
     else this.clearSelection();
@@ -261,12 +306,9 @@ export class WorkspaceController {
   }
 
   /**
-   * Re-points `selectedWorkspace` at its refreshed entry when any browser-visible field changed
-   * outside PI WEB (owner metadata, effective config, a branch switch, and so on), so the
-   * workspace list and surfaces reading the selection cannot disagree. Keyed by id, so
-   * this never changes *which* workspace is selected and never triggers the session/terminal
-   * teardown in `handleWorkspaceChange`. Returns nothing when the entry is gone or unchanged,
-   * so an unchanged refresh does not churn object identity into state.
+   * Re-points the selected workspace at its refreshed provider-backed snapshot without
+   * changing workspace identity or tearing down its session. Unchanged snapshots preserve
+   * object identity so reconnect/resume refreshes do not churn workspace-owned surfaces.
    */
   private refreshedSelection(selected: Workspace | undefined, workspaces: Workspace[]): Pick<AppState, "selectedWorkspace"> | undefined {
     if (selected === undefined) return undefined;
@@ -309,4 +351,3 @@ function sameBrowserObservableValue(left: unknown, right: unknown): boolean {
 function isBrowserObservableRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-

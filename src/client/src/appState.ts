@@ -17,6 +17,8 @@ export interface AppState {
   messagePageStart: number;
   messagePageEnd: number;
   messagePageTotal: number;
+  /** Selected-session refresh failure shown with an explicit retry action. */
+  sessionLoadError: string | undefined;
   isLoadingEarlierMessages: boolean;
   /** Sessions with a prompt upload in flight, keyed by sessionId (client-owned). */
   sendingPrompts: Record<string, true>;
@@ -101,6 +103,7 @@ export type AuthDialogState =
 
 export type WorkspaceScopedStateReset = Pick<AppState,
   | "sessions"
+  | "sessionLoadError"
   | "clientQueuedSessionMessages"
   | "startingSessionCount"
   | "selectedNotificationInbox"
@@ -117,6 +120,7 @@ export type WorkspaceScopedStateReset = Pick<AppState,
 export function resetWorkspaceScopedState(): WorkspaceScopedStateReset {
   return {
     sessions: [],
+    sessionLoadError: undefined,
     clientQueuedSessionMessages: {},
     startingSessionCount: 0,
     selectedNotificationInbox: undefined,
@@ -145,6 +149,7 @@ export function initialAppState(): AppState {
     messagePageStart: 0,
     messagePageEnd: 0,
     messagePageTotal: 0,
+    sessionLoadError: undefined,
     isLoadingEarlierMessages: false,
     sendingPrompts: {},
     clientQueuedSessionMessages: {},

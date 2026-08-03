@@ -187,6 +187,9 @@ export class ChatView extends LitElement {
   @property({ attribute: false }) messages: ChatLine[] = [];
   @property() sessionId = "";
   @property() scrollKey = "";
+  @property() sessionLabel = "";
+  @property() sessionLoadError = "";
+  @property({ attribute: false }) onRetrySessionLoad?: () => void;
   @property({ type: Number }) messageStart = 0;
   @property({ type: Number }) messageEnd = 0;
   @property({ type: Number }) messageTotal = 0;
@@ -436,8 +439,22 @@ export class ChatView extends LitElement {
           ${this.renderExtensionDialogs()}
         </div>
         ${this.renderActivityDock()}
+        ${this.renderSessionLoadError()}
       </div>
       ${this.renderImageZoom()}
+    `;
+  }
+
+  private renderSessionLoadError() {
+    if (this.sessionLoadError === "") return null;
+    return html`
+      <section class="session-load-error" role="alert" aria-label="Session loading failed">
+        <div>
+          <strong>Couldn’t refresh ${this.sessionLabel.trim() || "conversation"}</strong>
+          <span>${this.sessionLoadError}</span>
+        </div>
+        <button type="button" @click=${() => { this.onRetrySessionLoad?.(); }}>Retry</button>
+      </section>
     `;
   }
 

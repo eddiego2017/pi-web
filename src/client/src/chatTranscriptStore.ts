@@ -1,6 +1,7 @@
 import { normalizeMessages } from "./chatMessages";
 import { applyTranscriptEvent, seedStreamingPartial } from "./chatTranscript";
 import { mergeChatHistory, readChatHistoryCache, removeChatHistoryCache, writeChatHistoryCache, type RawMessagePage } from "./chatHistoryCache";
+import { BoundedRawHistoryPages } from "./rawHistoryPageCache";
 import type { ChatLine } from "./components/shared";
 import type { SessionUiEvent } from "./sessionSocket";
 
@@ -25,8 +26,11 @@ const browserChatHistoryCache: ChatHistoryCacheAdapter = {
   remove: removeChatHistoryCache,
 };
 
+const MAX_RETAINED_BYTES = 50_000_000;
+const MAX_RETAINED_SESSIONS = 20;
+
 export class ChatTranscriptStore {
-  private readonly rawHistoryPages = new Map<string, RawMessagePage>();
+  private readonly rawHistoryPages = new BoundedRawHistoryPages(MAX_RETAINED_BYTES, MAX_RETAINED_SESSIONS);
 
   constructor(private readonly cache: ChatHistoryCacheAdapter = browserChatHistoryCache) {}
 
@@ -60,9 +64,11 @@ export class ChatTranscriptStore {
   }
 
   rawHistoryPage(sessionId: string): RawMessagePage | undefined {
-    const cached = this.rawHistoryPages.get(sessionId) ?? this.cache.read(sessionId);
-    if (cached !== undefined) this.rawHistoryPages.set(sessionId, cached);
-    return cached;
+    const resident = this.rawHistoryPages.get(sessionId);
+    if (resident !== undefined) return resident;
+    const persisted = this.cache.read(sessionId);
+    if (persisted !== undefined) this.rawHistoryPages.set(sessionId, persisted);
+    return persisted;
   }
 }
 

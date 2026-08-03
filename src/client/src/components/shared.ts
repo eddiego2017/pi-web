@@ -300,6 +300,9 @@ export const listStyles = css`
 `;
 
 export const chatStyles = css`
+  .session-load-error { position: absolute; left: 16px; right: 16px; bottom: 16px; z-index: 24; display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid var(--pi-danger); border-radius: 10px; background: var(--pi-bg-overlay); padding: 12px; box-shadow: 0 8px 28px var(--pi-shadow); }
+  .session-load-error div { min-width: 0; display: grid; gap: 4px; color: var(--pi-danger); }
+  .session-load-error span { color: var(--pi-text-secondary); font-size: 12px; overflow-wrap: anywhere; }
   :host { position: relative; z-index: 0; display: flex; flex-direction: column; min-height: 0; overflow: hidden; color: var(--pi-text); font: 14px system-ui, sans-serif; }
   .chat-wrap { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden; }
   .top-notices { box-sizing: border-box; flex: 0 0 auto; max-height: 40%; min-height: 0; display: flex; flex-direction: column; overflow: hidden; border-bottom: 1px solid var(--pi-border); background: var(--pi-bg-overlay); }

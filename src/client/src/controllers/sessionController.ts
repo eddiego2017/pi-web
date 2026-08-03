@@ -101,6 +101,7 @@ interface SelectedSessionRefreshTarget {
   session: SessionInfo;
   machineId: string;
   selectionSeq: number;
+  signal?: AbortSignal;
 }
 
 export class SessionController {
@@ -130,6 +131,7 @@ export class SessionController {
   private readonly pendingSessionStarts = new Map<string, PendingSessionStart>();
   private readonly suppressedCreatedSessions = new Map<string, SuppressedCreatedSession>();
   private readonly selectedSessionRefreshes = new TrailingRefreshCoordinator<string>();
+  private initialSessionLoadAbort: AbortController | undefined;
 
   constructor(
     private readonly getState: GetState,
@@ -160,12 +162,14 @@ export class SessionController {
   dispose() {
     this.disposed = true;
     this.selectionSeq += 1;
+    this.cancelInitialSessionLoad();
     this.socket.close();
     this.clearPendingUpdates();
   }
 
   clearActiveSession() {
     this.selectionSeq += 1;
+    this.cancelInitialSessionLoad();
     this.socket.close();
     this.notifications?.clearSelectedSession();
     this.streamWatermark = undefined;
@@ -174,7 +178,7 @@ export class SessionController {
     // session must not cancel the in-flight upload indicator of the session
     // that is still sending; the per-session entry is cleared by send()'s
     // finally block when the request settles.
-    this.setState({ selectedSession: undefined, messages: [], messagePageStart: 0, messagePageEnd: 0, messagePageTotal: 0, isLoadingEarlierMessages: false, status: undefined, activity: undefined, pendingAsk: undefined, pendingDialogs: [], closedDialogs: [], availableThinkingLevels: [], treeDialog: undefined });
+    this.setState({ selectedSession: undefined, messages: [], messagePageStart: 0, messagePageEnd: 0, messagePageTotal: 0, sessionLoadError: undefined, isLoadingEarlierMessages: false, status: undefined, activity: undefined, pendingAsk: undefined, pendingDialogs: [], closedDialogs: [], availableThinkingLevels: [], treeDialog: undefined });
   }
 
   deselectSession(options?: { forgetRememberedSelection?: boolean | undefined; updateUrl?: boolean | undefined }) {
@@ -217,7 +221,10 @@ export class SessionController {
       return;
     }
     this.sessionSelection.rememberSession({ ...session, cwd: this.workspaceSelectionKey(session.cwd) });
+    this.cancelInitialSessionLoad();
     const seq = ++this.selectionSeq;
+    const abort = new AbortController();
+    this.initialSessionLoadAbort = abort;
     this.socket.close();
     this.streamWatermark = undefined;
     this.clearPendingUpdates();
@@ -228,6 +235,7 @@ export class SessionController {
     this.setState({
       selectedSession: session,
       ...cached,
+      sessionLoadError: undefined,
       isLoadingEarlierMessages: false,
       ...(options?.preserveTreeDialog === true ? {} : { treeDialog: undefined }),
       status: session.archived === true ? undefined : this.getState().sessionStatuses[session.id],
@@ -240,7 +248,7 @@ export class SessionController {
     let buffered: SessionUiEvent[] | undefined;
     try {
       if (session.archived === true) {
-        const page = await this.api.messages(session, { limit: MESSAGE_PAGE_SIZE }, selectedMachineId(this.getState()));
+        const page = await this.api.messages(session, { limit: MESSAGE_PAGE_SIZE }, selectedMachineId(this.getState()), { signal: abort.signal });
         if (seq !== this.selectionSeq || this.getState().selectedSession?.id !== session.id) return;
         const history = this.transcripts.mergeHistory(transcriptKey, page);
         this.setState({ ...history, isLoadingEarlierMessages: false, status: undefined, activity: undefined, pendingAsk: undefined, pendingDialogs: [], closedDialogs: [] });
@@ -257,7 +265,7 @@ export class SessionController {
         machineId,
         () => { void this.notifications?.refreshSelectedSession(session, machineId); },
       );
-      await this.requestSelectedSessionRefresh({ session, machineId, selectionSeq: seq });
+      await this.requestSelectedSessionRefresh({ session, machineId, selectionSeq: seq, signal: abort.signal });
       if (!this.isCurrentRefreshTarget({ session, machineId, selectionSeq: seq })) return;
       void this.refreshAvailableThinkingLevels();
       for (const event of socketBuffer) this.applyEvent(event);
@@ -282,8 +290,10 @@ export class SessionController {
         for (const event of buffered) this.applyEvent(event);
         this.socket.setHandler((event) => { this.applyEvent(event); });
       }
-      this.setState({ error: String(error) });
+      this.setState({ error: String(error), sessionLoadError: String(error) });
       if (options?.propagateRefreshError === true) throw error;
+    } finally {
+      if (this.initialSessionLoadAbort === abort) this.initialSessionLoadAbort = undefined;
     }
   }
 
@@ -1040,10 +1050,11 @@ export class SessionController {
     return this.selectedSessionRefreshes.request(key, async () => {
       if (!this.isCurrentRefreshTarget(target)) return;
       this.flushPendingUpdates();
+      const requestOptions = target.signal === undefined ? undefined : { signal: target.signal };
       const [page, status, streamSnapshot] = await Promise.all([
-        this.api.messages(target.session, { limit: MESSAGE_PAGE_SIZE }, target.machineId),
-        this.api.status(target.session, target.machineId),
-        this.api.streamSnapshot(target.session, target.machineId),
+        this.api.messages(target.session, { limit: MESSAGE_PAGE_SIZE }, target.machineId, requestOptions),
+        this.api.status(target.session, target.machineId, requestOptions),
+        this.api.streamSnapshot(target.session, target.machineId, requestOptions),
         this.notifications?.refreshSelectedSession(target.session, target.machineId) ?? Promise.resolve(),
       ]);
       if (!this.isCurrentRefreshTarget(target)) return;
@@ -1061,9 +1072,15 @@ export class SessionController {
         messages,
         status,
         activity: this.getState().sessionActivities[target.session.id],
+        sessionLoadError: undefined,
       });
       this.applyStatus(status);
     });
+  }
+
+  private cancelInitialSessionLoad(): void {
+    this.initialSessionLoadAbort?.abort();
+    this.initialSessionLoadAbort = undefined;
   }
 
   private isCurrentRefreshTarget(target: SelectedSessionRefreshTarget): boolean {

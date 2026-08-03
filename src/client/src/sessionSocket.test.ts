@@ -297,6 +297,7 @@ describe("socket stream validation", () => {
 
 class FakeWebSocket {
   static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
   static readonly instances: FakeWebSocket[] = [];
 
   readyState = 1;
@@ -315,7 +316,7 @@ class FakeWebSocket {
 }
 
 describe("socket instance isolation", () => {
-  const setTimeoutSpy = vi.fn(() => 1);
+  const setTimeoutSpy = vi.fn<(callback: () => void, delay?: number) => number>(() => 1);
 
   beforeEach(() => {
     FakeWebSocket.instances.length = 0;
@@ -358,6 +359,25 @@ describe("socket instance isolation", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(newHandler).toHaveBeenCalledOnce();
+  });
+
+  it("distinguishes an initial realtime connection from a recovery reconnect", () => {
+    const socket = new RealtimeSocket();
+    const openings: boolean[] = [];
+    socket.connect(() => undefined, (reconnected) => { openings.push(reconnected); });
+    const initialSocket = FakeWebSocket.instances[0];
+    if (initialSocket === undefined) throw new Error("expected initial realtime socket");
+
+    initialSocket.onopen?.();
+    initialSocket.onclose?.();
+    const reconnect = setTimeoutSpy.mock.calls[0]?.[0];
+    if (typeof reconnect !== "function") throw new Error("expected a scheduled reconnect");
+    reconnect();
+    const recoveredSocket = FakeWebSocket.instances[1];
+    if (recoveredSocket === undefined) throw new Error("expected recovered realtime socket");
+    recoveredSocket.onopen?.();
+
+    expect(openings).toEqual([false, true]);
   });
 
   it("does not attribute a queued global frame to a replacement machine", async () => {
