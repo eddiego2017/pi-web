@@ -8,6 +8,7 @@ import { TrailingRefreshCoordinator } from "./trailingRefreshCoordinator";
 import { InMemoryWorkspaceSelectionMemory, selectPreferredWorkspace, type WorkspaceSelectionMemory } from "./workspaceSelection";
 
 const WORKSPACE_TOPOLOGY_REFRESH_DEBOUNCE_MS = 50;
+const MAX_CACHED_WORKSPACE_SESSION_LISTS = 100;
 
 export interface WorkspaceControllerDependencies {
   api?: Pick<typeof defaultApi, "sessions" | "workspaces">;
@@ -17,12 +18,26 @@ export interface WorkspaceControllerDependencies {
   onWorkspaceSessionsLoaded?: (machineId: string, workspaceId: string, sessions: readonly SessionInfo[]) => void;
 }
 
+interface WorkspaceSessionCacheEntry {
+  machineId: string;
+  projectId: string;
+  sessions: SessionInfo[];
+}
+
+interface WorkspaceSelectionTarget {
+  sessionId?: string | undefined;
+  sessionSpecified?: boolean | undefined;
+  updateUrl?: boolean | undefined;
+}
+
 export class WorkspaceController {
   private readonly api: Pick<typeof defaultApi, "sessions" | "workspaces">;
   private readonly onBackgroundError: (message: string, error: unknown) => void;
   private readonly onProjectWorkspacesLoaded: NonNullable<WorkspaceControllerDependencies["onProjectWorkspacesLoaded"]>;
   private readonly onWorkspaceSessionsLoaded: NonNullable<WorkspaceControllerDependencies["onWorkspaceSessionsLoaded"]>;
   private readonly topologyRefreshes: TrailingRefreshCoordinator<string>;
+  private readonly workspaceSessionCache = new Map<string, WorkspaceSessionCacheEntry>();
+  private selectionSeq = 0;
 
   constructor(
     private readonly getState: GetState,
@@ -42,54 +57,145 @@ export class WorkspaceController {
   }
 
   clearSelection(options?: { updateUrl?: boolean | undefined }) {
+    this.selectionSeq += 1;
+    this.rememberCurrentWorkspaceSessions();
     this.sessions.clearActiveSession();
     this.setState({ selectedProject: undefined, selectedWorkspace: undefined, workspaces: [], isLoadingWorkspaces: false, ...resetWorkspaceScopedState() });
     if (options?.updateUrl !== false) this.updateUrl();
   }
 
   forgetProject(projectId: string): void {
-    this.workspaceSelection.forgetProject(machineProjectKey(selectedMachineId(this.getState()), projectId));
+    const machineId = selectedMachineId(this.getState());
+    this.workspaceSelection.forgetProject(machineProjectKey(machineId, projectId));
     const workspacesByProjectId = Object.fromEntries(Object.entries(this.getState().workspacesByProjectId).filter(([candidate]) => candidate !== projectId));
+    for (const [key, entry] of this.workspaceSessionCache) {
+      if (entry.machineId === machineId && entry.projectId === projectId) this.workspaceSessionCache.delete(key);
+    }
     this.setState({ workspacesByProjectId });
   }
 
   async selectProject(project: Project, target?: RouteTarget) {
+    this.rememberCurrentWorkspaceSessions();
+    const selectionSeq = ++this.selectionSeq;
     const machineId = selectedMachineId(this.getState());
+    const cachedWorkspaces = this.getState().workspacesByProjectId[project.id];
+    const cachedTargetWorkspace = target?.workspaceId === undefined
+      ? undefined
+      : cachedWorkspaces?.find((workspace) => workspace.id === target.workspaceId);
     this.sessions.clearActiveSession();
-    this.setState({ selectedProject: project, selectedWorkspace: undefined, workspaces: [], isLoadingWorkspaces: true, ...resetWorkspaceScopedState() });
+    this.setState({
+      selectedProject: project,
+      selectedWorkspace: undefined,
+      workspaces: cachedTargetWorkspace === undefined ? [] : cachedWorkspaces ?? [],
+      isLoadingWorkspaces: cachedTargetWorkspace === undefined,
+      ...resetWorkspaceScopedState(),
+    });
+
+    if (cachedTargetWorkspace !== undefined) {
+      await this.selectWorkspaceForSelection(cachedTargetWorkspace, target, machineId, selectionSeq);
+      return;
+    }
+
     try {
       const workspaces = await this.api.workspaces(project.id, machineId);
-      if (selectedMachineId(this.getState()) !== machineId || this.getState().selectedProject?.id !== project.id) return;
+      if (!this.isCurrentProjectSelection(machineId, project.id, selectionSeq)) return;
       this.onProjectWorkspacesLoaded(machineId, project.id, workspaces);
       this.setState({ workspaces, workspacesByProjectId: { ...this.getState().workspacesByProjectId, [project.id]: workspaces }, isLoadingWorkspaces: false });
       const workspace = selectPreferredWorkspace(workspaces, { targetWorkspaceId: target?.workspaceId, latestWorkspaceId: this.workspaceSelection.latestWorkspaceId(machineProjectKey(machineId, project.id)) });
-      if (workspace) await this.selectWorkspace(workspace, { sessionId: target?.sessionId, sessionSpecified: target?.sessionSpecified, updateUrl: target?.updateUrl });
+      if (workspace) await this.selectWorkspaceForSelection(workspace, target, machineId, selectionSeq);
       else if (target?.updateUrl !== false) this.updateUrl();
     } catch (error) {
-      if (selectedMachineId(this.getState()) === machineId && this.getState().selectedProject?.id === project.id) this.setState({ error: String(error), isLoadingWorkspaces: false });
+      if (this.isCurrentProjectSelection(machineId, project.id, selectionSeq)) this.setState({ error: String(error), isLoadingWorkspaces: false });
     }
   }
 
-  async selectWorkspace(workspace: Workspace, target?: { sessionId?: string | undefined; sessionSpecified?: boolean | undefined; updateUrl?: boolean | undefined }) {
+  async selectWorkspace(workspace: Workspace, target?: WorkspaceSelectionTarget) {
+    this.rememberCurrentWorkspaceSessions();
     const machineId = selectedMachineId(this.getState());
+    await this.selectWorkspaceForSelection(workspace, target, machineId, ++this.selectionSeq);
+  }
+
+  private async selectWorkspaceForSelection(workspace: Workspace, target: WorkspaceSelectionTarget | undefined, machineId: string, selectionSeq: number): Promise<void> {
+    if (!this.isCurrentProjectSelection(machineId, workspace.projectId, selectionSeq)) return;
     this.workspaceSelection.rememberWorkspace({ ...workspace, projectId: machineProjectKey(machineId, workspace.projectId) });
     this.sessions.clearActiveSession();
-    this.setState({ selectedWorkspace: workspace, isLoadingWorkspaces: false, ...resetWorkspaceScopedState() });
+    const cachedSessions = this.cachedWorkspaceSessions(machineId, workspace);
+    this.setState({ selectedWorkspace: workspace, isLoadingWorkspaces: false, ...resetWorkspaceScopedState(), sessions: cachedSessions ?? [] });
+
+    const cachedSession = cachedSessions === undefined ? undefined : this.preferredSession(workspace, cachedSessions, target);
+    const cachedSelection = cachedSession === undefined
+      ? Promise.resolve()
+      : this.sessions.selectSession(cachedSession, { updateUrl: target?.updateUrl });
+
     try {
-      const sessions = mergeCachedNewSessions(workspace.path, await this.api.sessions(workspace.path, machineId), machineId);
-      if (selectedMachineId(this.getState()) !== machineId || this.getState().selectedWorkspace?.id !== workspace.id || this.getState().selectedProject?.id !== workspace.projectId) return;
-      this.onWorkspaceSessionsLoaded(machineId, workspace.id, sessions);
-      this.setState({ sessions });
-      const session = target?.sessionSpecified === true && target.sessionId === undefined
-        ? undefined
-        : this.sessions.preferredSession(workspace.path, sessions, target?.sessionId);
-      if (session) await this.sessions.selectSession(session, { updateUrl: target?.updateUrl });
-      else if (target?.updateUrl !== false) this.updateUrl();
+      const listedSessions = mergeCachedNewSessions(workspace.path, await this.api.sessions(workspace.path, machineId), machineId);
+      this.rememberWorkspaceSessions(machineId, workspace, listedSessions);
+      if (!this.isCurrentWorkspaceSelection(machineId, workspace, selectionSeq)) return;
+      this.onWorkspaceSessionsLoaded(machineId, workspace.id, listedSessions);
+
+      const freshSession = this.preferredSession(workspace, listedSessions, target);
+      const refreshedCachedSession = cachedSession === undefined ? undefined : listedSessions.find((session) => session.id === cachedSession.id);
+      if (refreshedCachedSession !== undefined) {
+        this.setState({ sessions: listedSessions });
+        await cachedSelection;
+        if (this.isCurrentWorkspaceSelection(machineId, workspace, selectionSeq) && this.getState().selectedSession?.id === refreshedCachedSession.id) {
+          this.setState({ selectedSession: refreshedCachedSession });
+        }
+      } else {
+        if (cachedSession !== undefined) this.sessions.clearActiveSession();
+        this.setState({ sessions: listedSessions });
+        if (freshSession !== undefined) await this.sessions.selectSession(freshSession, { updateUrl: target?.updateUrl });
+        else if (target?.updateUrl !== false) this.updateUrl();
+      }
     } catch (error) {
-      if (selectedMachineId(this.getState()) === machineId && this.getState().selectedWorkspace?.id === workspace.id) this.setState({ error: String(error) });
+      if (!this.isCurrentWorkspaceSelection(machineId, workspace, selectionSeq)) return;
+      if (cachedSessions === undefined) this.setState({ error: String(error) });
     }
   }
 
+  private preferredSession(workspace: Workspace, sessions: SessionInfo[], target: WorkspaceSelectionTarget | undefined): SessionInfo | undefined {
+    if (target?.sessionSpecified === true && target.sessionId === undefined) return undefined;
+    return this.sessions.preferredSession(workspace.path, sessions, target?.sessionId);
+  }
+
+  private isCurrentProjectSelection(machineId: string, projectId: string, selectionSeq: number): boolean {
+    const state = this.getState();
+    return selectionSeq === this.selectionSeq
+      && selectedMachineId(state) === machineId
+      && state.selectedProject?.id === projectId;
+  }
+
+  private isCurrentWorkspaceSelection(machineId: string, workspace: Workspace, selectionSeq: number): boolean {
+    return this.isCurrentProjectSelection(machineId, workspace.projectId, selectionSeq)
+      && this.getState().selectedWorkspace?.id === workspace.id;
+  }
+
+  private rememberCurrentWorkspaceSessions(): void {
+    const state = this.getState();
+    const workspace = state.selectedWorkspace;
+    if (workspace === undefined || !this.workspaceSessionCache.has(workspaceSessionKey(selectedMachineId(state), workspace))) return;
+    this.rememberWorkspaceSessions(selectedMachineId(state), workspace, state.sessions);
+  }
+
+  private rememberWorkspaceSessions(machineId: string, workspace: Workspace, sessions: readonly SessionInfo[]): void {
+    const key = workspaceSessionKey(machineId, workspace);
+    this.workspaceSessionCache.delete(key);
+    this.workspaceSessionCache.set(key, { machineId, projectId: workspace.projectId, sessions: [...sessions] });
+    while (this.workspaceSessionCache.size > MAX_CACHED_WORKSPACE_SESSION_LISTS) {
+      const oldest = this.workspaceSessionCache.keys().next();
+      if (oldest.done === true) return;
+      this.workspaceSessionCache.delete(oldest.value);
+    }
+  }
+
+  private cachedWorkspaceSessions(machineId: string, workspace: Workspace): SessionInfo[] | undefined {
+    const key = workspaceSessionKey(machineId, workspace);
+    const cached = this.workspaceSessionCache.get(key);
+    if (cached === undefined) return undefined;
+    this.workspaceSessionCache.delete(key);
+    this.workspaceSessionCache.set(key, cached);
+    return [...cached.sessions];
+  }
 
   async refreshProjectWorkspaces(projectId: string): Promise<Workspace[]> {
     const project = this.getState().projects.find((candidate) => candidate.id === projectId);
@@ -168,6 +274,10 @@ export class WorkspaceController {
     if (refreshed === undefined || sameWorkspaceSnapshot(selected, refreshed)) return undefined;
     return { selectedWorkspace: refreshed };
   }
+}
+
+function workspaceSessionKey(machineId: string, workspace: Pick<Workspace, "id" | "path">): string {
+  return JSON.stringify([machineId, workspace.id, workspace.path]);
 }
 
 function selectFallbackWorkspace(workspaces: Workspace[]): Workspace | undefined {
