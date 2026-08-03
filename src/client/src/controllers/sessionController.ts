@@ -1479,14 +1479,9 @@ export class SessionController {
       this.queueTranscriptEvent(event);
       return;
     }
-    if (event.type === "session.history.refresh") {
+    if (event.type === "session.history.refresh" || event.type === "agent.end") {
       this.flushPendingUpdates();
-      if (selectedSessionId !== undefined) void this.refreshMessages(selectedSessionId);
-      return;
-    }
-    if (event.type === "agent.end") {
-      this.flushPendingUpdates();
-      if (selectedSessionId !== undefined) void this.refreshMessages(selectedSessionId);
+      void this.refreshSelectedSession();
       return;
     }
 

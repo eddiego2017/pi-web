@@ -109,7 +109,10 @@ describe("PiSessionService prompt, queue, and auth warnings", () => {
       return stream;
     };
     const hub = new CapturingSessionEventHub();
-    const fake = fakeRuntime("name-session", { model, agent: { streamFunction: streamFn } });
+    const fake = fakeRuntime("name-session", {
+      model,
+      agent: { state: { messages: [] }, continue: () => Promise.resolve(), streamFunction: streamFn },
+    });
     const service = new PiSessionService(hub, {
       agentDir: TEST_AGENT_DIR,
       modelRuntime: testModelRuntime,

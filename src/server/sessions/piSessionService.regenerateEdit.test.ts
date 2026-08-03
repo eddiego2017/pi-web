@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { PiSessionService } from "./piSessionService.js";
-import { CapturingSessionEventHub, fakeRuntime, fakeSessionManager, runtimeCreator, sessionGateway, sessionRecord, sessionRef, type RuntimeCreator } from "./piSessionService.testSupport.js";
+import { CapturingSessionEventHub, fakeRuntime, fakeSessionManager, runtimeCreator, sessionGateway, sessionRecord, sessionRef, testModelRuntime, type RuntimeCreator } from "./piSessionService.testSupport.js";
 
 describe("PiSessionService regenerate and edit", () => {
   it("regenerates the last assistant message from the preceding user entry in place", async () => {
@@ -26,13 +26,14 @@ describe("PiSessionService regenerate and edit", () => {
       agentDir: "/tmp/pi-web-test-agent",
       createAgentRuntime: runtimeCreator(fake.runtime),
       sessionManager: sessionGateway([sessionRecord("regen-session")]),
+      modelRuntime: testModelRuntime,
       heartbeatIntervalMs: 60_000,
     });
 
     await expect(service.regenerate(sessionRef("regen-session"), "a1")).resolves.toEqual({ accepted: true });
 
     expect(leafId).toBe("u1");
-    expect(fake.session.agent.state?.messages).toEqual([{ role: "user", content: "Try again" }]);
+    expect(fake.session.agent.state.messages).toEqual([{ role: "user", content: "Try again" }]);
     expect(fake.calls.clearQueue).toBe(1);
     expect(fake.calls.continue).toBe(1);
     expect(hub.sessionEvents.some(({ event }) => event.type === "session.history.refresh")).toBe(true);
@@ -66,7 +67,13 @@ describe("PiSessionService regenerate and edit", () => {
       const service = new PiSessionService(hub, {
         agentDir: "/tmp/pi-web-test-agent",
         createAgentRuntime,
-        sessionManager: { create: () => fakeSessionManager(), list: () => Promise.resolve([sessionRecord("edit-session")]), open },
+        sessionManager: {
+          create: () => fakeSessionManager(),
+          list: () => Promise.resolve([sessionRecord("edit-session")]),
+          listAll: () => Promise.resolve([sessionRecord("edit-session")]),
+          open,
+        },
+        modelRuntime: testModelRuntime,
         heartbeatIntervalMs: 60_000,
       });
 

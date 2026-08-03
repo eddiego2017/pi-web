@@ -335,10 +335,9 @@ export interface PiSessionManager {
   getEntries?(): readonly unknown[];
   getTree?(): readonly ProjectableSessionTreeNode[];
   getLeafId(): string | null;
-  getEntry?(id: string): unknown;
-  branch?(entryId: string): void;
-  resetLeaf?(): void;
-  buildSessionContext?(): { messages: unknown[] };
+  getEntry(id: string): unknown;
+  branch(entryId: string): void;
+  buildSessionContext(): { messages: unknown[] };
   getHeader?(): { parentSession?: string } | null | undefined;
   appendCustomEntry?(customType: string, data?: unknown): string;
 }
@@ -424,7 +423,6 @@ export interface PiAgentSession {
   subscribe(listener: (event: unknown) => void): () => void;
   bindExtensions(bindings: PiExtensionBindings): Promise<void>;
   compact(instructions?: string): Promise<{ summary: string; tokensBefore: number }>;
-  navigateTree?(targetId: string, options?: { summarize?: boolean }): Promise<{ editorText?: string; cancelled: boolean; aborted?: boolean }>;
   getUserMessagesForForking(): readonly { entryId: string; text: string }[];
   getSessionStats(): { sessionId: string; totalMessages: number; userMessages: number; assistantMessages: number; toolCalls: number; tokens: ClientSessionStatus["tokens"]; cost: number };
   reload(options?: { beforeSessionStart?: () => void | Promise<void> }): Promise<void>;
@@ -2090,12 +2088,12 @@ export class PiSessionService implements SessionRouteService {
     if (this.isTreeExclusiveSessionIdentityActive(ref.id)) throw new Error("Stop current session activity before regenerating");
     await this.assertWritable(ref);
     const session = await this.getOrOpen(ref);
-    const assistantEntry = session.sessionManager.getEntry?.(assistantEntryId);
+    const assistantEntry = session.sessionManager.getEntry(assistantEntryId);
     const prompt = findPromptForAssistantRegen(session, assistantEntryId, assistantEntry);
     await this.runTreeExclusiveOperation(
       [{ sessionId: session.sessionId, session }],
       "Stop current session activity before regenerating",
-      async () => {
+      () => {
         this.clearCompactionPromptQueue(session.sessionId);
         clearSessionQueue(session);
         session.sessionManager.branch(prompt.entryId);
@@ -2103,6 +2101,7 @@ export class PiSessionService implements SessionRouteService {
         this.publishStatus(session);
         this.events.publish(session.sessionId, { type: "session.history.refresh" });
         void this.submitContinuation(session);
+        return Promise.resolve();
       },
     );
     return { accepted: true };
@@ -3711,9 +3710,7 @@ export class PiSessionService implements SessionRouteService {
   }
 
   private rebuildSessionContext(session: PiAgentSession): void {
-    const context = session.sessionManager.buildSessionContext?.();
-    if (context === undefined || session.agent.state === undefined) return;
-    session.agent.state.messages = context.messages;
+    session.agent.state.messages = session.sessionManager.buildSessionContext().messages;
   }
 }
 
