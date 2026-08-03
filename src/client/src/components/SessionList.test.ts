@@ -304,4 +304,3 @@ function session(id: string, overrides: Partial<SessionInfo> = {}): SessionInfo 
     ...overrides,
   };
 }
-
