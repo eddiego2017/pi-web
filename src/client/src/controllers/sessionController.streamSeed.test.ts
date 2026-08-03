@@ -28,8 +28,8 @@ describe("SessionController stream seed + watermark reconciliation", () => {
     await controller.selectSession(oldSession, { updateUrl: false });
 
     expect(state.messages).toEqual([
-      { role: "user", parts: [{ type: "text", text: "question" }] },
-      { role: "assistant", parts: [{ type: "text", text: "streaming answer" }] },
+      { role: "user", parts: [{ type: "text", text: "question" }], history: { index: 0, projection: 0 } },
+      { role: "assistant", parts: [{ type: "text", text: "streaming answer" }], history: { index: 1, projection: 0 } },
     ]);
     // The seeded partial must never be written to the raw history cache.
     expect(controller).toBeDefined();
@@ -62,8 +62,8 @@ describe("SessionController stream seed + watermark reconciliation", () => {
     runPendingAnimationFrames();
 
     expect(state.messages).toEqual([
-      { role: "user", parts: [{ type: "text", text: "question" }] },
-      { role: "assistant", parts: [{ type: "text", text: "seed more" }] },
+      { role: "user", parts: [{ type: "text", text: "question" }], history: { index: 0, projection: 0 } },
+      { role: "assistant", parts: [{ type: "text", text: "seed more" }], history: { index: 1, projection: 0 } },
     ]);
   });
 
@@ -100,8 +100,8 @@ describe("SessionController stream seed + watermark reconciliation", () => {
     runPendingAnimationFrames();
 
     expect(state.messages).toEqual([
-      { role: "user", parts: [{ type: "text", text: "question" }] },
-      { role: "assistant", parts: [{ type: "text", text: "seed live" }] },
+      { role: "user", parts: [{ type: "text", text: "question" }], history: { index: 0, projection: 0 } },
+      { role: "assistant", parts: [{ type: "text", text: "seed live" }], history: { index: 1, projection: 0 } },
     ]);
   });
 
@@ -205,14 +205,14 @@ describe("SessionController stream seed + watermark reconciliation", () => {
 
     await controller.selectSession(oldSession, { updateUrl: false });
 
-    expect(state.messages).toEqual([{ role: "user", parts: [{ type: "text", text: "question" }] }]);
+    expect(state.messages).toEqual([{ role: "user", parts: [{ type: "text", text: "question" }], history: { index: 0, projection: 0 } }]);
 
     // A watermark of 0 must not drop a fresh streamed delta (seq >= 1).
     socket.emit({ type: "assistant.delta", text: "new turn", seq: 1 });
     runPendingAnimationFrames();
 
     expect(state.messages).toEqual([
-      { role: "user", parts: [{ type: "text", text: "question" }] },
+      { role: "user", parts: [{ type: "text", text: "question" }], history: { index: 0, projection: 0 } },
       { role: "assistant", parts: [{ type: "text", text: "new turn" }] },
     ]);
   });

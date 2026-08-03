@@ -2,8 +2,16 @@ import { ASK_USER_ANSWERS_CUSTOM_TYPE } from "../../shared/apiTypes";
 import { parseAskUserOutcome } from "./api/parsers";
 import type { ChatLine, ChatPart, ToolExecutionPart, ToolPreview } from "./components/shared";
 
-export function normalizeMessages(messages: unknown[]): ChatLine[] {
-  return coalesceToolExecutions(messages.flatMap(normalizeMessage)).filter((message) => message.parts.length > 0);
+export function normalizeMessages(messages: unknown[], historyStart?: number): ChatLine[] {
+  const lines = messages.flatMap((message, offset) => normalizeMessage(message).map((line, projection): ChatLine => historyStart === undefined ? line : {
+    ...line,
+    history: { index: historyStart + offset, projection },
+  }));
+  return coalesceToolExecutions(lines).filter((message) => message.parts.length > 0);
+}
+
+export function withRawHistoryIdentity(lines: readonly ChatLine[], index: number): ChatLine[] {
+  return lines.map((line, projection) => ({ ...line, history: { index, projection } }));
 }
 
 export function textMessage(role: ChatLine["role"], text: string): ChatLine {
@@ -244,7 +252,7 @@ function coalesceToolExecutions(lines: ChatLine[]): ChatLine[] {
 
   for (const line of lines) {
     let passthroughParts: ChatPart[] = [];
-    const metadata = { ...(line.source === undefined ? {} : { source: line.source }), ...(line.meta === undefined ? {} : { meta: line.meta }) };
+    const metadata = { ...(line.source === undefined ? {} : { source: line.source }), ...(line.meta === undefined ? {} : { meta: line.meta }), ...(line.history === undefined ? {} : { history: line.history }) };
     const flushPassthrough = () => {
       if (passthroughParts.length === 0) return;
       result.push({ role: line.role, parts: passthroughParts, ...metadata });

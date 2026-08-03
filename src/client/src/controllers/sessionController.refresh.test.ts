@@ -95,7 +95,7 @@ describe("SessionController selected-session refresh", () => {
 
     expect(messageCalls).toBe(2);
     expect(statusCalls).toBe(2);
-    expect(state.messages).toEqual([{ role: "assistant", parts: [{ type: "text", text: "fresh" }] }]);
+    expect(state.messages).toEqual([{ role: "assistant", parts: [{ type: "text", text: "fresh" }], history: { index: 0, projection: 0 } }]);
     expect(state.status?.messageCount).toBe(2);
   });
 
@@ -127,7 +127,7 @@ describe("SessionController selected-session refresh", () => {
     await staleRefresh;
 
     expect(state.selectedSession?.id).toBe(replacementSession.id);
-    expect(state.messages).toEqual([{ role: "assistant", parts: [{ type: "text", text: "replacement" }] }]);
+    expect(state.messages).toEqual([{ role: "assistant", parts: [{ type: "text", text: "replacement" }], history: { index: 0, projection: 0 } }]);
     expect(state.status?.sessionId).toBe(replacementSession.id);
   });
 

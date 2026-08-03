@@ -24,8 +24,8 @@ export function groupChatMessages(messages: ChatLine[], indexOffset = 0): ChatGr
     const readableParts = message.parts.filter((part) => isReadablePart(message, part));
     const technicalParts = message.parts.filter((part) => !isReadablePart(message, part));
 
-    const absoluteIndex = indexOffset + index;
-    const metadata = { ...(message.source === undefined ? {} : { source: message.source }), ...(message.meta === undefined ? {} : { meta: message.meta }) };
+    const absoluteIndex = message.history?.index ?? indexOffset + index;
+    const metadata = { ...(message.source === undefined ? {} : { source: message.source }), ...(message.meta === undefined ? {} : { meta: message.meta }), ...(message.history === undefined ? {} : { history: message.history }) };
     if (technicalParts.length) pushEvent({ role: message.role, parts: technicalParts, ...metadata }, absoluteIndex);
     if (readableParts.length) {
       flushEvents();

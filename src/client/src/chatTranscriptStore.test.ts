@@ -25,8 +25,8 @@ describe("ChatTranscriptStore", () => {
 
     expect(new ChatTranscriptStore(cache).cachedView("s1")).toEqual({
       messages: [
-        { role: "user", parts: [{ type: "text", text: "hi" }] },
-        { role: "assistant", parts: [{ type: "text", text: "hello" }] },
+        { role: "user", parts: [{ type: "text", text: "hi" }], history: { index: 0, projection: 0 } },
+        { role: "assistant", parts: [{ type: "text", text: "hello" }], history: { index: 1, projection: 0 } },
       ],
       messagePageStart: 0,
       messagePageEnd: 2,
@@ -49,6 +49,17 @@ describe("ChatTranscriptStore", () => {
     expect(view.messagePageTotal).toBe(3);
   });
 
+  it("rebuilds a committed view without an in-memory streaming partial", () => {
+    const cache = new MemoryChatHistoryCache();
+    cache.write("s1", page(4, 5, [{ role: "user", content: "hi" }]));
+    const store = new ChatTranscriptStore(cache);
+    const committed = store.committedView("s1");
+    const streamed = store.seedStreamingPartial(committed.messages, { role: "assistant", content: "partial" });
+
+    expect(streamed.at(-1)).toEqual({ role: "assistant", parts: [{ type: "text", text: "partial" }], history: { index: 5, projection: 0 } });
+    expect(store.committedView("s1")).toEqual(committed);
+  });
+
   it("keeps live streamed transcript state out of the raw history cache", () => {
     const cache = new MemoryChatHistoryCache();
     const store = new ChatTranscriptStore(cache);
@@ -58,13 +69,13 @@ describe("ChatTranscriptStore", () => {
     let visible = store.mergeHistory("s1", initial).messages;
     visible = store.applyLiveEvent(visible, { type: "assistant.delta", text: "lo" }) ?? visible;
 
-    expect(visible.at(-1)).toEqual({ role: "assistant", parts: [{ type: "text", text: "hello" }] });
+    expect(visible.at(-1)).toEqual({ role: "assistant", parts: [{ type: "text", text: "hello" }], history: { index: 1, projection: 0 } });
     expect(cache.read("s1")?.messages).toEqual(initial.messages);
     expect(store.mergeHistory("s1", updated)).toEqual({
       messages: [
-        { role: "user", parts: [{ type: "text", text: "hi" }] },
-        { role: "assistant", parts: [{ type: "text", text: "hello" }] },
-        { role: "user", parts: [{ type: "text", text: "next" }] },
+        { role: "user", parts: [{ type: "text", text: "hi" }], history: { index: 0, projection: 0 } },
+        { role: "assistant", parts: [{ type: "text", text: "hello" }], history: { index: 1, projection: 0 } },
+        { role: "user", parts: [{ type: "text", text: "next" }], history: { index: 2, projection: 0 } },
       ],
       messagePageStart: 0,
       messagePageEnd: 3,

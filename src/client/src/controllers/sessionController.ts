@@ -26,7 +26,7 @@ export interface SessionEventSocket {
     machineId?: string,
     onInitialOpen?: () => void,
   ): void;
-  setHandler(onEvent: (event: SessionUiEvent) => void): void;
+  setHandler(onEvent: (event: SessionUiEvent) => void): ((event: SessionUiEvent) => void) | undefined;
   close(): void;
 }
 
@@ -279,20 +279,60 @@ export class SessionController {
   }
 
   async loadEarlierMessages() {
+    await this.loadEarlierMessagePage();
+  }
+
+  async loadAllMessages() {
     const state = this.getState();
     const session = state.selectedSession;
-    if (!session || state.isLoadingEarlierMessages || state.messagePageStart <= 0) return;
+    const machineId = selectedMachineId(state);
+    if (session === undefined) return;
+    const target = { session, machineId, selectionSeq: this.selectionSeq };
+    while (this.isCurrentRefreshTarget(target) && this.getState().messagePageStart > 0) {
+      const loaded = await this.loadEarlierMessagePage();
+      if (!loaded) break;
+    }
+    if (!this.isCurrentRefreshTarget(target) || session.archived === true) return;
+    this.flushPendingUpdates();
+    const bufferedEvents: SessionUiEvent[] = [];
+    const previousHandler = this.socket.setHandler((event) => bufferedEvents.push(event));
+    try {
+      const streamSnapshot = await this.api.streamSnapshot(session, machineId);
+      if (!this.isCurrentRefreshTarget(target)) return;
+      const history = this.transcripts.committedView(machineSessionKey(machineId, session.id));
+      this.streamWatermark = { sessionId: session.id, seq: streamSnapshot.seq };
+      this.setState({ messages: this.transcripts.seedStreamingPartial(history.messages, streamSnapshot.partial) });
+    } finally {
+      if (this.isCurrentRefreshTarget(target)) {
+        if (previousHandler !== undefined) this.socket.setHandler(previousHandler);
+        for (const event of bufferedEvents) this.applyEvent(event);
+      }
+    }
+  }
+
+  private async loadEarlierMessagePage(): Promise<boolean> {
+    const state = this.getState();
+    const session = state.selectedSession;
+    const machineId = selectedMachineId(state);
+    if (!session || state.isLoadingEarlierMessages || state.messagePageStart <= 0) return false;
     this.setState({ isLoadingEarlierMessages: true });
     try {
-      const page = await this.api.messages(session, { before: state.messagePageStart, limit: MESSAGE_PAGE_SIZE }, selectedMachineId(this.getState()));
-      if (this.getState().selectedSession?.id !== session.id) return;
-      const history = this.transcripts.mergeHistory(this.sessionCacheKey(session.id), page);
+      const page = await this.api.messages(session, { before: state.messagePageStart, limit: MESSAGE_PAGE_SIZE }, machineId);
+      if (!this.isSelectedSessionTarget(session.id, machineId)) return false;
+      const history = this.transcripts.mergeHistory(machineSessionKey(machineId, session.id), page);
       this.setState(history);
+      return history.messagePageStart < state.messagePageStart;
     } catch (error) {
       this.setState({ error: String(error) });
+      return false;
     } finally {
-      if (this.getState().selectedSession?.id === session.id) this.setState({ isLoadingEarlierMessages: false });
+      if (this.isSelectedSessionTarget(session.id, machineId)) this.setState({ isLoadingEarlierMessages: false });
     }
+  }
+
+  private isSelectedSessionTarget(sessionId: string | undefined, machineId: string): boolean {
+    const state = this.getState();
+    return sessionId !== undefined && state.selectedSession?.id === sessionId && selectedMachineId(state) === machineId;
   }
 
   async send(text: string, streamingBehavior?: "steer" | "followUp", attachments?: PromptAttachment[], delivery: PromptAttachmentDelivery = "inline") {

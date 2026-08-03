@@ -92,6 +92,15 @@ describe("chat message normalization", () => {
     expect(groupChatMessages(normalized).map((group) => group.kind)).toEqual(["group", "message"]);
   });
 
+  it("preserves raw history identity when one record expands into multiple display lines", () => {
+    expect(normalizeMessages([
+      { role: "user", content: "<skill name=\"playwright\" location=\"/skills/playwright\">\nUse browser\n</skill>\n\nNow test the UI" },
+    ], 40)).toEqual([
+      { role: "user", parts: [{ type: "skillInvocation", name: "playwright", location: "/skills/playwright", content: "Use browser" }], history: { index: 40, projection: 0 } },
+      { ...textMessage("user", "Now test the UI"), history: { index: 40, projection: 1 } },
+    ]);
+  });
+
   it("normalizes tool calls and tool results", () => {
     expect(normalizeMessage({ role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { command: "npm test" } }] })).toEqual([
       { role: "assistant", parts: [{ type: "toolCall", toolName: "bash", summary: "npm test", args: { command: "npm test" } }] },

@@ -7,6 +7,7 @@ import { writeClipboardText } from "../clipboard";
 import { capturePrependScrollAnchor, PREPEND_RESTORE_SETTLE_FRAMES, restorePrependScrollAnchor, type PrependScrollAnchor } from "../chatScrollAnchoring";
 import { shouldRequestEarlierMessages } from "../chatHistoryLoading";
 import { ChatScrollController, distanceFromScrollBottom, findFirstVisibleArticle, isNearScrollBottom, type ChatAnchorScrollPosition, type ChatScrollRestoreResult } from "../chatScrollPosition";
+import { adjacentMessageNavigationEntry, currentMessageNavigationEntry, messageNavigationEntries, type MessageNavigationEntry } from "../messageNavigator";
 import type { AskUserSubmission, PendingAskUser, PendingExtensionDialog, QueuedSessionMessage, SessionActivity, SessionStatus, SessionWarningSeverity } from "../api";
 import type { ClosedExtensionDialog } from "../appState";
 import {
@@ -213,6 +214,7 @@ export class ChatView extends LitElement {
   @property({ type: Boolean }) warningsVisible = true;
   @property({ attribute: false }) onToggleWarnings?: () => void;
   @property({ attribute: false }) onLoadMore?: () => void;
+  @property({ attribute: false }) onOpenMessageNavigator?: () => void;
   @query(".chat") private chat?: HTMLDivElement;
   @query("dialog.image-zoom") private imageZoomDialog?: HTMLDialogElement;
   @state() private pinnedToBottom = true;
@@ -220,6 +222,8 @@ export class ChatView extends LitElement {
   @state() private expandedMetaKey: string | undefined;
   @state() private copiedMessageKey: string | undefined;
   @state() private currentConversationIndex: number | undefined;
+  @state() private currentConversationProjection = 0;
+  @state() private highlightedMessageKey: string | undefined;
   @state() private collapsedNotificationTargetKeys: ReadonlySet<string> = new Set();
   @state() private retainedEmptyNotificationTrayTargetKey: string | undefined;
   private pendingNotificationFocus: PendingNotificationFocus | undefined;
@@ -320,6 +324,8 @@ export class ChatView extends LitElement {
     this.suppressLoadMoreRequests = false;
     this.pendingScrollRestoreSessionId = undefined;
     this.pendingScrollRestorePosition = undefined;
+    this.currentConversationIndex = undefined;
+    this.currentConversationProjection = 0;
     this.prependRestoreToken += 1;
     if (this.restoreScrollFrame !== undefined) {
       cancelAnimationFrame(this.restoreScrollFrame);
@@ -339,6 +345,7 @@ export class ChatView extends LitElement {
     if (changed.has("sessionId")) {
       this.savePreviousSessionScrollPosition(changed.get("sessionId"));
       this.prepareSessionUiState();
+      this.highlightedMessageKey = undefined;
     } else if (changed.has("notificationInbox") && this.notificationTargetChanged(changed.get("notificationInbox"))) {
       this.pendingNotificationFocus = undefined;
       this.retainedEmptyNotificationTrayTargetKey = undefined;
@@ -422,7 +429,7 @@ export class ChatView extends LitElement {
           ${this.renderHistoryBoundary()}
           ${repeat(
             groups,
-            (group) => group.kind === "group" ? this.groupRenderKey(group.startIndex) : this.messageAnchorKey(group.index),
+            (group) => group.kind === "group" ? this.groupRenderKey(group.startIndex) : this.messageAnchorKey(group.index, group.message.history?.projection),
             (group, index) => {
               if (group.kind === "group") return this.renderMessageGroup(group.messages, group.startIndex, group.endIndex, this.isLiveTailGroup(groups, index));
               if (group.kind === "tool-image") return this.renderToolImageOutput(group.message, group.index, group.toolName);
@@ -659,23 +666,59 @@ export class ChatView extends LitElement {
   }
 
   private renderActivityDock() {
-    if (this.isSendingPrompt) {
-      return html`
-        <div class="activity-dock active" aria-live="polite">
-          <span class="dot"></span>
-          <span class="activity-text">Sending your message…</span>
-        </div>
-      `;
-    }
-    const state = this.activityState();
+    const entries = this.navigationEntries();
+    const state = this.isSendingPrompt ? "sending" : this.activityState() ?? (entries.length > 0 ? "idle" : undefined);
     if (state === undefined) return null;
-    const active = state !== "idle" || this.activity?.phase === "active";
+    const active = this.isSendingPrompt || state !== "idle" || this.activity?.phase === "active";
+    const text = this.isSendingPrompt ? "Sending your message…" : this.activityText(state);
+    const current = currentMessageNavigationEntry(entries, this.currentConversationIndex, this.currentConversationProjection);
+    const previous = adjacentMessageNavigationEntry(entries, current?.index, -1, current?.projection);
+    const next = adjacentMessageNavigationEntry(entries, current?.index, 1, current?.projection);
+    const position = current?.position ?? 0;
+    const total = entries.length;
     return html`
-      <div class=${active ? "activity-dock active" : "activity-dock"} aria-live="polite">
-        <span class="dot"></span>
-        <span class="activity-text">${this.activityText(state)}</span>
+      <div class=${active ? "activity-dock active" : "activity-dock"}>
+        <div class="activity-status" aria-live="polite">
+          <span class="dot"></span>
+          <span class="activity-text">${text}</span>
+        </div>
+        ${current === undefined ? null : html`
+          <div class="message-navigation" role="group" aria-label="Message navigation">
+            <button type="button" class="direction" aria-label="Previous message" title="Previous message" ?disabled=${previous === undefined} @click=${() => { this.navigateToEntry(previous); }}><span aria-hidden="true">↑</span></button>
+            <button type="button" class="jump-to" aria-label=${`Jump to message. Current message ${String(position)} of ${String(total)}`} title="Jump to message" @click=${() => { this.onOpenMessageNavigator?.(); }}>${position} / ${total}${this.hasMore ? "+" : ""} <span aria-hidden="true">▾</span></button>
+            <button type="button" class="direction" aria-label="Next message" title="Next message" ?disabled=${next === undefined} @click=${() => { this.navigateToEntry(next); }}><span aria-hidden="true">↓</span></button>
+          </div>
+        `}
       </div>
     `;
+  }
+
+  private navigationEntries(): MessageNavigationEntry[] {
+    return messageNavigationEntries(this.messages, this.messageStart);
+  }
+
+  currentNavigableMessage(): MessageNavigationEntry | undefined {
+    return currentMessageNavigationEntry(this.navigationEntries(), this.currentConversationIndex, this.currentConversationProjection);
+  }
+
+  private navigateToEntry(entry: MessageNavigationEntry | undefined): void {
+    if (entry !== undefined) this.navigateToMessage(entry.index, entry.projection);
+  }
+
+  navigateToMessage(index: number, projection = 0): void {
+    const article = this.renderRoot.querySelector<HTMLElement>(`article.msg[data-index="${String(index)}"][data-projection="${String(projection)}"]`);
+    const chat = this.chat;
+    if (article === null || chat === undefined) return;
+    this.pinnedToBottom = false;
+    this.currentConversationIndex = index;
+    this.currentConversationProjection = projection;
+    const targetTop = article.getBoundingClientRect().top - chat.getBoundingClientRect().top + chat.scrollTop - Math.round(chat.clientHeight * .15);
+    chat.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
+    const highlightedMessageKey = this.messageAnchorKey(index, projection);
+    this.highlightedMessageKey = highlightedMessageKey;
+    window.setTimeout(() => {
+      if (this.highlightedMessageKey === highlightedMessageKey) this.highlightedMessageKey = undefined;
+    }, 1400);
   }
 
   private renderQueuedMessages() {
@@ -827,21 +870,26 @@ export class ChatView extends LitElement {
   private renderMessage(message: ChatLine, index: number) {
     const toolOnly = this.isToolExecutionOnlyMessage(message);
     const askUserRecordOnly = this.isAskUserRecordOnlyMessage(message);
-    const shellClass = toolOnly ? "msg tool-execution-shell" : "msg ask-user-record-shell";
     return html`
       ${this.renderScrollMarker(this.messageScrollMarkerId(index))}
-      <article class=${toolOnly || askUserRecordOnly ? shellClass : `msg ${message.role}`} data-index=${index} data-scroll-anchor-id=${this.messageAnchorKey(index)}>
+      <article class=${this.messageClass(message, index, toolOnly, askUserRecordOnly)} data-index=${index} data-projection=${message.history?.projection ?? 0} data-scroll-anchor-id=${this.messageAnchorKey(index, message.history?.projection)}>
         ${toolOnly || askUserRecordOnly ? null : this.renderMessageHeader(message, String(index))}
         ${message.parts.map((part) => this.renderPart(part, message))}
       </article>
     `;
   }
 
+  private messageClass(message: ChatLine, index: number, toolOnly: boolean, askUserRecordOnly: boolean): string {
+    const base = toolOnly ? "msg tool-execution-shell" : askUserRecordOnly ? "msg ask-user-record-shell" : `msg ${message.role}`;
+    return this.highlightedMessageKey === this.messageAnchorKey(index, message.history?.projection) ? `${base} navigation-highlight` : base;
+  }
+
   private renderToolImageOutput(message: ChatLine, index: number, toolName?: string) {
     const label = chatToolOutputLabel(toolName);
+    const highlighted = this.highlightedMessageKey === this.messageAnchorKey(index, message.history?.projection);
     return html`
       ${this.renderScrollMarker(this.messageScrollMarkerId(index))}
-      <article class="msg tool-image-output" data-index=${index} data-scroll-anchor-id=${this.messageAnchorKey(index)}>
+      <article class=${highlighted ? "msg tool-image-output navigation-highlight" : "msg tool-image-output"} data-index=${index} data-projection=${message.history?.projection ?? 0} data-scroll-anchor-id=${this.messageAnchorKey(index, message.history?.projection)}>
         ${this.renderMessageHeader(message, String(index), label)}
         ${message.parts.map((part) => this.renderPart(part, message))}
       </article>
@@ -1295,6 +1343,7 @@ export class ChatView extends LitElement {
   private updateConversationRailPosition(): void {
     if (!this.messages.length || this.messageTotal <= 0) {
       this.currentConversationIndex = undefined;
+      this.currentConversationProjection = 0;
       return;
     }
     const total = this.conversationDisplayTotal();
@@ -1302,9 +1351,11 @@ export class ChatView extends LitElement {
     const index = Number(article?.dataset["index"]);
     if (Number.isFinite(index)) {
       this.currentConversationIndex = clampNumber(index, 0, Math.max(0, total - 1));
+      this.currentConversationProjection = Number(article?.dataset["projection"]) || 0;
       return;
     }
     this.currentConversationIndex = clampNumber(this.pinnedToBottom ? this.messageStart + this.messages.length - 1 : this.messageStart, 0, Math.max(0, total - 1));
+    this.currentConversationProjection = 0;
   }
 
   private scrollMarkers(): HTMLElement[] {
@@ -1344,8 +1395,8 @@ export class ChatView extends LitElement {
     return defaultOpen ? `${this.sessionId}:live:${String(startIndex)}` : `${this.sessionId}:${String(endIndex)}`;
   }
 
-  private messageAnchorKey(index: number): string {
-    return chatMessageAnchorKey(index);
+  private messageAnchorKey(index: number, projection = 0): string {
+    return projection === 0 ? chatMessageAnchorKey(index) : `${chatMessageAnchorKey(index)}:${String(projection)}`;
   }
 
   private groupRenderKey(startIndex: number): string {

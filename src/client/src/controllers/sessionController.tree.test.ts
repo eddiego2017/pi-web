@@ -142,7 +142,7 @@ describe("SessionController session tree navigation", () => {
     expect(statusCalls).toBe(3);
     expect(removedKeys).toEqual([cacheKey]);
     expect(cachedPages.get(cacheKey)).toEqual(freshPage);
-    expect(state.messages).toEqual([{ role: "assistant", parts: [{ type: "text", text: "fresh branch" }] }]);
+    expect(state.messages).toEqual([{ role: "assistant", parts: [{ type: "text", text: "fresh branch" }], history: { index: 0, projection: 0 } }]);
     expect(state.treeDialog).toBeUndefined();
     expect(loadDraft(cacheKey)).toBe("edit original prompt");
     expect(replacePromptEditorText).toHaveBeenCalledWith({ machineId: "local", sessionId: oldSession.id, text: "edit original prompt" });
@@ -249,7 +249,7 @@ describe("SessionController session tree navigation", () => {
 
     await expect(controller.navigateTree("root", { mode: "none" })).rejects.toThrow("prompt editor replacement failed");
 
-    expect(state.messages).toEqual([{ role: "assistant", parts: [{ type: "text", text: "authoritative branch" }] }]);
+    expect(state.messages).toEqual([{ role: "assistant", parts: [{ type: "text", text: "authoritative branch" }], history: { index: 0, projection: 0 } }]);
     expect(state.treeDialog).toBe(tree);
     expect(state.error).toContain("prompt editor replacement failed");
   });
@@ -398,7 +398,7 @@ describe("SessionController session tree navigation", () => {
     await navigation;
 
     expect(messageCalls).toBe(2);
-    expect(state.messages).toEqual([{ role: "assistant", parts: [{ type: "text", text: "authoritative branch" }] }]);
+    expect(state.messages).toEqual([{ role: "assistant", parts: [{ type: "text", text: "authoritative branch" }], history: { index: 0, projection: 0 } }]);
     expect(replacePromptEditorText).toHaveBeenCalledWith({ machineId: "local", sessionId: oldSession.id, text: "recovered draft" });
   });
 
@@ -439,7 +439,7 @@ describe("SessionController session tree navigation", () => {
     await Promise.all([navigation, reselection]);
 
     expect(messageCalls).toBe(2);
-    expect(state.messages).toEqual([{ role: "assistant", parts: [{ type: "text", text: "reselected authoritative branch" }] }]);
+    expect(state.messages).toEqual([{ role: "assistant", parts: [{ type: "text", text: "reselected authoritative branch" }], history: { index: 0, projection: 0 } }]);
     expect(replacePromptEditorText).toHaveBeenCalledWith({ machineId: "local", sessionId: oldSession.id, text: "recovered draft" });
   });
 
@@ -491,7 +491,7 @@ describe("SessionController session tree navigation", () => {
     await navigation;
 
     expect(state.selectedSession?.id).toBe(replacementSession.id);
-    expect(state.messages).toEqual([{ role: "assistant", parts: [{ type: "text", text: "replacement authoritative" }] }]);
+    expect(state.messages).toEqual([{ role: "assistant", parts: [{ type: "text", text: "replacement authoritative" }], history: { index: 0, projection: 0 } }]);
     expect(requestedMessages).toEqual([replacementSession.id]);
     expect(removedKeys).toEqual([oldCacheKey]);
     expect(cachedPages.get(replacementCacheKey)).toEqual(page("replacement authoritative", 1));
@@ -593,7 +593,7 @@ describe("SessionController session tree fork", () => {
     await controller.forkFromTree("root");
     await vi.waitFor(() => {
       runPendingAnimationFrames();
-      expect(state.messages).toEqual([{ role: "assistant", parts: [{ type: "text", text: "forked branch" }] }]);
+      expect(state.messages).toEqual([{ role: "assistant", parts: [{ type: "text", text: "forked branch" }], history: { index: 0, projection: 0 } }]);
     });
 
     expect(forkCalls).toEqual([{ sessionId: oldSession.id, request: { entryId: "root", expectedLeafId: "leaf-1" }, machineId: "local" }]);

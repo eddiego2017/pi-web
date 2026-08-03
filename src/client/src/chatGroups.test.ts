@@ -78,6 +78,14 @@ describe("groupChatMessages", () => {
     ]);
   });
 
+  it("uses preserved raw history identity instead of normalized array offsets", () => {
+    const message: ChatLine = { ...text("assistant", "answer"), history: { index: 42, projection: 0 } };
+
+    expect(groupChatMessages([message], 10)).toEqual([
+      { kind: "message", index: 42, message },
+    ]);
+  });
+
   it("preserves message metadata when grouping", () => {
     const message: ChatLine = { role: "assistant", parts: [{ type: "thinking", text: "hidden" }, { type: "text", text: "shown" }], meta: { timestamp: "2026-05-09T12:00:00.000Z", model: { provider: "test", id: "model" } } };
 

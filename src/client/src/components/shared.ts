@@ -61,10 +61,16 @@ export type ChatPart =
   | { type: "toolResult"; toolCallId?: string; toolName: string; text: string; isError: boolean; content?: unknown; details?: unknown }
   | { type: "empty" };
 
+export interface ChatHistoryIdentity {
+  index: number;
+  projection: number;
+}
+
 export interface ChatLine {
   role: "user" | "assistant" | "tool" | "system" | "bash" | "skill";
   parts: ChatPart[];
   source?: "compaction" | "branch_summary";
+  history?: ChatHistoryIdentity;
   meta?: {
     timestamp?: string;
     model?: { provider?: string; id?: string; responseId?: string };
@@ -363,12 +369,22 @@ export const chatStyles = css`
   }
   .chat { --pi-chat-sticky-top: -26px; height: 100%; min-height: 0; overflow: auto; overflow-anchor: none; padding: 26px 16px 64px; box-sizing: border-box; }
   .scroll-marker { display: block; height: 0; overflow: hidden; pointer-events: none; }
-  .activity-dock { position: absolute; left: 16px; right: 16px; bottom: 12px; z-index: 20; display: flex; align-items: center; gap: 8px; min-width: 0; box-sizing: border-box; border: 1px solid var(--pi-border); border-radius: 999px; background: var(--pi-bg-overlay); color: var(--pi-muted); padding: 8px 12px; font-size: 13px; pointer-events: none; box-shadow: 0 8px 28px var(--pi-shadow); backdrop-filter: blur(6px); }
+  .activity-dock { position: absolute; left: 16px; right: 16px; bottom: 12px; z-index: 20; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; box-sizing: border-box; border: 1px solid var(--pi-border); border-radius: 999px; background: var(--pi-bg-overlay); color: var(--pi-muted); padding: 5px 7px 5px 12px; font-size: 13px; box-shadow: 0 8px 28px var(--pi-shadow); backdrop-filter: blur(6px); }
   .activity-dock.active { border-color: var(--pi-success-border); color: var(--pi-success); background: var(--pi-success-bg-overlay); }
+  .activity-status { min-width: 0; display: flex; align-items: center; gap: 8px; pointer-events: none; }
   .activity-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .message-navigation { flex: 0 0 auto; display: flex; align-items: stretch; overflow: hidden; border: 1px solid var(--pi-border); border-radius: 8px; background: var(--pi-surface); color: var(--pi-text); }
+  .message-navigation button { min-width: 64px; height: 30px; border: 0; border-right: 1px solid var(--pi-border); border-radius: 0; background: transparent; color: inherit; padding: 0 9px; font: inherit; font-size: 11px; cursor: pointer; }
+  .message-navigation .direction { min-width: 38px; padding: 0; font-size: 15px; line-height: 1; }
+  .message-navigation button:last-child { border-right: 0; }
+  .message-navigation button:hover:not(:disabled), .message-navigation button:focus-visible { background: var(--pi-surface-hover); }
+  .message-navigation button:focus-visible { outline: 2px solid var(--pi-accent); outline-offset: -2px; }
+  .message-navigation button:disabled { opacity: .4; cursor: not-allowed; }
+  .message-navigation .jump-to { min-width: 96px; color: var(--pi-accent); font-weight: 700; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; opacity: .45; flex: 0 0 auto; }
   .activity-dock.active .dot { animation: pulse 1s ease-in-out infinite; opacity: 1; }
   .msg { max-width: 100%; min-width: 0; box-sizing: border-box; margin: 0 0 14px; padding: 12px; border: 1px solid var(--pi-border); border-radius: 10px; background: var(--pi-surface); overflow: visible; }
+  .msg.navigation-highlight { animation: message-navigation-highlight 1.4s ease-out; }
   .msg.assistant, .msg.tool-image-output { background: var(--pi-surface); }
   .msg.user { border-color: var(--pi-accent-border); background: var(--pi-selection-bg); }
   .msg.tool { border-color: var(--pi-warning-border); background: var(--pi-warning-surface); color: var(--pi-warning); }
@@ -460,6 +476,17 @@ export const chatStyles = css`
   pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; direction: ltr; text-align: left; unicode-bidi: isolate; }
   .shell-output { color: var(--pi-text); font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; line-height: 1.45; direction: ltr; text-align: left; unicode-bidi: isolate; }
   @keyframes pulse { 0%, 100% { transform: scale(.75); opacity: .55; } 50% { transform: scale(1.2); opacity: 1; } }
+  @keyframes message-navigation-highlight { 0%, 45% { border-color: var(--pi-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--pi-accent) 22%, transparent); } 100% { box-shadow: none; } }
+  @media (max-width: 560px) {
+    .activity-dock { gap: 6px; }
+    .activity-status { max-width: 35%; }
+    .message-navigation button { min-width: 38px; padding-inline: 7px; }
+    .message-navigation .jump-to { min-width: 86px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .activity-dock.active .dot, .msg.navigation-highlight { animation: none; }
+    .msg.navigation-highlight { border-color: var(--pi-accent); }
+  }
 `;
 
 export const formattedTextStyles = css`

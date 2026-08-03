@@ -35,8 +35,10 @@ export class SessionSocket {
     this.open();
   }
 
-  setHandler(onEvent: (event: SessionUiEvent) => void): void {
+  setHandler(onEvent: (event: SessionUiEvent) => void): ((event: SessionUiEvent) => void) | undefined {
+    const previous = this.onEvent;
     this.onEvent = onEvent;
+    return previous;
   }
 
   close(): void {

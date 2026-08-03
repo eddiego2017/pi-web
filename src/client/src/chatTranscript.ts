@@ -1,4 +1,4 @@
-import { appendText, appendThinking, askUserRecordFromToolDetails, normalizeMessage, normalizeMessages, previewFromDetails, summarizeArgs, textMessage } from "./chatMessages";
+import { appendText, appendThinking, askUserRecordFromToolDetails, normalizeMessage, normalizeMessages, previewFromDetails, summarizeArgs, textMessage, withRawHistoryIdentity } from "./chatMessages";
 import type { ChatLine, ToolExecutionPart } from "./components/shared";
 import { appendShellChunk, finalizeShellMessage, shellStartMessage } from "./shellMessages";
 import type { SessionUiEvent } from "./sessionSocket";
@@ -36,7 +36,8 @@ export function seedStreamingPartial(messages: ChatLine[], partial: unknown): Ch
   // Normalize the same way committed history is (coalescing an in-progress tool
   // call into a `toolExecution` line) so the seeded partial renders identically
   // to its finalized form and live `tool.*` events can target it by call id.
-  const lines = normalizeMessages([partial]);
+  // The snapshot is the next raw history record if it is eventually committed.
+  const lines = assignNextHistoryIdentity(messages, normalizeMessages([partial]));
   return lines.length === 0 ? messages : [...messages, ...lines];
 }
 
@@ -70,7 +71,7 @@ function applyFinalMessage(messages: ChatLine[], rawMessage: unknown): ChatLine[
   const rawToolResult = toolResultFromRawMessage(rawMessage);
   if (rawToolResult !== undefined) return finalizeToolExecution(messages, rawToolResult);
 
-  const ended = normalizeMessage(rawMessage);
+  const ended = inheritOrAssignHistoryIdentity(messages, normalizeMessage(rawMessage));
   if (ended.length === 0) return undefined;
   const displayEnded = ended
     .map((line) => line.role === "assistant" ? withoutToolCalls(line) : line)
@@ -337,8 +338,28 @@ function messageText(message: ChatLine): string {
 }
 
 function appendNewMessage(messages: ChatLine[], rawMessage: unknown): ChatLine[] {
-  const lines = normalizeMessage(rawMessage);
+  const lines = assignNextHistoryIdentity(messages, normalizeMessage(rawMessage));
   return lines.length === 0 ? messages : [...messages, ...lines];
+}
+
+function inheritOrAssignHistoryIdentity(messages: readonly ChatLine[], lines: readonly ChatLine[]): ChatLine[] {
+  const existing = messages.at(-1)?.history;
+  if (existing !== undefined) return lines.map((line, projection) => ({ ...line, history: { index: existing.index, projection } }));
+  return assignNextHistoryIdentity(messages, lines);
+}
+
+function assignNextHistoryIdentity(messages: readonly ChatLine[], lines: readonly ChatLine[]): ChatLine[] {
+  return messages.some((message) => message.history !== undefined)
+    ? withRawHistoryIdentity(lines, nextRawHistoryIndex(messages))
+    : [...lines];
+}
+
+function nextRawHistoryIndex(messages: readonly ChatLine[]): number {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const historyIndex = messages[index]?.history?.index;
+    if (historyIndex !== undefined) return historyIndex + 1;
+  }
+  return messages.length;
 }
 
 function appendLine(messages: ChatLine[], line: ChatLine): ChatLine[] {

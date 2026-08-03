@@ -43,8 +43,8 @@ export class FakeSocket implements SessionEventSocket {
     this.connectedSessionIds.push(session.id);
   }
 
-  setHandler(): void {
-    // Test socket does not emit events.
+  setHandler(): undefined {
+    return undefined;
   }
 
   close(): void {
@@ -69,8 +69,10 @@ export class EmitSocket implements SessionEventSocket {
     this.onInitialOpen = onInitialOpen;
   }
 
-  setHandler(onEvent: (event: SessionUiEvent) => void): void {
+  setHandler(onEvent: (event: SessionUiEvent) => void): ((event: SessionUiEvent) => void) | undefined {
+    const previous = this.handler;
     this.handler = onEvent;
+    return previous;
   }
 
   emit(event: SessionUiEvent): void {
