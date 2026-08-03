@@ -164,7 +164,7 @@ describe("WorkspaceController session-list snapshots", () => {
     expect(test.selectSession).toHaveBeenCalledTimes(selectionsBeforeRestore + 1);
   });
 
-  it("caches a session list that finishes after navigation leaves the workspace", async () => {
+  it("caches a superseded session list without updating the active workspace", async () => {
     const repo = project("p1", "/repo");
     const firstWorkspace = workspace(repo.id, "/repo-first");
     const secondWorkspace = workspace(repo.id, "/repo-second");
@@ -187,6 +187,10 @@ describe("WorkspaceController session-list snapshots", () => {
     const selectingSecond = test.controller.selectWorkspace(secondWorkspace);
     firstLoad.resolve([firstSession]);
     await selectingFirst;
+
+    expect(test.state().selectedWorkspace).toBe(secondWorkspace);
+    expect(test.state().sessions).toEqual([]);
+    expect(test.state().selectedSession).toBeUndefined();
 
     const selectionsBeforeRevisit = test.selectSession.mock.calls.length;
     const revisitingFirst = test.controller.selectWorkspace(firstWorkspace, {
