@@ -28,6 +28,18 @@ describe("machine-scoped session proxy routes", () => {
     expect(daemon.requests).toEqual([{ method: "GET", path: "/sessions?cwd=/repo", body: undefined }]);
   });
 
+  it("forwards shared tab snapshots and replacements through the session daemon", async () => {
+    const snapshot = await app.inject({ method: "GET", url: "/api/machines/local/tabs" });
+    const replacement = await app.inject({ method: "PUT", url: "/api/machines/local/tabs", payload: { baseRevision: 0, tabs: [] } });
+
+    expect(snapshot.statusCode).toBe(200);
+    expect(replacement.statusCode).toBe(200);
+    expect(daemon.requests).toEqual([
+      { method: "GET", path: "/tabs", body: undefined },
+      { method: "PUT", path: "/tabs", body: { baseRevision: 0, tabs: [] } },
+    ]);
+  });
+
   it("forwards queue-clear mutations and their status through the session daemon", async () => {
     const status = { sessionId: "session-1", pendingMessageCount: 0, queuedMessages: [] };
     daemon.respondWith({ statusCode: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(status) });

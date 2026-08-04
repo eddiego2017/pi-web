@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PiWebConfigValues, TerminalCommandRun, Workspace } from "../../../shared/apiTypes";
-import { configApi, filesApi, machinesApi, piPackagesApi, piWebApi, pluginsApi, SessionTreeForkUnavailableError, sessionsApi, terminalsApi, workspacesApi } from "./clients";
+import { configApi, filesApi, machinesApi, piPackagesApi, piWebApi, pluginsApi, SessionTreeForkUnavailableError, sessionsApi, tabsApi, terminalsApi, workspacesApi } from "./clients";
 
 const workspace: Workspace = {
   id: "w/1",
@@ -45,6 +45,24 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
+});
+
+describe("shared app tabs API", () => {
+  it("reads and replaces the daemon-owned tab list through the local endpoint", async () => {
+    const tab = { id: "tab-1", machineId: "local", machineName: "local", navigation: { machineId: "local", surface: {} } };
+    const fetchMock = stubSequenceFetch([
+      jsonResponse({ revision: 2, tabs: [tab] }),
+      jsonResponse({ accepted: true, revision: 3, tabs: [tab] }),
+    ]);
+
+    await expect(tabsApi.snapshot()).resolves.toEqual({ revision: 2, tabs: [tab] });
+    await expect(tabsApi.replace({ baseRevision: 2, tabs: [tab] })).resolves.toEqual({ accepted: true, revision: 3, tabs: [tab] });
+
+    expect(fetchCall(fetchMock, 0)[0]).toBe("https://pi.example.test/api/tabs");
+    expect(fetchCall(fetchMock, 0)[1]?.cache).toBe("no-store");
+    expect(fetchCall(fetchMock, 1)[0]).toBe("https://pi.example.test/api/tabs");
+    expect(fetchCall(fetchMock, 1)[1]?.method).toBe("PUT");
+  });
 });
 
 describe("machine-scoped runtime API", () => {

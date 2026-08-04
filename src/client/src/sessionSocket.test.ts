@@ -57,6 +57,12 @@ describe("notification socket guards", () => {
     })).toBeUndefined();
   });
 
+  it("accepts only strictly validated shared-tab revision notifications", () => {
+    expect(parseRealtimeSocketEvent({ type: "tabs.updated", revision: 4 })).toEqual({ type: "tabs.updated", revision: 4 });
+    expect(parseRealtimeSocketEvent({ type: "tabs.updated", revision: 0 })).toBeUndefined();
+    expect(parseRealtimeSocketEvent({ type: "tabs.updated", revision: "4" })).toBeUndefined();
+  });
+
   it("accepts only strictly validated global unread deltas", () => {
     const unread = {
       sessionId: "session-1",

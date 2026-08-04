@@ -17,7 +17,7 @@ import { SessionController } from "../controllers/sessionController";
 import { SessionNotificationController } from "../controllers/sessionNotificationController";
 import { WorkspaceController } from "../controllers/workspaceController";
 import { emptyMachineNavigationSnapshot, machineNavigationSnapshotFromState, routeFromMachineNavigationSnapshot, SessionStorageMachineNavigationMemory, type MachineNavigationSnapshot, type WorkspaceRouteSurface } from "../controllers/machineNavigationMemory";
-import { appTabLocationFromState, appTabLocationMatchesState, APP_TABS_STORAGE_KEY, AppTabStore, blankAppTabLocationFromState, navigationForAppTab, sessionInfoPatch, type AppTab, type AppTabsState } from "../openSessionTabs";
+import { appTabLocationFromState, appTabLocationMatchesState, AppTabStore, blankAppTabLocationFromState, navigationForAppTab, sessionInfoPatch, type AppTab, type AppTabsState } from "../openSessionTabs";
 import { SessionStorageSessionSelectionMemory } from "../controllers/sessionSelection";
 import { SessionStorageTerminalSelectionMemory } from "../controllers/terminalSelection";
 import { SessionStorageWorkspaceSelectionMemory } from "../controllers/workspaceSelection";
@@ -216,7 +216,10 @@ export class PiWebApp extends LitElement {
   private readonly activeTerminalIds = new Set<string>();
   private readonly machineNavigation = new SessionStorageMachineNavigationMemory();
   private readonly terminalSelection = new SessionStorageTerminalSelectionMemory();
-  private readonly appTabStore = new AppTabStore();
+  private readonly appTabStore = new AppTabStore({
+    onRemoteChange: (state) => { void this.applyExternalAppTabsChange(state); },
+    onBackgroundError: (error) => { console.warn("Failed to synchronize app tabs", error); },
+  });
   private suppressAppTabCaptureDepth = 0;
   private readonly appShell = new AppShellController(this);
   private readonly browserResume = new BrowserResumeController({
@@ -270,15 +273,12 @@ export class PiWebApp extends LitElement {
   });
   private readonly onPageShow = () => {
     void this.sessionUnread.refreshAll();
+    void this.appTabStore.refresh().catch((error: unknown) => { console.warn("Failed to refresh app tabs", error); });
     this.appShell.repairViewportPosition();
     this.retryPendingRemoteRouteRestoreSoon();
   };
   private readonly onSystemLightThemeChange = () => {
     if (this.themePreference.auto) this.applyPreferredTheme(false);
-  };
-  private readonly onAppTabsStorage = (event: StorageEvent) => {
-    if (event.key !== null && event.key !== APP_TABS_STORAGE_KEY) return;
-    void this.applyExternalAppTabsChange();
   };
   private get routeRestoreInProgress(): boolean {
     return this.routeRestoreDepth > 0;
@@ -379,7 +379,6 @@ export class PiWebApp extends LitElement {
     window.addEventListener("pageshow", this.onPageShow);
     this.browserResume.connect();
     window.addEventListener("keydown", this.onKeyDown, GLOBAL_SHORTCUT_LISTENER_OPTIONS);
-    window.addEventListener("storage", this.onAppTabsStorage);
     this.systemLightThemeMedia?.addEventListener("change", this.onSystemLightThemeChange);
     this.applyPreferredTheme(false);
     this.connectRealtime();
@@ -388,7 +387,7 @@ export class PiWebApp extends LitElement {
     void this.refreshWorkspaceActivity();
     void this.loadClientConfig();
     void this.ensureGatewayPluginsLoaded();
-    void this.loadProjectsAndRestoreRoute().finally(() => { this.schedulePiWebStatusRefresh(); });
+    void this.loadAppTabsAndRestoreRoute().finally(() => { this.schedulePiWebStatusRefresh(); });
   }
 
   override disconnectedCallback(): void {
@@ -400,7 +399,6 @@ export class PiWebApp extends LitElement {
     window.removeEventListener("pageshow", this.onPageShow);
     this.browserResume.disconnect();
     window.removeEventListener("keydown", this.onKeyDown, GLOBAL_SHORTCUT_LISTENER_OPTIONS);
-    window.removeEventListener("storage", this.onAppTabsStorage);
     this.systemLightThemeMedia?.removeEventListener("change", this.onSystemLightThemeChange);
     this.keyboard.reset();
     this.auth.dispose();
@@ -434,6 +432,15 @@ export class PiWebApp extends LitElement {
     if (previous.selectedSession !== this.state.selectedSession && this.suppressAppTabCaptureDepth === 0) this.refreshCurrentAppTabSession();
     if (machineActivitySubscriptionInputsChanged(previous, this.state)) this.syncMachineActivitySubscriptions();
     this.notifications.syncEnvironment(previous, this.state);
+  }
+
+  private async loadAppTabsAndRestoreRoute(): Promise<void> {
+    try {
+      await this.appTabStore.refresh();
+    } catch (error: unknown) {
+      console.warn("Failed to load shared app tabs", error);
+    }
+    await this.loadProjectsAndRestoreRoute();
   }
 
   private async loadProjectsAndRestoreRoute() {
@@ -1001,6 +1008,7 @@ export class PiWebApp extends LitElement {
       (event) => { this.handleRealtimeEvent(machineId, event); },
       () => {
         void this.sessionUnread.refresh(machineId);
+        if (machineId === "local") void this.appTabStore.refresh().catch((error: unknown) => { console.warn("Failed to refresh app tabs", error); });
         const workspace = this.state.selectedWorkspace;
         if (workspace !== undefined) void this.refreshActiveTerminals(workspace);
         void this.refreshWorkspaceActivity(machineId);
@@ -1047,11 +1055,14 @@ export class PiWebApp extends LitElement {
   private handleMachineActivityEvent(machineId: string, event: BrowserRealtimeEvent): void {
     if (event.type === "sessions.unread") this.sessionUnread.applyEvent(machineId, event);
     else if (event.type === "workspace.activity") this.activity.applyWorkspaceActivity(event.activity, machineId);
+    else if (event.type === "tabs.updated" && machineId === "local") void this.appTabStore.refresh().catch((error: unknown) => { console.warn("Failed to refresh app tabs", error); });
   }
 
   private handleRealtimeEvent(machineId: string, event: BrowserRealtimeEvent): void {
     if (event.type === "sessions.unread") this.sessionUnread.applyEvent(machineId, event);
-    else if (event.type === "workspace.activity") this.activity.applyWorkspaceActivity(event.activity);
+    else if (event.type === "tabs.updated") {
+      if (machineId === "local") void this.appTabStore.refresh().catch((error: unknown) => { console.warn("Failed to refresh app tabs", error); });
+    } else if (event.type === "workspace.activity") this.activity.applyWorkspaceActivity(event.activity);
     else if (isTerminalEvent(event)) {
       this.applyTerminalEvent(event);
       if (event.type === "terminal.exited") void this.refreshWorkspaceDeletionRuns();
@@ -1456,11 +1467,10 @@ export class PiWebApp extends LitElement {
     this.writeWorkspaceRouteSurfaceToUrl(tab.navigation.surface);
   }
 
-  private async applyExternalAppTabsChange(): Promise<void> {
+  private async applyExternalAppTabsChange(state: AppTabsState): Promise<void> {
     const previousTabs = this.appTabs;
     const previousActiveTabId = this.activeAppTabId;
     const previousIndex = previousTabs.findIndex((tab) => tab.id === previousActiveTabId);
-    const state = this.appTabStore.reload();
     this.applyAppTabsState(state);
     if (previousActiveTabId === "" || previousIndex < 0 || state.tabs.some((tab) => tab.id === previousActiveTabId)) return;
 
@@ -1469,7 +1479,12 @@ export class PiWebApp extends LitElement {
       await this.selectAppTab(nextTab, { rememberCurrent: false });
       return;
     }
-    this.replaceAllAppTabsWithBlank();
+    this.appTabSelectionSeq += 1;
+    await this.withoutAppTabCapture(() => {
+      this.sessions.deselectSession({ updateUrl: false });
+      this.updateUrl({ replace: true });
+      return Promise.resolve();
+    });
   }
 
   private reconcileProjectWorkspaceTabs(machineId: string, projectId: string, workspaces: readonly Workspace[]): void {

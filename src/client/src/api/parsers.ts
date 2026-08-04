@@ -1,4 +1,5 @@
 import { PI_WEB_PLUGIN_LIFECYCLE_VERSION, ASK_USER_ID_MAX_LENGTH, ASK_USER_OPTION_LIMIT, ASK_USER_OTHER_TEXT_MAX_LENGTH, ASK_USER_QUESTION_LIMIT, ASK_USER_TEXT_MAX_LENGTH, EXTENSION_DIALOG_ID_MAX_LENGTH, EXTENSION_DIALOG_INPUT_MAX_LENGTH, EXTENSION_DIALOG_OPTION_LIMIT, EXTENSION_DIALOG_TEXT_MAX_LENGTH, SESSION_NOTIFICATION_LIMIT, SESSION_NOTIFICATION_MESSAGE_BYTES, SESSION_UNREAD_CATALOG_ID_MAX_LENGTH, SESSION_UNREAD_COMPLETED_AT_MAX_LENGTH, SESSION_UNREAD_CWD_MAX_LENGTH, SESSION_UNREAD_LIMIT, SESSION_UNREAD_SESSION_ID_MAX_LENGTH, type ArchiveSessionsResponse, type AskUserCloseReason, type AskUserCloseResponse, type AskUserOutcome, type AskUserQuestion, type AskUserQuestionOption, type AskUserQuestionRecord, type PendingAskUser, type PendingExtensionDialog, type AuthProviderOption, type AuthProviderStatus, type AuthProvidersResponse, type AuthStatusSource, type AuthType, type CommandOption, type CommandResult, type DeleteWorkspaceFileResponse, type ExtensionDialogAnswer, type ExtensionDialogCloseReason, type ExtensionDialogCloseResponse, type ExtensionDialogKind, type ExtensionDialogOutcome, type FileContentResponse, type FileSuggestion, type FileTreeEntry, type FileTreeResponse, type GlobalSessionEvent, type Machine, type MachineHealth, type MachineKind, type MachineRuntime, type MachineStatus, type MessagePage, type ModelSelectionResponse, type MoveWorkspaceFileResponse, type OAuthFlowState, type PiWebAgentDirEnvSource, type PiWebCapability, type PiWebComponentStatus, type PiWebConfigEnvOverrides, type PiWebConfigResponse, type PiWebConfigValues, type PiWebInstallationInfo, type PiWebPluginConfigMap, type PiWebPluginInfo, type PiWebPluginsResponse, type PiWebPluginScope, type PiWebReleaseStatus, type PiWebRuntimeComponent, type PiWebRuntimeResponse, type PiWebServiceComponent, type PiWebShortcutConfig, type PiWebStatusMessage, type PiWebStatusResponse, type PiWebStatusSeverity, type Project, type QueuedSessionMessage, type SavedPromptAttachment, type SessionBulkArchiveResponse, type SessionBulkDeleteArchivedResponse, type SessionBulkFailure, type SessionCleanupExecuteResponse, type SessionCleanupPreviewResponse, type SessionCleanupProjectSummary, type SessionCleanupThresholds, type SessionCleanupTotals, type SessionInfo, type SessionModel, type SessionNotification, type SessionNotificationClearReason, type SessionNotificationDismissThrough, type SessionNotificationInboxDelta, type SessionNotificationInboxEvent, type SessionNotificationInboxSnapshot, type SessionNotificationSeverity, type SessionNotificationSummary, type SessionStatus, type SessionStreamSnapshot, type SessionUiEvent, type SessionUnreadCatalogSnapshot, type SessionUnreadEvent, type SessionUnreadSummary, type SessionWarning, type SessionWarningSeverity, type SlashCommand, type TerminalCommandRun, type TerminalCommandRunStatus, type TerminalInfo, type TerminalUiEvent, type ThinkingLevelsResponse, type WriteWorkspaceFileResponse, type Workspace, type WorkspaceEffectiveConfig, type WorkspaceActivity, type WorkspaceActivityUiEvent, type WorkspaceActivityResponse } from "../../../shared/apiTypes";
+import type { AppTabDto, AppTabNavigationDto, AppTabsReplaceResponse, AppTabsSnapshot, AppTabsUpdatedEvent, AppTabSurfaceDto } from "../../../shared/apiTypes";
 import type { JsonValue, PiPackageInfo, PiPackageMutationAction, PiPackageMutationResponse, PiPackageScope, PiPackagesResponse, SessionActivity, SessionStartupProgressEvent, SessionTreeForkResult, SessionTreeNavigateResult, SessionTreeNode, SessionTreeNodeKind, SessionTreeSnapshot, WorkspaceProviderDiagnostic, WorkspaceProviderDiagnosticCode, WorkspaceProviderResolution, WorkspaceProviderResolutionStatus, WorkspaceProviderTier } from "../../../shared/apiTypes";
 import { parseActiveAgentProfileDescriptor } from "../../../shared/activeAgentProfile";
 import { parseKnownPiWebCapabilities } from "../../../shared/capabilities";
@@ -558,6 +559,68 @@ export function parseSessionStreamSnapshot(value: unknown): SessionStreamSnapsho
   return {
     seq: requireNumber(record, "seq"),
     partial: record["partial"] ?? null,
+  };
+}
+
+export function parseAppTabsSnapshot(value: unknown): AppTabsSnapshot {
+  const record = requireRecord(value);
+  return {
+    revision: requireNonNegativeSafeInteger(record, "revision"),
+    tabs: arrayOf(parseAppTabDto)(record["tabs"]),
+  };
+}
+
+export function parseAppTabsReplaceResponse(value: unknown): AppTabsReplaceResponse {
+  const record = requireRecord(value);
+  return { ...parseAppTabsSnapshot(record), accepted: requireBoolean(record, "accepted") };
+}
+
+export function parseAppTabsUpdatedEvent(value: unknown): AppTabsUpdatedEvent {
+  const record = requireRecord(value);
+  if (record["type"] !== "tabs.updated") throw new Error("Invalid tabs updated event type");
+  return { type: "tabs.updated", revision: requirePositiveSafeInteger(record, "revision") };
+}
+
+function parseAppTabDto(value: unknown): AppTabDto {
+  const record = requireRecord(value);
+  return {
+    id: requireString(record, "id"),
+    machineId: requireString(record, "machineId"),
+    machineName: requireString(record, "machineName"),
+    ...optionalField("projectId", optionalString(record, "projectId")),
+    ...optionalField("projectName", optionalString(record, "projectName")),
+    ...optionalField("workspaceId", optionalString(record, "workspaceId")),
+    ...optionalField("workspaceLabel", optionalString(record, "workspaceLabel")),
+    ...optionalField("workspacePath", optionalString(record, "workspacePath")),
+    ...optionalField("sessionId", optionalString(record, "sessionId")),
+    ...optionalField("sessionPath", optionalString(record, "sessionPath")),
+    ...optionalField("sessionName", optionalString(record, "sessionName")),
+    ...optionalField("firstMessage", optionalString(record, "firstMessage")),
+    ...(record["archived"] === true ? { archived: true } : {}),
+    ...(record["unavailable"] === true ? { unavailable: true } : {}),
+    navigation: parseAppTabNavigationDto(record["navigation"]),
+  };
+}
+
+function parseAppTabNavigationDto(value: unknown): AppTabNavigationDto {
+  const record = requireRecord(value);
+  return {
+    machineId: requireString(record, "machineId"),
+    ...optionalField("projectId", optionalString(record, "projectId")),
+    ...optionalField("workspaceId", optionalString(record, "workspaceId")),
+    ...optionalField("sessionId", optionalString(record, "sessionId")),
+    ...optionalField("tool", optionalString(record, "tool")),
+    ...optionalField("view", optionalString(record, "view")),
+    surface: parseAppTabSurfaceDto(record["surface"]),
+  };
+}
+
+function parseAppTabSurfaceDto(value: unknown): AppTabSurfaceDto {
+  const record = requireRecord(value);
+  return {
+    ...optionalField("selectedFilePath", optionalString(record, "selectedFilePath")),
+    ...optionalField("selectedDiffPath", optionalString(record, "selectedDiffPath")),
+    ...optionalField("selectedTerminalId", optionalString(record, "selectedTerminalId")),
   };
 }
 

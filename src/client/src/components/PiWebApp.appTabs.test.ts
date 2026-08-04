@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AppTabStore, type AppTab, type AppTabLocation, type AppTabsState } from "../openSessionTabs";
+import type { AppTab, AppTabLocation, AppTabsState } from "../openSessionTabs";
 import { PiWebApp } from "./PiWebApp";
 
 afterEach(() => {
@@ -7,67 +7,50 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("PiWebApp cross-window app-tab wiring", () => {
-  it("selects the neighboring tab when another window closes the active tab", async () => {
-    const storage = installBrowserStorage();
+describe("PiWebApp cross-device app-tab wiring", () => {
+  it("selects the neighboring tab when a remote update closes the active tab", async () => {
+    installBrowserGlobals();
     const app = new PiWebApp();
-    const appStore = appTabStore(app);
-    applyAppTabsState(app, appStore.create(location("one")));
-    applyAppTabsState(app, appStore.create(location("two")));
-    applyAppTabsState(app, appStore.activate(appStore.state().tabs[0]?.id ?? ""));
-    const [active, neighbor] = appStore.state().tabs;
-    if (active === undefined || neighbor === undefined) throw new Error("Expected two app tabs");
-
-    const otherWindow = new AppTabStore(storage, undefined);
-    otherWindow.close(active.id);
+    const active = tab("active", "one");
+    const neighbor = tab("neighbor", "two");
+    applyAppTabsState(app, { tabs: [active, neighbor], activeTabId: active.id });
     const selectAppTab = vi.fn<(tab: AppTab, options: { rememberCurrent?: boolean }) => Promise<void>>().mockResolvedValue(undefined);
     if (!Reflect.set(app, "selectAppTab", selectAppTab)) throw new Error("Could not replace app-tab selection boundary");
 
-    await applyExternalAppTabsChange(app);
+    await applyExternalAppTabsChange(app, { tabs: [neighbor], activeTabId: "" });
 
     expect(selectAppTab).toHaveBeenCalledWith(expect.objectContaining({ id: neighbor.id }), { rememberCurrent: false });
   });
 
-  it("creates one replacement blank tab when another window removes every tab", async () => {
-    const storage = installBrowserStorage();
+  it("does not write a replacement tab when a remote update removes every tab", async () => {
+    installBrowserGlobals();
     const app = new PiWebApp();
-    const appStore = appTabStore(app);
-    applyAppTabsState(app, appStore.create(location("one")));
-    const active = appStore.state().tabs[0];
-    if (active === undefined) throw new Error("Expected an active app tab");
-
-    new AppTabStore(storage, undefined).close(active.id);
+    const active = tab("active", "one");
+    applyAppTabsState(app, { tabs: [active], activeTabId: active.id });
     const replaceAllAppTabsWithBlank = vi.fn();
+    const deselectSession = vi.fn();
     if (!Reflect.set(app, "replaceAllAppTabsWithBlank", replaceAllAppTabsWithBlank)) throw new Error("Could not replace blank-tab boundary");
+    const sessions: unknown = Reflect.get(app, "sessions");
+    if (typeof sessions !== "object" || sessions === null || !Reflect.set(sessions, "deselectSession", deselectSession)) throw new Error("Could not replace session boundary");
 
-    await applyExternalAppTabsChange(app);
+    await applyExternalAppTabsChange(app, { tabs: [], activeTabId: "" });
 
-    expect(replaceAllAppTabsWithBlank).toHaveBeenCalledOnce();
+    expect(replaceAllAppTabsWithBlank).not.toHaveBeenCalled();
+    expect(deselectSession).toHaveBeenCalledOnce();
   });
 });
 
-function installBrowserStorage() {
-  const values = new Map<string, string>();
-  const storage = {
-    getItem: (key: string) => values.get(key) ?? null,
-    setItem: (key: string, value: string) => { values.set(key, value); },
-    removeItem: (key: string) => { values.delete(key); },
-  };
+function installBrowserGlobals(): void {
+  const storage = { getItem: () => null, setItem: () => undefined, removeItem: () => undefined };
   vi.stubGlobal("window", {
-    location: { search: "" },
+    location: { href: "https://pi.example.test/", search: "" },
+    history: { replaceState: () => undefined, pushState: () => undefined },
     localStorage: storage,
     sessionStorage: storage,
     matchMedia: () => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }),
   });
   vi.stubGlobal("localStorage", storage);
   vi.stubGlobal("sessionStorage", storage);
-  return storage;
-}
-
-function appTabStore(app: PiWebApp): AppTabStore {
-  const store: unknown = Reflect.get(app, "appTabStore");
-  if (!(store instanceof AppTabStore)) throw new Error("PiWebApp AppTabStore was unavailable");
-  return store;
 }
 
 function applyAppTabsState(app: PiWebApp, state: AppTabsState): void {
@@ -76,10 +59,14 @@ function applyAppTabsState(app: PiWebApp, state: AppTabsState): void {
   apply.call(app, state);
 }
 
-async function applyExternalAppTabsChange(app: PiWebApp): Promise<void> {
+async function applyExternalAppTabsChange(app: PiWebApp, state: AppTabsState): Promise<void> {
   const apply: unknown = Reflect.get(app, "applyExternalAppTabsChange");
   if (typeof apply !== "function") throw new Error("PiWebApp.applyExternalAppTabsChange was unavailable");
-  await apply.call(app);
+  await apply.call(app, state);
+}
+
+function tab(id: string, sessionId: string): AppTab {
+  return { ...location(sessionId), id };
 }
 
 function location(sessionId: string): AppTabLocation {
@@ -95,13 +82,6 @@ function location(sessionId: string): AppTabLocation {
     sessionPath: `/repo/${sessionId}.jsonl`,
     sessionName: sessionId,
     firstMessage: sessionId,
-    navigation: {
-      machineId: "local",
-      projectId: "project",
-      workspaceId: "workspace",
-      sessionId,
-      view: "chat",
-      surface: {},
-    },
+    navigation: { machineId: "local", projectId: "project", workspaceId: "workspace", sessionId, view: "chat", surface: {} },
   };
 }

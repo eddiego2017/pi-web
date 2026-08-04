@@ -1,25 +1,10 @@
 import type { AppState } from "./appState";
-import type { SessionActivity, SessionInfo, SessionStatus } from "./api";
-import { browserSessionStorage, type KeyValueStorage } from "./controllers/sessionStorageMemory";
+import { tabsApi, type AppTabDto, type AppTabsReplaceRequest, type AppTabsReplaceResponse, type AppTabsSnapshot, type SessionActivity, type SessionInfo, type SessionStatus } from "./api";
 import { machineNavigationSnapshotFromState, type MachineNavigationSnapshot } from "./controllers/machineNavigationMemory";
 import { LOCAL_MACHINE_ID } from "./machineKeys";
 import { isSessionActive } from "../../shared/activity";
 
-export interface AppTab {
-  id: string;
-  machineId: string;
-  machineName: string;
-  projectId?: string | undefined;
-  projectName?: string | undefined;
-  workspaceId?: string | undefined;
-  workspaceLabel?: string | undefined;
-  workspacePath?: string | undefined;
-  sessionId?: string | undefined;
-  sessionPath?: string | undefined;
-  sessionName?: string | undefined;
-  firstMessage?: string | undefined;
-  archived?: boolean | undefined;
-  unavailable?: boolean | undefined;
+export interface AppTab extends Omit<AppTabDto, "navigation"> {
   navigation: MachineNavigationSnapshot;
 }
 
@@ -35,164 +20,143 @@ export interface CloseAppTabResult extends AppTabsState {
   nextTab?: AppTab | undefined;
 }
 
-interface StoredAppTabs {
-  version: 3;
-  activeTabId: string;
-  tabs: unknown[];
+export interface AppTabsApi {
+  snapshot(): Promise<AppTabsSnapshot>;
+  replace(request: AppTabsReplaceRequest): Promise<AppTabsReplaceResponse>;
 }
 
-export const APP_TABS_STORAGE_KEY = "pi-web:tabs:v3";
-const LEGACY_SESSION_TABS_STORAGE_KEY = "pi-web:session-tabs:v2";
+export interface AppTabStoreOptions {
+  api?: AppTabsApi | undefined;
+  createId?: (() => string) | undefined;
+  onRemoteChange?: ((state: AppTabsState) => void) | undefined;
+  onBackgroundError?: ((error: unknown) => void) | undefined;
+}
 
+type TabMutation = (tabs: readonly AppTab[]) => AppTab[];
+
+/**
+ * In-memory browser projection of the daemon-owned shared tab list.
+ *
+ * The daemon stores no active tab: `activeTabId` belongs to this browser
+ * window. List mutations are optimistic. If another device wins the CAS race,
+ * pending mutations are replayed over its authoritative snapshot.
+ */
 export class AppTabStore {
+  private readonly api: AppTabsApi;
+  private readonly createId: () => string;
+  private readonly onRemoteChange: (state: AppTabsState) => void;
+  private readonly onBackgroundError: (error: unknown) => void;
+  private serverTabs: AppTab[] = [];
   private tabs: AppTab[] = [];
   private activeTabId = "";
-  private writesBlocked = false;
-  private persistenceFailed = false;
-  constructor(
-    private readonly storage: KeyValueStorage | undefined = browserLocalStorage(),
-    private readonly legacyStorage: KeyValueStorage | undefined = browserSessionStorage(),
-    private readonly createId: () => string = createAppTabId,
-  ) {
-    this.initialize();
+  private revision = 0;
+  private loaded = false;
+  private pending: TabMutation[] = [];
+  private syncPromise: Promise<void> | undefined;
+  private syncScheduled = false;
+  private refreshQueued = false;
+
+  constructor(options: AppTabStoreOptions = {}) {
+    this.api = options.api ?? tabsApi;
+    this.createId = options.createId ?? createAppTabId;
+    this.onRemoteChange = options.onRemoteChange ?? (() => undefined);
+    this.onBackgroundError = options.onBackgroundError ?? (() => undefined);
   }
 
   state(): AppTabsState {
     return cloneAppTabsState(this.tabs, this.activeTabId);
   }
 
-  reload(): AppTabsState {
-    const loaded = loadAppTabs(this.storage);
-    if (loaded.kind === "unavailable") return this.state();
-    if (loaded.kind === "unsupported") {
-      this.writesBlocked = true;
+  async refresh(): Promise<AppTabsState> {
+    if (this.syncPromise !== undefined || this.syncScheduled) {
+      this.refreshQueued = true;
       return this.state();
     }
-    this.writesBlocked = false;
-    if (loaded.kind === "missing") {
-      this.tabs = [];
-      this.activeTabId = "";
-      return this.state();
-    }
-    const activeTabId = this.tabs.some((tab) => tab.id === this.activeTabId)
-      && loaded.tabs.some((tab) => tab.id === this.activeTabId)
-      ? this.activeTabId
-      : loaded.activeTabId;
-    this.tabs = loaded.tabs;
-    this.activeTabId = activeTabId;
-    if (loaded.needsRepair) this.persist();
+    const before = this.state();
+    const snapshot = await this.api.snapshot();
+    this.installServerSnapshot(snapshot);
+    this.notifyIfChanged(before);
+    this.scheduleSync();
     return this.state();
   }
 
   create(location: AppTabLocation): AppTabsState {
-    this.reloadBeforeMutation();
     const tab = { ...cloneAppTabLocation(location), id: this.uniqueId() };
-    this.tabs = [...this.tabs, tab];
     this.activeTabId = tab.id;
-    this.persist();
-    return this.state();
+    return this.mutate((tabs) => [...tabs, cloneAppTab(tab)]);
   }
 
   replaceActive(location: AppTabLocation): AppTabsState {
-    this.reloadBeforeMutation();
-    const index = this.tabs.findIndex((tab) => tab.id === this.activeTabId);
-    if (index < 0) return this.create(location);
     const id = this.activeTabId;
-    this.tabs = this.tabs.map((tab, candidateIndex) => candidateIndex === index ? { ...cloneAppTabLocation(location), id } : tab);
-    this.persist();
-    return this.state();
+    if (!this.tabs.some((tab) => tab.id === id)) return this.create(location);
+    const replacement = { ...cloneAppTabLocation(location), id };
+    return this.mutate((tabs) => tabs.map((tab) => tab.id === id ? cloneAppTab(replacement) : cloneAppTab(tab)));
   }
 
   activate(tabId: string): AppTabsState {
-    this.reloadBeforeMutation();
-    if (!this.tabs.some((tab) => tab.id === tabId) || tabId === this.activeTabId) return this.state();
-    this.activeTabId = tabId;
-    this.persist();
+    if (this.tabs.some((tab) => tab.id === tabId)) this.activeTabId = tabId;
     return this.state();
   }
 
   close(tabId: string): CloseAppTabResult {
-    this.reloadBeforeMutation();
     const closedIndex = this.tabs.findIndex((tab) => tab.id === tabId);
     if (closedIndex < 0) return this.state();
     const wasActive = tabId === this.activeTabId;
     const remaining = this.tabs.filter((tab) => tab.id !== tabId);
     const nextTab = wasActive ? remaining[closedIndex] ?? remaining[closedIndex - 1] : undefined;
-    this.tabs = remaining;
     if (wasActive) this.activeTabId = nextTab?.id ?? "";
-    this.persist();
-    return {
-      ...this.state(),
-      ...(nextTab === undefined ? {} : { nextTab: cloneAppTab(nextTab) }),
-    };
+    const state = this.mutate((tabs) => tabs.filter((tab) => tab.id !== tabId).map(cloneAppTab));
+    return { ...state, ...(nextTab === undefined ? {} : { nextTab: cloneAppTab(nextTab) }) };
   }
 
   updateSession(machineId: string, sessionId: string, patch: Pick<Partial<AppTab>, "sessionName" | "sessionPath" | "firstMessage" | "archived" | "unavailable">): AppTabsState {
-    this.reloadBeforeMutation();
-    this.tabs = this.tabs.map((tab) => {
-      if (tab.machineId !== machineId || tab.sessionId !== sessionId) return tab;
-      return { ...tab, ...patch, navigation: cloneNavigation(tab.navigation) };
-    });
-    this.persist();
-    return this.state();
+    return this.mutate((tabs) => tabs.map((tab) => tab.machineId === machineId && tab.sessionId === sessionId
+      ? { ...cloneAppTab(tab), ...patch }
+      : cloneAppTab(tab)));
   }
 
   replaceSession(machineId: string, previousSessionId: string, session: SessionInfo): AppTabsState {
-    this.reloadBeforeMutation();
-    this.tabs = this.tabs.map((tab) => {
-      if (tab.machineId !== machineId || tab.sessionId !== previousSessionId) return tab;
+    return this.mutate((tabs) => tabs.map((tab) => {
+      if (tab.machineId !== machineId || tab.sessionId !== previousSessionId) return cloneAppTab(tab);
       return {
-        ...tab,
+        ...cloneAppTab(tab),
         ...sessionInfoPatch(session),
         sessionId: session.id,
         unavailable: undefined,
         navigation: { ...cloneNavigation(tab.navigation), sessionId: session.id },
       };
-    });
-    this.persist();
-    return this.state();
+    }));
   }
 
   reconcileWorkspaceSessions(machineId: string, workspaceId: string, sessions: readonly SessionInfo[]): AppTabsState {
-    this.reloadBeforeMutation();
     const sessionsById = new Map(sessions.map((session) => [session.id, session]));
-    this.tabs = this.tabs.map((tab) => {
-      if (tab.machineId !== machineId || tab.workspaceId !== workspaceId || tab.sessionId === undefined) return tab;
+    return this.mutate((tabs) => tabs.map((tab) => {
+      if (tab.machineId !== machineId || tab.workspaceId !== workspaceId || tab.sessionId === undefined) return cloneAppTab(tab);
       const session = sessionsById.get(tab.sessionId);
-      if (session === undefined) {
-        if (tab.unavailable === true) return tab;
-        return { ...tab, unavailable: true, navigation: cloneNavigation(tab.navigation) };
-      }
-      const patch = sessionInfoPatch(session);
-      if (sessionTabInfoMatches(tab, patch) && tab.unavailable !== true) return tab;
-      return { ...tab, ...patch, unavailable: undefined, navigation: cloneNavigation(tab.navigation) };
-    });
-    this.persist();
-    return this.state();
+      if (session === undefined) return tab.unavailable === true ? cloneAppTab(tab) : { ...cloneAppTab(tab), unavailable: true };
+      return { ...cloneAppTab(tab), ...sessionInfoPatch(session), unavailable: undefined };
+    }));
   }
 
   reconcileProjectWorkspaces(machineId: string, projectId: string, workspaces: readonly { id: string; label: string; path: string }[]): AppTabsState {
-    this.reloadBeforeMutation();
     const workspacesById = new Map(workspaces.map((workspace) => [workspace.id, workspace]));
-    this.tabs = this.tabs.map((tab) => {
-      if (tab.machineId !== machineId || tab.projectId !== projectId || tab.workspaceId === undefined) return tab;
+    return this.mutate((tabs) => tabs.map((tab) => {
+      if (tab.machineId !== machineId || tab.projectId !== projectId || tab.workspaceId === undefined) return cloneAppTab(tab);
       const workspace = workspacesById.get(tab.workspaceId);
-      if (workspace === undefined) return tab.unavailable === true ? tab : { ...tab, unavailable: true, navigation: cloneNavigation(tab.navigation) };
-      const unavailable = tab.sessionId === undefined ? undefined : tab.unavailable;
-      if (tab.workspaceLabel === workspace.label && tab.workspacePath === workspace.path && tab.unavailable === unavailable) return tab;
-      return { ...tab, workspaceLabel: workspace.label, workspacePath: workspace.path, unavailable, navigation: cloneNavigation(tab.navigation) };
-    });
-    this.persist();
-    return this.state();
+      if (workspace === undefined) return tab.unavailable === true ? cloneAppTab(tab) : { ...cloneAppTab(tab), unavailable: true };
+      return {
+        ...cloneAppTab(tab),
+        workspaceLabel: workspace.label,
+        workspacePath: workspace.path,
+        unavailable: tab.sessionId === undefined ? undefined : tab.unavailable,
+      };
+    }));
   }
 
   replaceAll(location: AppTabLocation): AppTabsState {
-    this.reloadBeforeMutation();
     const tab = { ...cloneAppTabLocation(location), id: this.uniqueId() };
-    this.tabs = [tab];
     this.activeTabId = tab.id;
-    this.persist();
-    return this.state();
+    return this.mutate(() => [cloneAppTab(tab)]);
   }
 
   markSessionsUnavailable(machineId: string, sessionIds: ReadonlySet<string>): AppTabsState {
@@ -211,69 +175,72 @@ export class AppTabStore {
     return this.markUnavailable((tab) => !machineIds.has(tab.machineId));
   }
 
-  private initialize(): void {
-    const current = loadAppTabs(this.storage);
-    if (current.kind === "loaded") {
-      this.tabs = current.tabs;
-      this.activeTabId = current.activeTabId;
-      if (current.needsRepair) this.persist();
-      return;
-    }
-    if (current.kind === "unsupported") {
-      this.writesBlocked = true;
-      return;
-    }
-
-    const pageScoped = loadAppTabs(this.legacyStorage);
-    if (pageScoped.kind === "loaded") {
-      this.tabs = pageScoped.tabs;
-      this.activeTabId = pageScoped.activeTabId;
-      this.persist();
-      return;
-    }
-
-    const legacyTabs = loadLegacySessionTabs(this.storage);
-    if (legacyTabs.length === 0) return;
-    this.tabs = legacyTabs.map((location) => ({ ...location, id: this.uniqueId() }));
-    this.activeTabId = this.tabs[0]?.id ?? "";
-    this.persist();
+  private markUnavailable(predicate: (tab: AppTab) => boolean): AppTabsState {
+    return this.mutate((tabs) => tabs.map((tab) => predicate(tab) && tab.unavailable !== true
+      ? { ...cloneAppTab(tab), unavailable: true }
+      : cloneAppTab(tab)));
   }
 
-  private reloadBeforeMutation(): void {
-    if (!this.persistenceFailed) this.reload();
+  private mutate(mutation: TabMutation): AppTabsState {
+    const next = mutation(this.tabs);
+    if (tabsEqual(next, this.tabs)) return this.state();
+    this.pending.push(mutation);
+    this.tabs = next;
+    this.scheduleSync();
+    return this.state();
+  }
+
+  private installServerSnapshot(snapshot: AppTabsSnapshot): void {
+    if (!Number.isSafeInteger(snapshot.revision) || snapshot.revision < this.revision) return;
+    this.revision = snapshot.revision;
+    this.serverTabs = snapshot.tabs.map(parseServerTab).filter((tab): tab is AppTab => tab !== undefined);
+    this.tabs = this.pending.reduce((tabs, mutation) => mutation(tabs), this.serverTabs.map(cloneAppTab));
+    if (!this.tabs.some((tab) => tab.id === this.activeTabId)) this.activeTabId = this.tabs[0]?.id ?? "";
+    this.loaded = true;
+  }
+
+  private scheduleSync(): void {
+    if (!this.loaded || this.pending.length === 0 || this.syncPromise !== undefined || this.syncScheduled) return;
+    this.syncScheduled = true;
+    queueMicrotask(() => {
+      this.syncScheduled = false;
+      if (this.pending.length === 0 || this.syncPromise !== undefined) return;
+      const sync = this.syncPending();
+      this.syncPromise = sync;
+      void sync.then(() => {
+        if (this.syncPromise === sync) this.syncPromise = undefined;
+        if (this.pending.length > 0) this.scheduleSync();
+        else if (this.refreshQueued) {
+          this.refreshQueued = false;
+          void this.refresh().catch(this.onBackgroundError);
+        }
+      }).catch((error: unknown) => {
+        if (this.syncPromise === sync) this.syncPromise = undefined;
+        this.onBackgroundError(error);
+      });
+    });
+  }
+
+  private async syncPending(): Promise<void> {
+    while (this.pending.length > 0) {
+      const sentCount = this.pending.length;
+      const response = await this.api.replace({ baseRevision: this.revision, tabs: this.tabs.map(cloneAppTab) });
+      const before = this.state();
+      if (response.accepted) this.pending.splice(0, sentCount);
+      this.installServerSnapshot(response);
+      this.notifyIfChanged(before);
+    }
+  }
+
+  private notifyIfChanged(before: AppTabsState): void {
+    const after = this.state();
+    if (!tabsEqual(before.tabs, after.tabs) || before.activeTabId !== after.activeTabId) this.onRemoteChange(after);
   }
 
   private uniqueId(): string {
     let id = this.createId();
     while (id === "" || this.tabs.some((tab) => tab.id === id)) id = this.createId();
     return id;
-  }
-
-  private markUnavailable(predicate: (tab: AppTab) => boolean): AppTabsState {
-    this.reloadBeforeMutation();
-    this.tabs = this.tabs.map((tab) => {
-      if (!predicate(tab) || tab.unavailable === true) return tab;
-      return { ...tab, unavailable: true, navigation: cloneNavigation(tab.navigation) };
-    });
-    this.persist();
-    return this.state();
-  }
-
-  private persist(): boolean {
-    if (this.storage === undefined || this.writesBlocked) return false;
-    try {
-      if (this.tabs.length === 0) this.storage.removeItem(APP_TABS_STORAGE_KEY);
-      else {
-        const stored: StoredAppTabs = { version: 3, activeTabId: this.activeTabId, tabs: this.tabs };
-        this.storage.setItem(APP_TABS_STORAGE_KEY, JSON.stringify(stored));
-      }
-      this.persistenceFailed = false;
-      return true;
-    } catch {
-      // Persistence is best-effort; tabs remain usable in this page's memory.
-      this.persistenceFailed = true;
-      return false;
-    }
   }
 }
 
@@ -325,12 +292,7 @@ export function appTabSignal(status: SessionStatus | undefined, activity: Sessio
 }
 
 export function sessionInfoPatch(session: SessionInfo): Pick<Partial<AppTab>, "sessionName" | "sessionPath" | "firstMessage" | "archived"> {
-  return {
-    sessionName: session.name,
-    sessionPath: session.path,
-    firstMessage: session.firstMessage,
-    archived: session.archived,
-  };
+  return { sessionName: session.name, sessionPath: session.path, firstMessage: session.firstMessage, archived: session.archived };
 }
 
 export function navigationForAppTab(tab: AppTab): MachineNavigationSnapshot {
@@ -344,149 +306,27 @@ export function appTabLocationMatchesState(tab: AppTab, state: AppState): boolea
     && tab.sessionId === state.selectedSession?.id;
 }
 
-type AppTabsLoadResult =
-  | { kind: "loaded"; tabs: AppTab[]; activeTabId: string; needsRepair: boolean }
-  | { kind: "missing" }
-  | { kind: "unavailable" }
-  | { kind: "unsupported" };
+function parseServerTab(tab: AppTabDto): AppTab | undefined {
+  const navigation = parseNavigation(tab.navigation);
+  if (tab.id === "" || tab.machineId === "" || navigation?.machineId !== tab.machineId) return undefined;
+  if (navigation.projectId !== tab.projectId || navigation.workspaceId !== tab.workspaceId || navigation.sessionId !== tab.sessionId) return undefined;
+  return { ...tab, navigation };
+}
 
-function loadAppTabs(storage: KeyValueStorage | undefined): AppTabsLoadResult {
-  if (storage === undefined) return { kind: "unavailable" };
-  let raw: string | null;
-  try {
-    raw = storage.getItem(APP_TABS_STORAGE_KEY);
-  } catch {
-    return { kind: "unavailable" };
-  }
-  if (raw === null || raw === "") return { kind: "missing" };
-
-  let value: unknown;
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    return { kind: "unavailable" };
-  }
-  if (!isRecord(value)) return { kind: "unavailable" };
-  const version = value["version"];
-  if (version !== 3) return typeof version === "number" && version > 3 ? { kind: "unsupported" } : { kind: "unavailable" };
-  if (!Array.isArray(value["tabs"])) return { kind: "unavailable" };
-  const parsed = value["tabs"].map(parseAppTab).filter((tab): tab is AppTab => tab !== undefined);
-  const seen = new Set<string>();
-  const tabs = parsed.filter((tab) => {
-    if (seen.has(tab.id)) return false;
-    seen.add(tab.id);
-    return true;
-  });
-  const storedActiveTabId = typeof value["activeTabId"] === "string" ? value["activeTabId"] : "";
-  const activeTabId = tabs.some((tab) => tab.id === storedActiveTabId) ? storedActiveTabId : tabs[0]?.id ?? "";
+function parseNavigation(value: AppTabDto["navigation"]): MachineNavigationSnapshot | undefined {
+  const tool = qualifiedId(value.tool);
+  const view = value.view === "navigation" || value.view === "chat" ? value.view : qualifiedId(value.view);
+  if (value.tool !== undefined && tool === undefined) return undefined;
+  if (value.view !== undefined && view === undefined) return undefined;
   return {
-    kind: "loaded",
-    tabs,
-    activeTabId,
-    needsRepair: JSON.stringify(value["tabs"]) !== JSON.stringify(tabs) || storedActiveTabId !== activeTabId,
-  };
-}
-
-function loadLegacySessionTabs(storage: KeyValueStorage | undefined): AppTabLocation[] {
-  const value = readStoredValue(storage, LEGACY_SESSION_TABS_STORAGE_KEY);
-  if (!isRecord(value) || value["version"] !== 2 || !Array.isArray(value["tabs"])) return [];
-  return value["tabs"].map(parseLegacySessionTab).filter((tab): tab is AppTabLocation => tab !== undefined);
-}
-
-function readStoredValue(storage: KeyValueStorage | undefined, key: string): unknown {
-  try {
-    const raw = storage?.getItem(key);
-    if (raw === undefined || raw === null || raw === "") return undefined;
-    return JSON.parse(raw);
-  } catch {
-    return undefined;
-  }
-}
-
-function parseAppTab(value: unknown): AppTab | undefined {
-  if (!isRecord(value)) return undefined;
-  const id = requiredString(value, "id");
-  const machineId = requiredString(value, "machineId");
-  const navigation = parseNavigation(value["navigation"]);
-  if (id === undefined || machineId === undefined || navigation?.machineId !== machineId) return undefined;
-  const projectId = optionalString(value, "projectId");
-  const workspaceId = optionalString(value, "workspaceId");
-  const sessionId = optionalString(value, "sessionId");
-  if (navigation.projectId !== projectId || navigation.workspaceId !== workspaceId || navigation.sessionId !== sessionId) return undefined;
-  return {
-    id,
-    machineId,
-    machineName: requiredString(value, "machineName") ?? machineId,
-    projectId,
-    projectName: optionalString(value, "projectName"),
-    workspaceId,
-    workspaceLabel: optionalString(value, "workspaceLabel"),
-    workspacePath: optionalString(value, "workspacePath"),
-    sessionId,
-    sessionPath: optionalString(value, "sessionPath"),
-    sessionName: optionalString(value, "sessionName"),
-    firstMessage: optionalString(value, "firstMessage"),
-    archived: value["archived"] === true ? true : undefined,
-    unavailable: value["unavailable"] === true ? true : undefined,
-    navigation,
-  };
-}
-
-function parseLegacySessionTab(value: unknown): AppTabLocation | undefined {
-  if (!isRecord(value)) return undefined;
-  const machineId = requiredString(value, "machineId");
-  const projectId = requiredString(value, "projectId");
-  const workspaceId = requiredString(value, "workspaceId");
-  const sessionId = requiredString(value, "sessionId");
-  const navigation = parseNavigation(value["navigation"]);
-  if (machineId === undefined || projectId === undefined || workspaceId === undefined || sessionId === undefined || navigation === undefined) return undefined;
-  if (navigation.machineId !== machineId || navigation.projectId !== projectId || navigation.workspaceId !== workspaceId || navigation.sessionId !== sessionId) return undefined;
-  return {
-    machineId,
-    machineName: requiredString(value, "machineName") ?? machineId,
-    projectId,
-    projectName: requiredString(value, "projectName") ?? projectId,
-    workspaceId,
-    workspaceLabel: requiredString(value, "workspaceLabel") ?? workspaceId,
-    workspacePath: optionalString(value, "workspacePath"),
-    sessionId,
-    sessionPath: optionalString(value, "sessionPath"),
-    sessionName: optionalString(value, "sessionName"),
-    firstMessage: optionalString(value, "firstMessage"),
-    archived: value["archived"] === true ? true : undefined,
-    navigation,
-  };
-}
-
-function parseNavigation(value: unknown): MachineNavigationSnapshot | undefined {
-  if (!isRecord(value)) return undefined;
-  const machineId = requiredString(value, "machineId");
-  if (machineId === undefined) return undefined;
-  const surfaceValue = value["surface"];
-  const surface = isRecord(surfaceValue) ? {
-    selectedFilePath: optionalString(surfaceValue, "selectedFilePath"),
-    selectedDiffPath: optionalString(surfaceValue, "selectedDiffPath"),
-    selectedTerminalId: optionalString(surfaceValue, "selectedTerminalId"),
-  } : {};
-  const tool = qualifiedId(value["tool"]);
-  const rawView = value["view"];
-  const view = rawView === "navigation" || rawView === "chat" ? rawView : qualifiedId(rawView);
-  return {
-    machineId,
-    projectId: optionalString(value, "projectId"),
-    workspaceId: optionalString(value, "workspaceId"),
-    sessionId: optionalString(value, "sessionId"),
+    machineId: value.machineId,
+    projectId: value.projectId,
+    workspaceId: value.workspaceId,
+    sessionId: value.sessionId,
     ...(tool === undefined ? {} : { tool }),
     ...(view === undefined ? {} : { view }),
-    surface,
+    surface: { ...value.surface },
   };
-}
-
-function sessionTabInfoMatches(tab: AppTab, patch: ReturnType<typeof sessionInfoPatch>): boolean {
-  return tab.sessionName === patch.sessionName
-    && tab.sessionPath === patch.sessionPath
-    && tab.firstMessage === patch.firstMessage
-    && tab.archived === patch.archived;
 }
 
 function cloneAppTabsState(tabs: readonly AppTab[], activeTabId: string): AppTabsState {
@@ -517,32 +357,15 @@ function createAppTabId(): string {
   }
 }
 
-function browserLocalStorage(): KeyValueStorage | undefined {
-  try {
-    return typeof localStorage === "undefined" ? undefined : localStorage;
-  } catch {
-    return undefined;
-  }
-}
-
-function requiredString(value: Record<string, unknown>, key: string): string | undefined {
-  const candidate = value[key];
-  return typeof candidate === "string" && candidate !== "" ? candidate : undefined;
-}
-
-function optionalString(value: Record<string, unknown>, key: string): string | undefined {
-  const candidate = value[key];
-  return typeof candidate === "string" && candidate !== "" ? candidate : undefined;
-}
-
-function qualifiedId(value: unknown): MachineNavigationSnapshot["tool"] | undefined {
-  return typeof value === "string" && isQualifiedId(value) ? value : undefined;
+function qualifiedId(value: string | undefined): MachineNavigationSnapshot["tool"] | undefined {
+  if (value === undefined || !isQualifiedId(value)) return undefined;
+  return value;
 }
 
 function isQualifiedId(value: string): value is NonNullable<MachineNavigationSnapshot["tool"]> {
   return /^[a-z][a-z0-9.-]*:[a-z][a-z0-9.-]*$/u.test(value);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+function tabsEqual(left: readonly AppTab[], right: readonly AppTab[]): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
 }
