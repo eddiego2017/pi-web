@@ -6,6 +6,8 @@ import {
   parseAborted,
   parseAskUserCloseResponse,
   parseAccepted,
+  parseAppTabsReplaceResponse,
+  parseAppTabsSnapshot,
   parseArchived,
   parseAuthProvidersResponse,
   parseClosed,

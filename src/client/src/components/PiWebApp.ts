@@ -447,7 +447,7 @@ export class PiWebApp extends LitElement {
     this.restoreSettingsRoute();
     const urlRoute = readRoute();
     const storedActiveTab = this.appTabs.find((tab) => tab.id === this.activeAppTabId);
-    const route = storedActiveTab === undefined || isExplicitDeepLinkRoute(urlRoute)
+    const route: ParsedAppRoute = storedActiveTab === undefined || isExplicitDeepLinkRoute(urlRoute)
       ? urlRoute
       : routeFromMachineNavigationSnapshot(storedActiveTab.navigation);
     await this.machines.loadMachines(route.machineId);
@@ -600,10 +600,9 @@ export class PiWebApp extends LitElement {
       if (currentWorkspaceSession !== undefined) {
         await this.sessions.selectSession(currentWorkspaceSession, { updateUrl: false });
         if (!this.isCurrentRouteRestore(restoreSeq)) return;
-        this.setState({ selectedFilePath: routeSurface.selectedFilePath, selectedDiffPath: routeSurface.selectedDiffPath, selectedTerminalId: routeSurface.selectedTerminalId });
+        this.setState({ selectedFilePath: routeSurface.selectedFilePath, selectedTerminalId: routeSurface.selectedTerminalId });
         if (routeSurface.selectedTerminalId !== undefined) this.rememberSelectedTerminal(routeSurface.selectedTerminalId);
         await this.refreshRestoredWorkspaceTool(route.tool, routeSurface.selectedFilePath);
-        this.git.updatePolling();
         if (updateUrl) this.updateUrl();
         return;
       }
@@ -2510,7 +2509,7 @@ function emptyWorkspaceRouteSurface(): WorkspaceRouteSurface {
   return {};
 }
 
-function isExplicitDeepLinkRoute(route: AppRoute): boolean {
+function isExplicitDeepLinkRoute(route: ParsedAppRoute): boolean {
   return route.projectId !== undefined
     || route.workspaceId !== undefined
     || route.sessionSpecified === true

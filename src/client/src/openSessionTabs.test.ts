@@ -163,9 +163,9 @@ describe("appTabLocationFromState", () => {
       selectedSession: session("session"),
       mainView: "core:workspace.git",
       workspaceTool: "core:workspace.git",
-      selectedDiffPath: "src/main.ts",
+      selectedFilePath: "src/main.ts",
     };
-    expect(appTabLocationFromState(state)).toMatchObject({ machineId: "remote", projectId: "project", workspaceId: "workspace", sessionId: "session", navigation: { sessionId: "session", surface: { selectedDiffPath: "src/main.ts" } } });
+    expect(appTabLocationFromState(state)).toMatchObject({ machineId: "remote", projectId: "project", workspaceId: "workspace", sessionId: "session", navigation: { sessionId: "session", surface: { selectedFilePath: "src/main.ts" } } });
     expect(blankAppTabLocationFromState(state)).toMatchObject({ machineId: "remote", projectId: "project", workspaceId: "workspace", sessionId: undefined, navigation: { sessionId: undefined, view: "chat" } });
   });
 });
@@ -206,7 +206,7 @@ function location(sessionId: string, machineId = "local"): AppTabLocation {
 
 function machine(id: string): Machine { return { id, name: id, kind: id === "local" ? "local" : "remote", createdAt: "now", updatedAt: "now" }; }
 function project(id: string): Project { return { id, name: id, path: `/tmp/${id}`, createdAt: "now" }; }
-function workspace(id: string, projectId: string): Workspace { return { id, projectId, path: `/tmp/${projectId}`, label: "main", isMain: true, isGitRepo: true, isGitWorktree: false, effectiveConfig: {} }; }
+function workspace(id: string, projectId: string): Workspace { return { id, projectId, path: `/tmp/${projectId}`, label: "main", isMain: true, effectiveConfig: {} }; }
 function session(id: string): SessionInfo { return { id, path: `/tmp/project/.pi/sessions/${id}`, cwd: "/tmp/project", name: id, created: "now", modified: "now", messageCount: 0, firstMessage: "" }; }
 function sessionStatus(sessionId: string, isStreaming: boolean): SessionStatus { return { sessionId, isStreaming, isCompacting: false, isBashRunning: false, pendingMessageCount: 0, queuedMessages: [], tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 }; }
 function idSequence(...ids: string[]): () => string { let index = 0; return () => ids[index++] ?? `tab-${String(index)}`; }
