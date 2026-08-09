@@ -52,6 +52,7 @@ export interface ToolExecutionPart {
 export type ChatPart =
   | { type: "text"; text: string }
   | { type: "image"; mimeType: string; data: string }
+  | { type: "media"; kind: "image" | "audio"; path?: string; ref?: string; name?: string; mimeType: string; size: number }
   | { type: "thinking"; text: string }
   | { type: "skillInvocation"; name: string; location: string; content: string }
   | { type: "skillRead"; name: string; path: string; toolCallId?: string }
@@ -65,6 +66,8 @@ export interface ChatLine {
   role: "user" | "assistant" | "tool" | "system" | "bash" | "skill";
   parts: ChatPart[];
   source?: "compaction" | "branch_summary";
+  /** Tool calls represented by this media bubble; deduplicates live stream finalization. */
+  mediaToolCallIds?: string[];
   meta?: {
     timestamp?: string;
     model?: { provider?: string; id?: string; responseId?: string };
@@ -385,6 +388,12 @@ export const chatStyles = css`
   .group-body { padding: 0 12px 12px; }
   .chat-image { display: block; max-width: 100%; max-height: 320px; margin: 8px 0 0; border: 1px solid var(--pi-border-muted); border-radius: 8px; object-fit: contain; cursor: zoom-in; }
   .chat-image:focus-visible { outline: 2px solid var(--pi-accent, var(--pi-success-border)); outline-offset: 2px; }
+  .chat-media-link { display: inline-block; max-width: 100%; }
+  .chat-media-link .chat-image { margin: 0; }
+  .chat-audio { display: grid; gap: 4px; max-width: 360px; padding: 8px 10px; border: 1px solid var(--pi-border-muted); border-radius: 10px; background: var(--pi-bg); }
+  .chat-audio audio { display: block; width: 100%; min-width: 240px; }
+  .chat-media-caption { color: var(--pi-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chat-media-unavailable { padding: 8px 10px; border: 1px dashed var(--pi-border-muted); border-radius: 8px; color: var(--pi-muted); font-style: italic; }
   dialog.image-zoom { position: fixed; inset: 0; margin: auto; max-width: calc(96vw - env(safe-area-inset-left) - env(safe-area-inset-right)); max-height: calc(96vh - env(safe-area-inset-top) - env(safe-area-inset-bottom)); width: fit-content; height: fit-content; padding: 0; border: none; background: transparent; overflow: visible; }
   dialog.image-zoom[open] { display: flex; }
   dialog.image-zoom::backdrop { background: rgba(0, 0, 0, 0.8); }
@@ -478,6 +487,7 @@ export const formattedTextStyles = css`
   .code-copy-button:hover, .code-copy-button:focus { color: var(--pi-text); border-color: var(--pi-accent); }
   blockquote { border-left: 3px solid var(--pi-border); padding-left: 10px; color: var(--pi-muted); }
   a { color: var(--pi-accent); }
+  img { display: block; box-sizing: border-box; max-width: 100%; height: auto; max-height: 320px; margin-top: 8px; border: 1px solid var(--pi-border-muted); border-radius: 8px; object-fit: contain; }
   h1, h2, h3, h4 { margin: 14px 0 8px; line-height: 1.2; }
   h1:first-child, h2:first-child, h3:first-child, h4:first-child { margin-top: 0; }
   h1 { font-size: 20px; }

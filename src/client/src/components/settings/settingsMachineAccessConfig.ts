@@ -13,6 +13,7 @@ function mergeAccessConfig(base: PiWebConfigValues, selectedMachine: PiWebConfig
     ...base,
     ...(selectedMachine.pathAccess === undefined ? {} : { pathAccess: selectedMachine.pathAccess }),
     ...(selectedMachine.uploads === undefined ? {} : { uploads: selectedMachine.uploads }),
+    ...(selectedMachine.media === undefined ? {} : { media: selectedMachine.media }),
     ...(selectedMachine.maxUploadBytes === undefined ? {} : { maxUploadBytes: selectedMachine.maxUploadBytes }),
   };
 }

@@ -14,6 +14,8 @@ export const DEFAULT_ATTACHMENT_FOLDER = ".pi-web/attachments";
 
 export interface InlineImage {
   image: ImageContent;
+  /** Original browser filename, used for durable media naming when available. */
+  originalName?: string;
   /** Optional human-readable dimension note produced by pi when resizing. */
   dimensionNote?: string;
 }
@@ -35,6 +37,7 @@ export async function attachmentsToInlineImages(attachments: PromptImageAttachme
     const note = formatDimensionNote(resized);
     results.push({
       image: { type: "image", data: resized.data, mimeType: resized.mimeType },
+      ...(attachment.name === undefined ? {} : { originalName: attachment.name }),
       ...(note === undefined ? {} : { dimensionNote: note }),
     });
   }

@@ -17,6 +17,10 @@ export interface MachineJsonResponse {
 export interface MachineRequestOptions {
   timeoutMs?: number;
   contentType?: string;
+  /** Forward an HTTP Range header for media byte-range streaming. */
+  range?: string;
+  /** Request an uncompressed upstream representation for exact media framing. */
+  acceptEncoding?: "identity";
   signal?: AbortSignal;
 }
 
@@ -97,7 +101,7 @@ export class RemoteMachineClient implements MachineClient {
       const requestBody = serializeRequestBody(method, body);
       const init: RequestInit = {
         method,
-        headers: this.requestHeaders(body, options),
+        headers: this.requestHeaders(method, body, options),
         signal: controller.signal,
         redirect: "manual",
       };
@@ -116,11 +120,14 @@ export class RemoteMachineClient implements MachineClient {
     }
   }
 
-  private requestHeaders(body: unknown, options: MachineRequestOptions): Headers {
+  private requestHeaders(method: string, body: unknown, options: MachineRequestOptions): Headers {
     const headers = new Headers(this.remoteHeaders());
     headers.set("accept", "*/*");
-    headers.set("accept-encoding", REMOTE_RESPONSE_ACCEPT_ENCODING);
-    if (body !== undefined) headers.set("content-type", options.contentType ?? defaultContentTypeForBody(body));
+    headers.set("accept-encoding", options.acceptEncoding ?? (options.range === undefined ? REMOTE_RESPONSE_ACCEPT_ENCODING : "identity"));
+    if (options.range !== undefined) headers.set("range", options.range);
+    if (body !== undefined && method !== "GET" && method !== "HEAD") {
+      headers.set("content-type", options.contentType ?? defaultContentTypeForBody(body));
+    }
     return headers;
   }
 

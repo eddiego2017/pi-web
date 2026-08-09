@@ -7,6 +7,7 @@ import { writeClipboardText } from "../clipboard";
 import { capturePrependScrollAnchor, PREPEND_RESTORE_SETTLE_FRAMES, restorePrependScrollAnchor, type PrependScrollAnchor } from "../chatScrollAnchoring";
 import { shouldRequestEarlierMessages } from "../chatHistoryLoading";
 import { ChatScrollController, distanceFromScrollBottom, findFirstVisibleArticle, isNearScrollBottom, type ChatAnchorScrollPosition, type ChatScrollRestoreResult } from "../chatScrollPosition";
+import { mediaBlobUrl, workspaceImagePreviewUrl } from "../api/urls";
 import type { AskUserSubmission, PendingAskUser, PendingExtensionDialog, QueuedSessionMessage, SessionActivity, SessionStatus, SessionWarningSeverity } from "../api";
 import type { ClosedExtensionDialog } from "../appState";
 import {
@@ -174,6 +175,10 @@ function formatMessageTimestamp(timestamp: string): string | undefined {
   return messageTimestampFormatter.format(date);
 }
 
+function fileLeafName(path: string): string {
+  return path.split("/").pop() ?? path;
+}
+
 function chatMessageModelLabel(message: ChatLine): string | undefined {
   const model = message.meta?.model;
   if (model === undefined) return undefined;
@@ -207,6 +212,9 @@ export class ChatView extends LitElement {
   @property({ attribute: false }) onDismissClosedDialog?: ExtensionDialogDismissCallback;
   @property({ attribute: false }) notificationInbox?: SelectedSessionNotificationView;
   @property({ attribute: false }) onClearServerQueue?: () => void;
+  @property() machineId = "local";
+  @property() projectId = "";
+  @property() workspaceId = "";
   @property({ attribute: false }) onDismissWarning?: (dismissId: string) => void;
   @property({ attribute: false }) onDismissNotification?: (notificationId: string) => void;
   @property({ attribute: false }) onDismissAllNotifications?: () => void;
@@ -986,6 +994,7 @@ export class ChatView extends LitElement {
       const { src, alt } = chatImagePartSource(part);
       return html`<img class="part chat-image" src=${src} alt=${alt} loading="lazy" role="button" tabindex="0" title="Click to enlarge" @load=${this.onImageLoad} @click=${() => { this.openImageZoom(src, alt); }} @keydown=${(event: KeyboardEvent) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); this.openImageZoom(src, alt); } }} />`;
     }
+    if (part.type === "media") return this.renderMediaPart(part);
     if (part.type === "toolCall") return html`<div class="part tool-line">▶ ${part.toolName}<span class="summary">${part.summary}</span></div>`;
     if (part.type === "toolExecution") return html`<tool-execution-view class="part" .execution=${part}></tool-execution-view>`;
     if (part.type === "toolResult") return html`
@@ -995,6 +1004,27 @@ export class ChatView extends LitElement {
       </details>
     `;
     return null;
+  }
+
+  private renderMediaPart(part: Extract<ChatPart, { type: "media" }>) {
+    const src = this.mediaPreviewUrl(part);
+    const label = part.name ?? (part.path === undefined ? "media" : fileLeafName(part.path));
+    if (src === undefined) return html`<div class="part chat-media-unavailable">media unavailable: ${label}</div>`;
+    if (part.kind === "audio") {
+      return html`
+        <div class="part chat-audio">
+          <audio controls preload="metadata" src=${src}></audio>
+          <small class="chat-media-caption">${label}</small>
+        </div>
+      `;
+    }
+    return html`<img class="part chat-image" src=${src} alt=${label} loading="lazy" decoding="async" role="button" tabindex="0" title="Click to enlarge" @load=${this.onImageLoad} @click=${() => { this.openImageZoom(src, label); }} @keydown=${(event: KeyboardEvent) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); this.openImageZoom(src, label); } }} />`;
+  }
+
+  private mediaPreviewUrl(part: Extract<ChatPart, { type: "media" }>): string | undefined {
+    if (part.ref !== undefined) return mediaBlobUrl(part.ref, this.machineId);
+    if (part.path === undefined || this.projectId === "" || this.workspaceId === "") return undefined;
+    return workspaceImagePreviewUrl(this.projectId, this.workspaceId, part.path, { machineId: this.machineId });
   }
 
   private onGroupToggle(key: string, event: Event, defaultOpen: boolean) {

@@ -11,7 +11,7 @@ import { bootstrapAndFreezeGlobalExtensionProviders } from "./sessions/globalPro
 import { registerAuthRoutes } from "./sessions/authRoutes.js";
 import { ModelCatalogRefresher } from "./sessions/modelCatalogRefresher.js";
 import { PiSessionService } from "./sessions/piSessionService.js";
-import { createPiSessionManagerGateway } from "./sessions/piSessionManagerGateway.js";
+import { createPiSessionManagerGateway, SessionDirResolver } from "./sessions/piSessionManagerGateway.js";
 import { registerSessionRoutes } from "./sessions/sessionRoutes.js";
 import { SessionNotificationStore } from "./sessions/sessionNotificationStore.js";
 import { SessionArchiveStore, defaultSessionArchiveFilePath } from "./sessions/sessionArchiveStore.js";
@@ -28,7 +28,7 @@ import { TerminalService } from "./terminals/terminalService.js";
 import { registerTerminalRoutes } from "./terminals/terminalRoutes.js";
 import { getPiWebRuntimeComponent } from "./piWebStatus.js";
 import { SESSIOND_RUNTIME_CAPABILITIES } from "../shared/capabilities.js";
-import { agentSessionDirEnvKeys, effectivePiWebConfig, maxUploadBytes, offlineModeEnabled } from "../config.js";
+import { agentSessionDirEnvKeys, effectivePiWebConfig, maxUploadBytes, offlineModeEnabled, piWebDataDir } from "../config.js";
 import { createActiveAgentProfileDescriptor } from "../sessiond/activeAgentProfile.js";
 import { loadServerPluginRecoveryConfig } from "../serverPluginRecovery.js";
 import { PiWebPluginCatalog } from "./piWebPluginCatalog.js";
@@ -44,6 +44,10 @@ import { registerPluginBackendRoutes } from "./sessiond/pluginBackendRoutes.js";
 import { registerWorkspaceRemovalRoutes } from "./sessiond/workspaceRemovalRoutes.js";
 import { createWorkspaceProviderRuntimeSnapshot } from "./workspaces/workspaceCatalog.js";
 import { WorkspaceRemovalService } from "./workspaces/workspaceRemovalService.js";
+import { createConfiguredMediaStore } from "./media/configuredMediaStore.js";
+import { createMediaReferenceExtension } from "./media/mediaReferenceExtension.js";
+import { DEFAULT_ORPHAN_GRACE_DAYS, MILLISECONDS_PER_DAY, MediaStorageDiagnosticsService } from "./media/mediaStorageDiagnostics.js";
+import { registerMediaStorageRoutes } from "./media/mediaStorageRoutes.js";
 
 const daemonEnvironment: NodeJS.ProcessEnv = Object.freeze({ ...process.env });
 const serverPluginRecovery = loadServerPluginRecoveryConfig({ env: daemonEnvironment });
@@ -142,6 +146,7 @@ async function createSessionDaemonRuntime() {
     });
     await unreadStore.load();
     const workspaceActivity = new WorkspaceActivityService(eventHub);
+    const mediaStore = createConfiguredMediaStore(config, daemonEnvironment);
     const auth = await AuthService.create({ agentDir: activeAgentProfile.dir, logger: app.log });
     // Capture providers registered by global extensions while the runtime is
     // still mutable, then freeze every later extension-provider mutation before
@@ -172,6 +177,22 @@ async function createSessionDaemonRuntime() {
     );
     const projectWorkspaceDeps = { projects, workspaces: workspaceProviders };
     const spawnTargets = config.spawnSessions ? new ProjectScopedSpawnTargetResolver(projectWorkspaceDeps) : undefined;
+    const sessionManagerOptions = {
+      agentDir: activeAgentProfile.dir,
+      env: daemonEnvironment,
+      sessionDirEnvKeys: activeAgentProfile.sessionDirEnvKeys,
+    };
+    const sessionDirResolver = new SessionDirResolver(sessionManagerOptions);
+    const mediaStorage = new MediaStorageDiagnosticsService({
+      dataDir: piWebDataDir(daemonEnvironment),
+      mediaStore,
+      sessionDirResolver,
+      projects,
+      workspaces: workspaceProviders,
+      orphanGraceMs: (config.media?.orphanGraceDays ?? DEFAULT_ORPHAN_GRACE_DAYS) * MILLISECONDS_PER_DAY,
+      ...(config.media?.maxImageBytes === undefined ? {} : { maxImageBytes: config.media.maxImageBytes }),
+      ...(config.media?.maxAudioBytes === undefined ? {} : { maxAudioBytes: config.media.maxAudioBytes }),
+    });
     const sessions = new PiSessionService(eventHub, sessionServiceDependencies({
       modelRuntime: auth.runtime,
       agentDir: activeAgentProfile.dir,
@@ -190,14 +211,12 @@ async function createSessionDaemonRuntime() {
         logger: app.log,
       }),
       extensionDialogsTimeoutMs: config.extensionDialogsTimeoutMs,
+      mediaStore,
+      extensionFactories: [createMediaReferenceExtension({ mediaStore })],
       notificationStore,
       unreadStore,
       catalogRefreshStatus: catalogRefresher,
-      sessionManager: createPiSessionManagerGateway({
-        agentDir: activeAgentProfile.dir,
-        env: daemonEnvironment,
-        sessionDirEnvKeys: activeAgentProfile.sessionDirEnvKeys,
-      }),
+      sessionManager: createPiSessionManagerGateway(sessionManagerOptions, sessionDirResolver),
     }));
     auth.subscribe((change) => { sessions.applyAuthChange(change); });
     const terminals = new TerminalService(eventHub, workspaceActivity);
@@ -225,7 +244,7 @@ async function createSessionDaemonRuntime() {
         onFailure: () => { process.exitCode = 1; },
       });
     };
-    return { eventHub, workspaceActivity, auth, sessions, terminals, unreadStore, activeAgentProfile, runtimeComponent, catalogRefresher, serverPlugins, projects, workspaceProviders, workspaceProviderRuntime, workspaceRemovals, shutdown };
+    return { eventHub, workspaceActivity, auth, sessions, terminals, unreadStore, mediaStorage, activeAgentProfile, runtimeComponent, catalogRefresher, serverPlugins, projects, workspaceProviders, workspaceProviderRuntime, workspaceRemovals, shutdown };
   } catch (error) {
     try {
       await serverPlugins.stop();
@@ -236,11 +255,12 @@ async function createSessionDaemonRuntime() {
   }
 }
 
-function registerSessionDaemonRoutes({ eventHub, workspaceActivity, auth, sessions, terminals, runtimeComponent, projects, workspaceProviders, workspaceProviderRuntime, workspaceRemovals }: SessionDaemonRuntime): void {
+function registerSessionDaemonRoutes({ eventHub, workspaceActivity, auth, sessions, terminals, mediaStorage, runtimeComponent, projects, workspaceProviders, workspaceProviderRuntime, workspaceRemovals }: SessionDaemonRuntime): void {
   registerWorkspaceActivityRoutes(app, workspaceActivity);
   registerAuthRoutes(app, auth);
   registerSessionRoutes(app, sessions, eventHub);
   registerTerminalRoutes(app, terminals);
+  registerMediaStorageRoutes(app, mediaStorage);
   registerWorkspaceCatalogRoutes(app, {
     projects,
     workspaces: workspaceProviders,

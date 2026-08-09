@@ -99,6 +99,21 @@ describe("machine-scoped session proxy routes", () => {
     ]);
   });
 
+  it("forwards diagnostics, preview, and explicit sweep to sessiond-owned lifecycle routes", async () => {
+    const diagnosticsResponse = await app.inject({ method: "GET", url: "/api/machines/local/media/storage" });
+    const previewResponse = await app.inject({ method: "POST", url: "/api/machines/local/media/gc/preview" });
+    const sweepResponse = await app.inject({ method: "POST", url: "/api/machines/local/media/gc/sweep" });
+
+    expect(diagnosticsResponse.statusCode).toBe(200);
+    expect(previewResponse.statusCode).toBe(200);
+    expect(sweepResponse.statusCode).toBe(200);
+    expect(daemon.requests).toEqual([
+      { method: "GET", path: "/media/storage", body: undefined },
+      { method: "POST", path: "/media/gc/preview", body: undefined },
+      { method: "POST", path: "/media/gc/sweep", body: undefined },
+    ]);
+  });
+
   it("forwards empty upstream responses without parsing a body", async () => {
     daemon.respondWith({ statusCode: 204, headers: {}, body: "" });
 

@@ -107,6 +107,16 @@ describe("chat message normalization", () => {
     ]);
   });
 
+  it("renders persisted local image references in user messages as media", () => {
+    const sha256 = "a".repeat(64);
+    expect(normalizeMessage({ role: "user", content: [{ type: "text", text: `look\n\n![PI WEB image: shot.png](pi-web-media:sha256:${sha256} "image/png 3")` }] })).toEqual([
+      { role: "user", parts: [
+        { type: "text", text: "look\n\n" },
+        { type: "media", kind: "image", ref: `sha256:${sha256}`, name: "shot.png", mimeType: "image/png", size: 3 },
+      ] },
+    ]);
+  });
+
   it("falls back to a placeholder for image content without data", () => {
     expect(normalizeMessage({ role: "user", content: [{ type: "image", mimeType: "image/png" }] })).toEqual([
       { role: "user", parts: [{ type: "text", text: "[image]" }] },
@@ -165,6 +175,94 @@ describe("chat message normalization", () => {
         }],
       },
     ]);
+  });
+
+  it("emits media bubble lines after successful pi_web_send_media executions in history", () => {
+    const media = [
+      { path: "cards/front.png", kind: "image", mimeType: "image/png", size: 4 },
+      { path: "cards/audio.mp3", kind: "audio", mimeType: "audio/mpeg", size: 5 },
+    ];
+    const lines = normalizeMessages([
+      { role: "assistant", content: [{ type: "toolCall", id: "media-1", name: "pi_web_send_media", arguments: { paths: ["cards/front.png", "cards/audio.mp3"] } }] },
+      { role: "toolResult", toolCallId: "media-1", toolName: "pi_web_send_media", content: [{ type: "text", text: "sent" }], details: { media }, isError: false },
+    ]);
+
+    expect(lines).toHaveLength(2);
+    expect(lines[0]?.parts[0]).toMatchObject({ type: "toolExecution", toolName: "pi_web_send_media", status: "success" });
+    expect(lines[1]).toEqual({
+      role: "assistant",
+      parts: [
+        { type: "media", kind: "image", path: "cards/front.png", mimeType: "image/png", size: 4 },
+        { type: "media", kind: "audio", path: "cards/audio.mp3", mimeType: "audio/mpeg", size: 5 },
+      ],
+    });
+  });
+
+  it("emits durable local media without requiring a workspace path", () => {
+    const ref = `sha256:${"a".repeat(64)}`;
+    const lines = normalizeMessages([
+      { role: "assistant", content: [{ type: "toolCall", id: "media-local", name: "pi_web_send_media", arguments: { paths: ["photo.png"] } }] },
+      { role: "toolResult", toolCallId: "media-local", toolName: "pi_web_send_media", content: [{ type: "text", text: "sent" }], details: { media: [{ kind: "image", ref, name: "photo.png", mimeType: "image/png", size: 3 }] }, isError: false },
+    ]);
+
+    expect(lines.at(-1)).toEqual({ role: "assistant", parts: [{ type: "media", kind: "image", ref, name: "photo.png", mimeType: "image/png", size: 3 }] });
+  });
+
+  it("coalesces text and media from one assistant turn into one ordered message bubble", () => {
+    const firstMedia = [{ path: "cards/front.png", kind: "image", mimeType: "image/png", size: 4 }];
+    const secondMedia = [{ path: "cards/back.png", kind: "image", mimeType: "image/png", size: 5 }];
+    const lines = normalizeMessages([
+      { role: "user", content: "show both" },
+      { role: "assistant", content: [{ type: "text", text: "Front" }, { type: "toolCall", id: "media-1", name: "pi_web_send_media", arguments: { paths: ["cards/front.png"] } }] },
+      { role: "toolResult", toolCallId: "media-1", toolName: "pi_web_send_media", content: [{ type: "text", text: "sent" }], details: { media: firstMedia }, isError: false },
+      { role: "assistant", content: [{ type: "text", text: "Back" }, { type: "toolCall", id: "media-2", name: "pi_web_send_media", arguments: { paths: ["cards/back.png"] } }] },
+      { role: "toolResult", toolCallId: "media-2", toolName: "pi_web_send_media", content: [{ type: "text", text: "sent" }], details: { media: secondMedia }, isError: false },
+      { role: "assistant", content: [{ type: "text", text: "Done" }] },
+    ]);
+
+    expect(lines.filter((line) => line.role === "assistant" && line.parts.some((part) => part.type === "text" || part.type === "media"))).toEqual([{
+      role: "assistant",
+      parts: [
+        { type: "text", text: "Front" },
+        { type: "media", kind: "image", path: "cards/front.png", mimeType: "image/png", size: 4 },
+        { type: "text", text: "Back" },
+        { type: "media", kind: "image", path: "cards/back.png", mimeType: "image/png", size: 5 },
+        { type: "text", text: "Done" },
+      ],
+    }]);
+    expect(lines.filter((line) => line.role === "tool")).toHaveLength(2);
+  });
+
+  it("does not merge media across user-message boundaries", () => {
+    const media = [{ path: "cards/front.png", kind: "image", mimeType: "image/png", size: 4 }];
+    const lines = normalizeMessages([
+      { role: "assistant", content: [{ type: "text", text: "First turn" }, { type: "toolCall", id: "media-1", name: "pi_web_send_media", arguments: {} }] },
+      { role: "toolResult", toolCallId: "media-1", toolName: "pi_web_send_media", content: [{ type: "text", text: "sent" }], details: { media }, isError: false },
+      { role: "user", content: "next" },
+      { role: "assistant", content: "Second turn" },
+    ]);
+
+    expect(lines.filter((line) => line.role === "assistant").map((line) => line.parts)).toEqual([
+      [
+        { type: "text", text: "First turn" },
+        { type: "media", kind: "image", path: "cards/front.png", mimeType: "image/png", size: 4 },
+      ],
+      [{ type: "text", text: "Second turn" }],
+    ]);
+  });
+
+  it("skips media bubbles for failed or malformed pi_web_send_media results", () => {
+    const failed = normalizeMessages([
+      { role: "assistant", content: [{ type: "toolCall", id: "media-2", name: "pi_web_send_media", arguments: {} }] },
+      { role: "toolResult", toolCallId: "media-2", toolName: "pi_web_send_media", content: [{ type: "text", text: "boom" }], details: { media: [{ path: "x.png", kind: "image", mimeType: "image/png", size: 1 }] }, isError: true },
+    ]);
+    expect(failed).toHaveLength(1);
+
+    const malformed = normalizeMessages([
+      { role: "assistant", content: [{ type: "toolCall", id: "media-3", name: "pi_web_send_media", arguments: {} }] },
+      { role: "toolResult", toolCallId: "media-3", toolName: "pi_web_send_media", content: [{ type: "text", text: "ok" }], details: { media: [{ path: "", kind: "image" }] }, isError: false },
+    ]);
+    expect(malformed).toHaveLength(1);
   });
 
   it("formats bash execution records as bash chat lines", () => {

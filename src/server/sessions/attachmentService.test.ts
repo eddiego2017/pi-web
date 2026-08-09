@@ -74,9 +74,10 @@ describe("attachmentsToInlineImages", () => {
     ])).resolves.toEqual([
       {
         image: { type: "image", data: "first-resized", mimeType: "image/webp" },
+        originalName: "first.png",
         dimensionNote: "[Image dimensions changed.]",
       },
-      { image: { type: "image", data: "third-resized", mimeType: "image/jpeg" } },
+      { image: { type: "image", data: "third-resized", mimeType: "image/jpeg" }, originalName: "photo.jpg" },
     ]);
 
     expect(resizeImage).toHaveBeenNthCalledWith(1, firstInput, "image/png");

@@ -192,6 +192,7 @@ export function savePiWebConfig(config: PiWebConfig, options: LoadOptions = {}):
   delete existing["plugins"];
   delete existing["pathAccess"];
   delete existing["uploads"];
+  delete existing["media"];
   delete existing["maxUploadBytes"];
   delete existing["spawnSessions"];
   delete existing["subsessions"];
@@ -220,6 +221,7 @@ function piWebConfigRecord(config: PiWebConfig): Record<string, unknown> {
     ...(config.plugins !== undefined ? { plugins: config.plugins } : {}),
     ...(config.pathAccess !== undefined ? { pathAccess: config.pathAccess } : {}),
     ...(config.uploads !== undefined ? { uploads: config.uploads } : {}),
+    ...(config.media !== undefined ? { media: config.media } : {}),
     ...(config.maxUploadBytes !== undefined ? { maxUploadBytes: config.maxUploadBytes } : {}),
     ...(config.spawnSessions !== undefined ? { spawnSessions: config.spawnSessions } : {}),
     ...(config.subsessions !== undefined ? { subsessions: config.subsessions } : {}),
@@ -238,6 +240,7 @@ function parsePiWebConfig(value: Record<string, unknown>, path: string): PiWebCo
     ...(value["plugins"] !== undefined ? { plugins: parsePlugins(value["plugins"], path) } : {}),
     ...(value["pathAccess"] !== undefined ? { pathAccess: parsePathAccessConfig(value["pathAccess"], path) } : {}),
     ...(value["uploads"] !== undefined ? { uploads: parseUploadsConfig(value["uploads"], path) } : {}),
+    ...(value["media"] !== undefined ? { media: parseMediaConfig(value["media"], path) } : {}),
     ...(value["maxUploadBytes"] !== undefined ? { maxUploadBytes: parseMaxUploadBytes(value["maxUploadBytes"], "maxUploadBytes", path) } : {}),
     ...(value["spawnSessions"] !== undefined ? { spawnSessions: parseSpawnSessions(value["spawnSessions"], path) } : {}),
     ...(value["subsessions"] !== undefined ? { subsessions: parseSubsessions(value["subsessions"], path) } : {}),
@@ -461,6 +464,22 @@ export function parseUploadsConfig(value: unknown, path: string): NonNullable<Pi
   const defaultFolder = value["defaultFolder"];
   return {
     ...(defaultFolder !== undefined ? { defaultFolder: parseWorkspaceRelativeFolder(defaultFolder, "uploads.defaultFolder", path) } : {}),
+  };
+}
+
+export function parseMediaConfig(value: unknown, path: string): NonNullable<PiWebConfigValues["media"]> {
+  if (!isRecord(value)) throw new Error(`PI WEB config media must be an object: ${path}`);
+  const store = value["store"];
+  if (store !== undefined && store !== "local") throw new Error(`PI WEB config media.store must be omitted or "local": ${path}`);
+  if (value["gist"] !== undefined) throw new Error(`PI WEB config media.gist is not supported: ${path}`);
+  const maxImageBytes = value["maxImageBytes"];
+  const maxAudioBytes = value["maxAudioBytes"];
+  const orphanGraceDays = value["orphanGraceDays"];
+  return {
+    ...(store === "local" ? { store } : {}),
+    ...(maxImageBytes === undefined ? {} : { maxImageBytes: parseMaxUploadBytes(maxImageBytes, "media.maxImageBytes", path) }),
+    ...(maxAudioBytes === undefined ? {} : { maxAudioBytes: parseMaxUploadBytes(maxAudioBytes, "media.maxAudioBytes", path) }),
+    ...(orphanGraceDays === undefined ? {} : { orphanGraceDays: parseMaxUploadBytes(orphanGraceDays, "media.orphanGraceDays", path) }),
   };
 }
 

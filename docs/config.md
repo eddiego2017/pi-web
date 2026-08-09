@@ -35,10 +35,13 @@ Supported project-local settings are then applied for that project's workspaces.
 
 Environment overrides include `PI_WEB_HOST`, `PI_WEB_PORT` / `PORT`, `PI_WEB_ALLOWED_HOSTS`, `PI_WEB_MAX_UPLOAD_BYTES`, `PI_WEB_AGENT_COMMAND`, `PI_WEB_AGENT_DIR`, `PI_WEB_AGENT_SESSION_DIR`, `PI_CODING_AGENT_DIR` / `PI_CODING_AGENT_SESSION_DIR` for Pi compatibility, `PI_WEB_SPAWN_SESSIONS`, `PI_WEB_SUBSESSIONS`, and `PI_WEB_ASK_USER`.
 
+PI WEB persists supported session images and audio into a private machine-local content-addressed store. Session history stores SHA-256 references instead of image base64 or workspace paths; browser playback resolves those references through PI WEB. Blobs live under `$PI_WEB_DATA_DIR/media/blobs/sha256/` and are shared across sessions on that machine.
+
 Process restarts depend on the key:
 
 - `host` / `port`: restart the gateway web/API service or process.
 - `maxUploadBytes`: restart both the web/API process and the session daemon on that machine.
+- `media`: restart both the web/API process and the session daemon on that machine. Existing session image base64 or legacy external references are not migrated automatically.
 - `agent.command` / `agent.dir` / `spawnSessions` / `subsessions` / `askUser` / `extensionDialogsTimeoutMs`: restart the session daemon on that machine.
 - `pathAccess`: applies on the next request; existing file views may need a browser refresh.
 - `uploads.defaultFolder`: applies to newly opened Files upload dialogs and new direct drag/drop batches after config/workspace refresh.
@@ -63,6 +66,11 @@ Process restarts depend on the key:
   "agent": {
     "command": "pi",
     "dir": "~/agent-profiles/research"
+  },
+  "media": {
+    "maxImageBytes": 10485760,
+    "maxAudioBytes": 52428800,
+    "orphanGraceDays": 30
   },
   "spawnSessions": true,
   "subsessions": false,
@@ -147,7 +155,7 @@ worktree_path="$1"
 
 ## Configuration matrix
 
-Rows with JSON key `—` are runtime-only environment variables, not config-file keys. `Global` means machine-global. In Settings, selected-machine-safe global keys (`pathAccess`, `uploads`, `maxUploadBytes`, `agent`, `spawnSessions`, `subsessions`, `askUser`, and `plugins`) are edited for the selected machine; gateway host/port/allowed-hosts, keyboard shortcuts, and machine registry/tokens stay local.
+Rows with JSON key `—` are runtime-only environment variables, not config-file keys. `Global` means machine-global. In Settings, selected-machine-safe global keys (`pathAccess`, `uploads`, `media`, `maxUploadBytes`, `agent`, `spawnSessions`, `subsessions`, `askUser`, and `plugins`) are edited for the selected machine; gateway host/port/allowed-hosts, keyboard shortcuts, and machine registry/tokens stay local.
 
 | Config | JSON key | Env var | Scope | Project-local behavior | Applies / restart |
 | --- | --- | --- | --- | --- | --- |
@@ -160,6 +168,8 @@ Rows with JSON key `—` are runtime-only environment variables, not config-file
 | Upload/body limit | `maxUploadBytes` | `PI_WEB_MAX_UPLOAD_BYTES` | Global | Not supported locally | Restart web/API and session daemon on that machine |
 | Companion CLI command | `agent.command` | `PI_WEB_AGENT_COMMAND` | Global/session daemon | Not supported locally | Restart session daemon on that machine; affects doctor/status/update checks |
 | Agent profile state directory | `agent.dir` | `PI_WEB_AGENT_DIR` (`PI_CODING_AGENT_DIR` for Pi compatibility) | Global/session daemon | Not supported locally | Restart session daemon on that machine; affects auth, models, settings, sessions, Pi packages, and Pi-package-backed PI WEB plugins |
+| Durable session media | `media.maxImageBytes`, `media.maxAudioBytes`, `media.orphanGraceDays` | — | Global/session daemon | Not supported locally | Restart web/API and session daemon on that machine |
+
 | Agent can spawn sessions | `spawnSessions` | `PI_WEB_SPAWN_SESSIONS` | Global/session daemon | Not supported locally | Restart session daemon on that machine |
 | Tracked subsessions (beta) | `subsessions` | `PI_WEB_SUBSESSIONS` | Global/session daemon | Not supported locally; also requires `spawnSessions` | Restart session daemon on that machine |
 | Agent can post question forms | `askUser` | `PI_WEB_ASK_USER` | Global/session daemon | Not supported locally | Restart session daemon on that machine |
@@ -307,6 +317,37 @@ Each run is bounded: it is aborted after **60 seconds**, and a run that times ou
 Models fetched by a background refresh appear the next time a client asks for the model list, so a model selector left open across a refresh may need to be reopened.
 
 To turn the background refresh off entirely, set `PI_WEB_OFFLINE` or `PI_OFFLINE` in the session daemon's environment and restart it. In offline mode PI WEB performs no provider catalog network requests, including after logins, and sessions use the catalogs already stored in the agent profile. The `PI_WEB_SKIP_VERSION_CHECK` and `PI_SKIP_VERSION_CHECK` keys do **not** affect this refresh; they only suppress PI WEB release checks.
+
+### Durable local session media
+
+PI WEB stores newly persisted session images and audio in a private machine-local content-addressed store. Local CAS is the only supported backend; omit the deprecated `media.store` key. Legacy `"store": "local"` remains accepted but has no selection effect. `"store": "gist"` and `media.gist` are rejected, and PI WEB does not upload session media to Gist.
+
+```json
+{
+  "media": {
+    "maxImageBytes": 10485760,
+    "maxAudioBytes": 52428800,
+    "orphanGraceDays": 30
+  }
+}
+```
+
+Blobs are written to `$PI_WEB_DATA_DIR/media/blobs/sha256/<prefix>/<hash>` with SHA-256 deduplication across sessions on the same machine. The transcript stores opaque `sha256:` references, not filesystem paths or public URLs. New `pi_web_send_media` image and audio results remain playable after the source workspace is removed. The machine-scoped blob endpoint supports `GET`, `HEAD`, and single byte ranges for audio seeking, including through Fleet federation.
+
+Built-in `read` remains Pi's unmodified tool. Its image result is intercepted through Pi's public extension hooks before persistence, stored locally, and replaced by a media reference. PI WEB hydrates that reference into provider-compatible image content only at the model-request boundary; audio is not injected into provider requests. Storage failures fail closed rather than falling back to image base64 or workspace-backed audio.
+
+The default limits are 10 MiB per image and 50 MiB per audio item. `maxImageBytes` and `maxAudioBytes` accept positive byte counts. Local blobs are PI WEB-managed session data, so include `$PI_WEB_DATA_DIR` in backups.
+
+The session daemon owns conservative storage diagnostics and garbage collection. It scans active and archived session records and refuses marking or sweeping whenever reference discovery is incomplete. Orphan grace starts when a complete preview first observes an unreferenced blob, not when the blob file was created. A later reference clears that marker, so a future orphan period starts a new grace window. `orphanGraceDays` is a positive integer and defaults to 30.
+
+The machine-local API separates each operation:
+
+- `GET /api/machines/local/media/storage` reports valid usage, referenced, orphan, reclaimable, and invalid counts without changing markers or blobs.
+- `POST /api/machines/local/media/gc/preview` reconciles orphan markers and returns a dry-run report without deleting blobs.
+- `POST /api/machines/local/media/gc/sweep` explicitly deletes only eligible, still-unreferenced sets after fresh under-lock revalidation.
+
+The same routes are available for registered machines by replacing `local` with the encoded machine id. There is no automatic destructive sweep. Review diagnostics and preview before deliberately calling sweep; routine deployment and smoke verification must not invoke it. Restart both the web/API and session daemon after changing media config, and restart the session daemon after installing a version that adds or changes these lifecycle routes.
+
 
 ### Session daemon tools
 

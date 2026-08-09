@@ -1,9 +1,93 @@
 import { ASK_USER_ANSWERS_CUSTOM_TYPE } from "../../shared/apiTypes";
+import { chatMediaFromToolDetails } from "../../shared/chatMedia";
+import { parseImageMediaReferences } from "../../shared/mediaReferences";
 import { parseAskUserOutcome } from "./api/parsers";
 import type { ChatLine, ChatPart, ToolExecutionPart, ToolPreview } from "./components/shared";
 
 export function normalizeMessages(messages: unknown[]): ChatLine[] {
-  return coalesceToolExecutions(messages.flatMap(normalizeMessage)).filter((message) => message.parts.length > 0);
+  const normalized = coalesceToolExecutions(messages.flatMap(normalizeMessage)).filter((message) => message.parts.length > 0);
+  return coalesceAssistantMediaTurns(normalized);
+}
+
+/**
+ * A tool round-trip creates separate raw assistant/tool-result entries, but
+ * users perceive the whole response to one prompt as one assistant turn. When
+ * that turn contains agent-sent media, collect its readable assistant parts
+ * into one line so text and media render in one ordered message bubble. Keep
+ * technical lines separate for the event disclosure.
+ */
+export function coalesceAssistantMediaTurns(messages: ChatLine[]): ChatLine[] {
+  if (!messages.some(hasAssistantMedia)) return messages;
+
+  const result: ChatLine[] = [];
+  let turn: ChatLine[] = [];
+  const flushTurn = () => {
+    result.push(...coalesceAssistantMediaTurn(turn));
+    turn = [];
+  };
+
+  for (const message of messages) {
+    if (message.role === "user") {
+      flushTurn();
+      result.push(message);
+      continue;
+    }
+    turn.push(message);
+  }
+  flushTurn();
+  return result;
+}
+
+function coalesceAssistantMediaTurn(messages: ChatLine[]): ChatLine[] {
+  if (!messages.some(hasAssistantMedia)) return messages;
+
+  const readableLines = messages.filter(hasReadableAssistantParts);
+  const parts = readableLines.flatMap((message) => message.parts.filter(isAssistantMediaBubblePart));
+  const meta = lastDefined(readableLines, (message) => message.meta);
+  const mediaToolCallIds = readableLines.flatMap((message) => message.mediaToolCallIds ?? []);
+  const technicalLines = messages.flatMap((message): ChatLine[] => {
+    if (message.role !== "assistant") return [message];
+    const technicalParts = message.parts.filter((part) => !isAssistantMediaBubblePart(part));
+    if (technicalParts.length === 0) return [];
+    return [{
+      role: message.role,
+      parts: technicalParts,
+      ...(message.source === undefined ? {} : { source: message.source }),
+      ...(message.meta === undefined ? {} : { meta: message.meta }),
+    }];
+  });
+
+  return [
+    ...technicalLines,
+    {
+      role: "assistant",
+      parts,
+      ...(mediaToolCallIds.length === 0 ? {} : { mediaToolCallIds }),
+      ...(meta === undefined ? {} : { meta }),
+    },
+  ];
+}
+
+function lastDefined<T, V>(items: T[], select: (item: T) => V | undefined): V | undefined {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (item === undefined) continue;
+    const value = select(item);
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
+function hasAssistantMedia(message: ChatLine): boolean {
+  return message.role === "assistant" && message.parts.some((part) => part.type === "media");
+}
+
+function hasReadableAssistantParts(message: ChatLine): boolean {
+  return message.role === "assistant" && message.parts.some(isAssistantMediaBubblePart);
+}
+
+function isAssistantMediaBubblePart(part: ChatPart): boolean {
+  return part.type === "text" || part.type === "media";
 }
 
 export function textMessage(role: ChatLine["role"], text: string): ChatLine {
@@ -168,7 +252,10 @@ function normalizeContent(content: unknown, message: unknown): ChatPart[] {
   return content.flatMap((part): ChatPart[] => {
     const type = getString(part, "type");
     const text = getString(part, "text");
-    if (type === "text") return text !== undefined && text !== "" ? [{ type: "text", text }] : [];
+    if (type === "text") {
+      if (text === undefined || text === "") return [];
+      return getString(message, "role") === "user" ? userTextParts(text) : [{ type: "text", text }];
+    }
     if (type === "thinking") {
       const thinking = getString(part, "thinking") ?? text;
       return thinking !== undefined && thinking !== "" ? [{ type: "thinking", text: thinking }] : [];
@@ -212,6 +299,22 @@ function parsedAskUserRecord(value: unknown): Extract<ChatPart, { type: "askUser
     // Fall back to its model-facing text through the ordinary normalizer.
     return undefined;
   }
+}
+
+function userTextParts(text: string): ChatPart[] {
+  const references = parseImageMediaReferences(text);
+  if (references.length === 0) return [{ type: "text", text }];
+  const parts: ChatPart[] = [];
+  let cursor = 0;
+  for (const reference of references) {
+    const before = text.slice(cursor, reference.start);
+    if (before !== "") parts.push({ type: "text", text: before });
+    parts.push({ type: "media", kind: "image", ref: reference.ref, name: reference.name, mimeType: reference.mimeType, size: reference.size });
+    cursor = reference.end;
+  }
+  const after = text.slice(cursor);
+  if (after !== "") parts.push({ type: "text", text: after });
+  return parts;
 }
 
 function toolResultPartFromText(text: string, message: unknown): Extract<ChatPart, { type: "toolResult" }> {
@@ -265,6 +368,8 @@ function coalesceToolExecutions(lines: ChatLine[]): ChatLine[] {
         const target = part.toolCallId === undefined ? undefined : pendingTools.get(part.toolCallId);
         if (target !== undefined && mergeToolResultInto(result, target, part)) {
           pendingTools.delete(part.toolCallId ?? "");
+          const mediaLine = chatMediaLineFromToolResult(part.toolName, part.details, part.isError);
+          if (mediaLine !== undefined) result.push(mediaLine);
           continue;
         }
       }
@@ -304,6 +409,24 @@ function mergeToolResultInto(lines: ChatLine[], target: { lineIndex: number; par
   };
   lines[target.lineIndex] = { ...line, parts: [...line.parts.slice(0, target.partIndex), next, ...line.parts.slice(target.partIndex + 1)] };
   return true;
+}
+
+export function chatMediaLineFromToolResult(toolName: string, details: unknown, isError: boolean): ChatLine | undefined {
+  if (isError) return undefined;
+  const media = chatMediaFromToolDetails(toolName, details);
+  if (media === undefined) return undefined;
+  return {
+    role: "assistant",
+    parts: media.map((item) => ({
+      type: "media",
+      kind: item.kind,
+      ...(item.path === undefined ? {} : { path: item.path }),
+      ...(item.ref === undefined ? {} : { ref: item.ref }),
+      ...(item.name === undefined ? {} : { name: item.name }),
+      mimeType: item.mimeType,
+      size: item.size,
+    })),
+  };
 }
 
 export function previewFromDetails(details: unknown): ToolPreview | undefined {

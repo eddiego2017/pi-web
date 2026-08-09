@@ -13,6 +13,8 @@ export const REMOTE_WEBSOCKET_ROUTES = FEDERATED_WEBSOCKET_ROUTES;
 const SAFE_RESPONSE_HEADERS = new Set([
   "content-type",
   "content-length",
+  "content-range",
+  "accept-ranges",
   "cache-control",
   "last-modified",
   "etag",
@@ -26,6 +28,8 @@ export function registerMachineProxyRoutes(app: FastifyInstance, machines = new 
       method: spec.method,
       url: `/api/machines/:machineId${spec.path}`,
       ...("bodyLimit" in spec ? { bodyLimit: spec.bodyLimit } : {}),
+      ...(spec.method === "GET" ? { exposeHeadRoute: false } : {}),
+      ...(spec.path === "/media/blobs/:sha256" ? { compress: false } : {}),
       handler: async (request, reply) => {
         const cancellation = "propagateCancellation" in spec
           ? requestCancellation(request, reply)
@@ -38,7 +42,7 @@ export function registerMachineProxyRoutes(app: FastifyInstance, machines = new 
             request.method,
             request.url,
             request.body,
-            request.headers["content-type"],
+            request.headers,
             reply,
             cancellation?.signal,
           );
@@ -63,7 +67,7 @@ async function proxyHttpRequest(
   method: string,
   requestUrl: string,
   body: unknown,
-  contentType: string | string[] | undefined,
+  requestHeaders: Record<string, string | string[] | undefined>,
   reply: FastifyReply,
   signal?: AbortSignal,
 ): Promise<FastifyReply> {
@@ -81,7 +85,7 @@ async function proxyHttpRequest(
     if (spec.path === "/config") return await proxySelectedMachineConfigRequest(client, machineId, method, remotePath, body, reply);
 
     const startedAt = Date.now();
-    const requestOptions = proxyRequestOptions(spec, body, contentType, signal);
+    const requestOptions = proxyRequestOptions(spec, body, requestHeaders, signal);
     const upstream = requestOptions === undefined
       ? await client.request(method, remotePath, body)
       : await client.request(method, remotePath, body, requestOptions);
@@ -177,18 +181,21 @@ function remoteApiPath(machineId: string, requestUrl: string): string {
 }
 
 function proxyRequestOptions(
-  spec: Pick<FederatedHttpRouteSpec, "timeoutMs" | "propagateCancellation">,
+  spec: Pick<FederatedHttpRouteSpec, "path" | "timeoutMs" | "propagateCancellation">,
   body: unknown,
-  contentType: string | string[] | undefined,
+  requestHeaders: Record<string, string | string[] | undefined>,
   signal?: AbortSignal,
 ): MachineRequestOptions | undefined {
   const options: MachineRequestOptions = {};
   if (spec.timeoutMs !== undefined) options.timeoutMs = spec.timeoutMs;
   if (spec.propagateCancellation === true && signal !== undefined) options.signal = signal;
+  if (spec.path === "/media/blobs/:sha256") options.acceptEncoding = "identity";
   if (isRawProxyBody(body)) {
-    const value = firstHeaderValue(contentType);
+    const value = firstHeaderValue(requestHeaders["content-type"]);
     if (value !== undefined && value !== "") options.contentType = value;
   }
+  const range = firstHeaderValue(requestHeaders["range"]);
+  if (range !== undefined && range !== "") options.range = range;
   return Object.keys(options).length === 0 ? undefined : options;
 }
 

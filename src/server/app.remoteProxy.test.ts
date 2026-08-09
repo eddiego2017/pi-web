@@ -268,6 +268,95 @@ describe("buildApp remote machine proxy routes", () => {
     expect(request).toHaveBeenCalledWith("GET", "/api/projects/p1/workspaces/w1/file/preview?path=diagram.svg", undefined);
   });
 
+  it("forwards byte-range requests and 206 headers when proxying remote media previews", async () => {
+    const addResponse = await appTestContext.app.inject({ method: "POST", url: "/api/machines", payload: { name: "Remote", baseUrl: "https://remote.example.test/" } });
+    const remote = addResponse.json<{ id: string }>();
+    const request = vi.fn(() => Promise.resolve({
+      statusCode: 206,
+      headers: {
+        "content-type": "audio/mpeg",
+        "content-range": "bytes 2-5/10",
+        "accept-ranges": "bytes",
+      },
+      body: Readable.from(["2345"]),
+    }));
+    appTestContext.remoteClient = fakeRemoteClient({ request });
+
+    const response = await appTestContext.app.inject({ method: "GET", url: `/api/machines/${remote.id}/projects/p1/workspaces/w1/file/preview?path=${encodeURIComponent("clip.mp3")}`, headers: { range: "bytes=2-5" } });
+
+    expect(response.statusCode).toBe(206);
+    expect(response.headers["content-range"]).toBe("bytes 2-5/10");
+    expect(response.headers["accept-ranges"]).toBe("bytes");
+    expect(response.body).toBe("2345");
+    expect(request).toHaveBeenCalledWith("GET", "/api/projects/p1/workspaces/w1/file/preview?path=clip.mp3", undefined, { range: "bytes=2-5" });
+  });
+
+  it("proxies remote media lifecycle endpoints through the selected machine", async () => {
+    const addResponse = await appTestContext.app.inject({ method: "POST", url: "/api/machines", payload: { name: "Remote", baseUrl: "https://remote.example.test/" } });
+    const remote = addResponse.json<{ id: string }>();
+    const request = vi.fn<MachineClient["request"]>((method, path) => Promise.resolve({
+      statusCode: 200,
+      headers: { "content-type": "application/json" },
+      body: Readable.from([JSON.stringify({ method, path })]),
+    }));
+    appTestContext.remoteClient = fakeRemoteClient({ request });
+
+    const diagnosticsResponse = await appTestContext.app.inject({ method: "GET", url: `/api/machines/${remote.id}/media/storage` });
+    const previewResponse = await appTestContext.app.inject({ method: "POST", url: `/api/machines/${remote.id}/media/gc/preview` });
+    const sweepResponse = await appTestContext.app.inject({ method: "POST", url: `/api/machines/${remote.id}/media/gc/sweep` });
+
+    expect(diagnosticsResponse.json()).toEqual({ method: "GET", path: "/api/media/storage" });
+    expect(previewResponse.json()).toEqual({ method: "POST", path: "/api/media/gc/preview" });
+    expect(sweepResponse.json()).toEqual({ method: "POST", path: "/api/media/gc/sweep" });
+    expect(request).toHaveBeenNthCalledWith(1, "GET", "/api/media/storage", undefined);
+    expect(request).toHaveBeenNthCalledWith(2, "POST", "/api/media/gc/preview", undefined);
+    expect(request).toHaveBeenNthCalledWith(3, "POST", "/api/media/gc/sweep", undefined);
+  });
+
+  it("proxies remote CAS GET and HEAD ranges with exact private response metadata", async () => {
+    const addResponse = await appTestContext.app.inject({ method: "POST", url: "/api/machines", payload: { name: "Remote", baseUrl: "https://remote.example.test/" } });
+    const remote = addResponse.json<{ id: string }>();
+    const digest = "a".repeat(64);
+    const request = vi.fn<MachineClient["request"]>((method) => Promise.resolve({
+      statusCode: 206,
+      headers: {
+        "content-type": "audio/mpeg",
+        "content-length": "4",
+        "content-range": "bytes 2-5/10",
+        "accept-ranges": "bytes",
+        "cache-control": "private, max-age=31536000, immutable",
+        etag: `"sha256-${digest}"`,
+        "content-security-policy": "sandbox; default-src 'none'; media-src 'self'",
+        "x-content-type-options": "nosniff",
+        "set-cookie": "session=secret",
+      },
+      ...(method === "HEAD" ? {} : { body: Readable.from(["2345"]) }),
+    }));
+    appTestContext.remoteClient = fakeRemoteClient({ request });
+    const url = `/api/machines/${remote.id}/media/blobs/${digest}`;
+
+    const getResponse = await appTestContext.app.inject({ method: "GET", url, headers: { range: "bytes=2-5" } });
+    const headResponse = await appTestContext.app.inject({ method: "HEAD", url, headers: { range: "bytes=2-5" } });
+
+    expect(getResponse.statusCode).toBe(206);
+    expect(getResponse.body).toBe("2345");
+    expect(getResponse.headers).toMatchObject({
+      "content-length": "4",
+      "content-range": "bytes 2-5/10",
+      "accept-ranges": "bytes",
+      "cache-control": "private, max-age=31536000, immutable",
+      etag: `"sha256-${digest}"`,
+      "x-content-type-options": "nosniff",
+    });
+    expect(getResponse.headers["set-cookie"]).toBeUndefined();
+    expect(headResponse.statusCode).toBe(206);
+    expect(headResponse.body).toBe("");
+    expect(headResponse.headers["content-range"]).toBe("bytes 2-5/10");
+    expect(headResponse.headers["content-length"]).toBe("4");
+    expect(request).toHaveBeenNthCalledWith(1, "GET", `/api/media/blobs/${digest}`, undefined, { acceptEncoding: "identity", range: "bytes=2-5" });
+    expect(request).toHaveBeenNthCalledWith(2, "HEAD", `/api/media/blobs/${digest}`, undefined, { acceptEncoding: "identity", range: "bytes=2-5" });
+  });
+
   it("proxies remote workspace file writes as raw request bodies", async () => {
     const addResponse = await appTestContext.app.inject({ method: "POST", url: "/api/machines", payload: { name: "Remote", baseUrl: "https://remote.example.test/" } });
     const remote = addResponse.json<{ id: string }>();

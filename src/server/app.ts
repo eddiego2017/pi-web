@@ -34,6 +34,9 @@ import { MachineService } from "./machines/machineService.js";
 import { registerMachineRoutes } from "./machines/machineRoutes.js";
 import { registerMachineProxyRoutes } from "./machines/machineProxyRoutes.js";
 import { registerPluginBackendProxyRoutes } from "./plugins/pluginBackendProxyRoutes.js";
+import { effectivePiWebConfig } from "../config.js";
+import { createConfiguredMediaStore } from "./media/configuredMediaStore.js";
+import { registerMediaRoutes, type LocalMediaResolver } from "./media/mediaRoutes.js";
 import { proxyMachinePluginAsset, registerMachinePluginProxyRoutes } from "./machines/machinePluginProxyRoutes.js";
 import type { Project, WorkspaceEffectiveConfig, WorkspaceProviderResolution } from "./types.js";
 
@@ -47,6 +50,7 @@ export interface AppDependencies {
   piPackages?: PiPackageService;
   piWebStatusCache?: PiWebStatusCache;
   config?: PiWebConfigService;
+  mediaStore?: LocalMediaResolver;
   clientDist?: string | false;
   logger?: FastifyServerOptions["logger"];
   /** Maximum accepted HTTP request body size in bytes. */
@@ -178,6 +182,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     recoveryProvider: () => loadServerPluginRecoveryConfig(),
   });
   const piPackages = deps.piPackages ?? createActiveProfilePiPackageService(agentProfileProvider);
+  const mediaStore = deps.mediaStore ?? createConfiguredMediaStore(effectivePiWebConfig().config);
   const piWebStatusCache = deps.piWebStatusCache ?? createPiWebStatusCache(
     async ({ force }) => {
       const activeAgentProfile = await agentProfileProvider.getActiveAgentProfile();
@@ -223,6 +228,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   const invalidatingConfigService = invalidatePiWebStatusOnWrite(configService, piWebStatusCache);
   registerConfigRoutes(app, invalidatingConfigService);
   registerLocalMachineConfigRoutes(app, invalidatingConfigService);
+  registerMediaRoutes(app, mediaStore);
+  registerMediaRoutes(app, mediaStore, "/api/machines/local");
 
   registerMachineRoutes(app, machines);
   registerMachinePluginProxyRoutes(app, machines);

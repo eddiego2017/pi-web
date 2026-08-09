@@ -1,4 +1,4 @@
-import { appendText, appendThinking, askUserRecordFromToolDetails, normalizeMessage, normalizeMessages, previewFromDetails, summarizeArgs, textMessage } from "./chatMessages";
+import { appendText, appendThinking, askUserRecordFromToolDetails, chatMediaLineFromToolResult, coalesceAssistantMediaTurns, normalizeMessage, normalizeMessages, previewFromDetails, summarizeArgs, textMessage } from "./chatMessages";
 import type { ChatLine, ToolExecutionPart } from "./components/shared";
 import { appendShellChunk, finalizeShellMessage, shellStartMessage } from "./shellMessages";
 import type { SessionUiEvent } from "./sessionSocket";
@@ -86,7 +86,8 @@ function applyFinalLine(messages: ChatLine[], displayEnded: ChatLine): ChatLine[
   if (askUserRecord !== undefined) return reconcileFinalAskUserRecord(messages, displayEnded, askUserRecord);
   const last = messages.at(-1);
   if (last?.role !== displayEnded.role) return [...messages, displayEnded];
-  if (displayEnded.role === "assistant" || sameMessageText(last, displayEnded)) return [...messages.slice(0, -1), displayEnded];
+  if (displayEnded.role === "assistant") return [...messages.slice(0, -1), finalizedAssistantLine(last, displayEnded)];
+  if (sameMessageText(last, displayEnded)) return [...messages.slice(0, -1), displayEnded];
   return [...messages, displayEnded];
 }
 
@@ -101,6 +102,23 @@ function reconcileFinalAskUserRecord(
     }
   }
   return [...messages, displayEnded];
+}
+
+function finalizedAssistantLine(streamed: ChatLine, finalized: ChatLine): ChatLine {
+  const lastMediaIndex = findLastMediaPartIndex(streamed);
+  if (lastMediaIndex < 0) return finalized;
+  return {
+    ...finalized,
+    parts: [...streamed.parts.slice(0, lastMediaIndex + 1), ...finalized.parts],
+    ...(streamed.mediaToolCallIds === undefined ? {} : { mediaToolCallIds: streamed.mediaToolCallIds }),
+  };
+}
+
+function findLastMediaPartIndex(message: ChatLine): number {
+  for (let index = message.parts.length - 1; index >= 0; index -= 1) {
+    if (message.parts[index]?.type === "media") return index;
+  }
+  return -1;
 }
 
 function withoutToolCalls(message: ChatLine): ChatLine {
@@ -146,6 +164,20 @@ function mergeToolExecutionUpdate(part: ToolExecutionPart, event: Extract<Sessio
 }
 
 function finalizeToolExecution(messages: ChatLine[], result: ToolResultUpdate): ChatLine[] {
+  const finalized = finalizeToolExecutionLine(messages, result);
+  const { toolCallId, toolName, details, isError } = result;
+  const mediaLine = chatMediaLineFromToolResult(toolName, details, isError);
+  if (mediaLine === undefined || hasMediaLineForToolCall(finalized, toolCallId)) return finalized;
+  const withMedia = [...finalized, { ...mediaLine, ...(toolCallId === undefined || toolCallId === "" ? {} : { mediaToolCallIds: [toolCallId] }) }];
+  return coalesceAssistantMediaTurns(withMedia);
+}
+
+function hasMediaLineForToolCall(messages: ChatLine[], toolCallId: string | undefined): boolean {
+  if (toolCallId === undefined || toolCallId === "") return false;
+  return messages.some((line) => line.mediaToolCallIds?.includes(toolCallId) === true);
+}
+
+function finalizeToolExecutionLine(messages: ChatLine[], result: ToolResultUpdate): ChatLine[] {
   const { toolCallId, toolName, text, isError, content, details, presentation } = result;
   const updated = updateToolExecution(messages, toolCallId, (part) => {
     const preview = previewFromDetails(details) ?? part.preview;

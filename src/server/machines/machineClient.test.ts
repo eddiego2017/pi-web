@@ -71,6 +71,20 @@ describe("RemoteMachineClient", () => {
     expect(new Headers(init.headers).get("accept-encoding")).toBe("gzip, deflate");
   });
 
+  it("forwards HEAD byte ranges without a request body", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(() => Promise.resolve(new Response(null, { status: 206 })));
+    const client = new RemoteMachineClient({ baseUrl: "https://remote.example.test/" }, fetchImpl);
+
+    await client.request("HEAD", `/api/media/blobs/${"a".repeat(64)}`, { ignored: true }, { range: "bytes=2-5" });
+
+    const { init } = onlyFetchCall(fetchImpl);
+    expect(init.method).toBe("HEAD");
+    expect(init.body).toBeUndefined();
+    expect(new Headers(init.headers).get("range")).toBe("bytes=2-5");
+    expect(new Headers(init.headers).get("accept-encoding")).toBe("identity");
+    expect(new Headers(init.headers).get("content-type")).toBeNull();
+  });
+
   it("removes stale representation headers after Fetch decodes a compressed response", async () => {
     const fetchImpl = vi.fn<typeof fetch>(() => Promise.resolve(new Response(JSON.stringify({ ok: true }), {
       status: 200,

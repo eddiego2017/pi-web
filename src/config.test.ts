@@ -26,6 +26,7 @@ describe("PI WEB config persistence", () => {
       plugins: { "workspace-tasks": { enabled: false, settings: { configPath: ".pi-web/tasks.json" } } },
       pathAccess: { allowedPaths: ["/tmp", "~/SDKs"] },
       uploads: { defaultFolder: "manual\\incoming" },
+      media: { store: "local" as const, maxImageBytes: 9_000_000, maxAudioBytes: 45_000_000, orphanGraceDays: 30 },
     };
     const normalizedConfig = {
       ...requestedConfig,
@@ -56,6 +57,28 @@ describe("PI WEB config persistence", () => {
     await writeFile(configPath, `${JSON.stringify({ pathAccess: { allowedPaths: [""] } }, null, 2)}\n`, "utf8");
 
     expect(() => loadPiWebConfig(testOptions())).toThrow("PI WEB config pathAccess.allowedPaths must be an array of non-empty strings");
+  });
+
+  it("accepts canonical selector-free and legacy local media config", async () => {
+    await writeFile(configPath, `${JSON.stringify({ media: { maxImageBytes: 123, maxAudioBytes: 456, orphanGraceDays: 30 } }, null, 2)}\n`, "utf8");
+    expect(loadPiWebConfig(testOptions()).config.media).toEqual({ maxImageBytes: 123, maxAudioBytes: 456, orphanGraceDays: 30 });
+
+    savePiWebConfig({ media: { store: "local", maxAudioBytes: 789 } }, testOptions());
+    expect(loadPiWebConfig(testOptions()).config.media).toEqual({ store: "local", maxAudioBytes: 789 });
+  });
+
+  it("rejects Gist and invalid local media limits", async () => {
+    await writeFile(configPath, `${JSON.stringify({ media: { store: "gist" } }, null, 2)}\n`, "utf8");
+    expect(() => loadPiWebConfig(testOptions())).toThrow('media.store must be omitted or "local"');
+
+    await writeFile(configPath, `${JSON.stringify({ media: { gist: {} } }, null, 2)}\n`, "utf8");
+    expect(() => loadPiWebConfig(testOptions())).toThrow("media.gist is not supported");
+
+    await writeFile(configPath, `${JSON.stringify({ media: { maxAudioBytes: 0 } }, null, 2)}\n`, "utf8");
+    expect(() => loadPiWebConfig(testOptions())).toThrow("media.maxAudioBytes must be a positive integer");
+
+    await writeFile(configPath, `${JSON.stringify({ media: { orphanGraceDays: 1.5 } }, null, 2)}\n`, "utf8");
+    expect(() => loadPiWebConfig(testOptions())).toThrow("media.orphanGraceDays must be a positive integer");
   });
 
   it("persists and reads maxUploadBytes", () => {

@@ -1,5 +1,5 @@
 import type { SessionRef } from "../../../shared/apiTypes";
-import { resolveAppUrl } from "../appUrl";
+import { resolveAppUrl, type AppUrlContext } from "../appUrl";
 
 type SessionLookup = SessionRef | string;
 
@@ -19,6 +19,13 @@ export function messagePath(session: SessionLookup, options?: { limit?: number; 
   if (options?.before !== undefined) params.set("before", String(options.before));
   const query = params.toString();
   return `api/machines/${encodeURIComponent(machineId)}/sessions/${encodeURIComponent(sessionId(session))}/messages${query === "" ? "" : `?${query}`}`;
+}
+
+export function mediaBlobUrl(ref: string, machineId = "local", context?: AppUrlContext): string | undefined {
+  const match = /^sha256:([a-f0-9]{64})$/u.exec(ref);
+  const sha256 = match?.[1];
+  if (sha256 === undefined) return undefined;
+  return resolveAppUrl(`api/machines/${encodeURIComponent(machineId)}/media/blobs/${sha256}`, context);
 }
 
 export function workspaceFileWriteUrl(projectId: string, workspaceId: string, path: string, options?: { createDirs?: boolean; overwrite?: boolean; machineId?: string }): string {

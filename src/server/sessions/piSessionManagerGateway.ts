@@ -62,8 +62,8 @@ export class SessionDirResolver {
 
 export type PiSessionManagerGatewayOptions = SessionDirResolverOptions;
 
-export function createPiSessionManagerGateway(options: PiSessionManagerGatewayOptions): PiSessionManagerGateway {
-  return new SettingsAwarePiSessionManagerGateway(new SessionDirResolver(options));
+export function createPiSessionManagerGateway(options: PiSessionManagerGatewayOptions, resolver = new SessionDirResolver(options)): PiSessionManagerGateway {
+  return new SettingsAwarePiSessionManagerGateway(resolver);
 }
 
 class SettingsAwarePiSessionManagerGateway implements PiSessionManagerGateway {
