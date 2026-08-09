@@ -54,6 +54,8 @@ import type {
   SessionNotificationDismissAllRequest,
   SessionNotificationDismissRequest,
   SessionNotificationInboxSnapshot,
+  SessionSearchResponse,
+  SessionSearchStreamEvent,
   SessionUnreadAcknowledgeRequest,
   SessionUnreadCatalogSnapshot,
   SessionWarning,
@@ -81,6 +83,7 @@ import {
 } from "./sessionNotificationStore.js";
 import { plainTextTheme } from "./plainTextTheme.js";
 import { SessionUnreadStore, type SessionUnreadMutation } from "./sessionUnreadStore.js";
+import { searchSessions, searchSessionsStream, type SessionSearchRequest } from "./sessionSearchService.js";
 
 /**
  * Minimal structured-logging seam, shaped like Fastify's logger so sessiond can
@@ -345,6 +348,8 @@ export interface PiSessionManagerGateway {
    * transcript listing.
    */
   resolveSessionFile(cwd: string, sessionId: string): Promise<ResolvedSessionFile | undefined>;
+  /** Search projection of the same SessionSummaryScanner and memo as listing. */
+  listSearchCandidates?(cwd: string): Promise<Omit<PiSessionListEntry, "allMessagesText">[]>;
   /**
    * Drop any cached listing summary for a session file that was rewritten in
    * place (detach clears the header while keeping the inode): file identity
@@ -839,6 +844,8 @@ export interface PiSessionServiceDependencies {
    * a session is being constructed. Omit to report the startup phase alone.
    */
   catalogRefreshStatus?: CatalogRefreshStatus;
+  /** Provider-authoritative live workspace paths used by all-workspace search. */
+  listSearchWorkspaceCwds?: () => Promise<readonly string[]>;
 }
 
 export class PiSessionService implements SessionRouteService {
@@ -900,6 +907,7 @@ export class PiSessionService implements SessionRouteService {
   /** The parked extension Promise resolvers behind the store's open dialogs. */
   private readonly dialogWaiters = new ExtensionDialogWaiters();
   private readonly catalogRefreshStatus: CatalogRefreshStatus | undefined;
+  private readonly listSearchWorkspaceCwds: (() => Promise<readonly string[]>) | undefined;
   private readonly unreadPublicationRetryInitialMs: number;
   private readonly pendingUnreadMutations: SessionUnreadMutation[] = [];
   private unreadPublication: Promise<void> | undefined;
@@ -923,6 +931,7 @@ export class PiSessionService implements SessionRouteService {
     this.pendingExtensionDialogStore = deps.pendingExtensionDialogStore ?? new PendingExtensionDialogStore();
     this.extensionDialogsTimeoutMs = deps.extensionDialogsTimeoutMs ?? DEFAULT_EXTENSION_DIALOGS_TIMEOUT_MS;
     this.catalogRefreshStatus = deps.catalogRefreshStatus;
+    this.listSearchWorkspaceCwds = deps.listSearchWorkspaceCwds;
     this.unreadPublicationRetryInitialMs = Math.max(
       0,
       deps.unreadPublicationRetryDelayMs ?? DEFAULT_UNREAD_PUBLICATION_RETRY_MS,
@@ -2063,6 +2072,22 @@ export class PiSessionService implements SessionRouteService {
       this.publishActivity(session, "bash failed", "error", message);
       this.publishStatus(session);
     });
+  }
+
+  search(request: SessionSearchRequest): Promise<SessionSearchResponse> {
+    return searchSessions(this.searchSources(), request);
+  }
+
+  searchStream(request: SessionSearchRequest): AsyncGenerator<SessionSearchStreamEvent> {
+    return searchSessionsStream(this.searchSources(), request);
+  }
+
+  private searchSources() {
+    return {
+      listCandidates: (cwd: string) => this.sessionManager.listSearchCandidates?.(cwd) ?? this.sessionManager.list(cwd),
+      ...(this.listSearchWorkspaceCwds === undefined ? {} : { listWorkspaceCwds: this.listSearchWorkspaceCwds }),
+      listArchived: () => this.archiveStore.list(),
+    };
   }
 
   async runCommand(ref: PiSessionRef, text: string): Promise<ClientCommandResult> {

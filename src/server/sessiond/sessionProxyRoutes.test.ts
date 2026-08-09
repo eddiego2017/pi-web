@@ -1,3 +1,4 @@
+import { Readable } from "node:stream";
 import Fastify, { type FastifyInstance } from "fastify";
 import fastifyWebsocket from "@fastify/websocket";
 import { WebSocket, WebSocketServer } from "ws";
@@ -109,6 +110,17 @@ describe("machine-scoped session proxy routes", () => {
     expect(daemon.requests).toEqual([{ method: "DELETE", path: "/sessions/session-1", body: undefined }]);
   });
 
+  it("streams search responses from the session daemon", async () => {
+    daemon.respondWith({ statusCode: 200, headers: { "content-type": "application/x-ndjson" }, body: "{\"type\":\"done\"}\n" });
+
+    const response = await app.inject({ method: "GET", url: "/api/machines/local/sessions/search/stream?q=nginx" });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["content-type"]).toContain("application/x-ndjson");
+    expect(response.body).toBe("{\"type\":\"done\"}\n");
+    expect(daemon.requests).toEqual([{ method: "GET", path: "/sessions/search/stream?q=nginx", body: undefined }]);
+  });
+
   it("returns a 502 response when the daemon request fails", async () => {
     daemon.failWith(new Error("connection refused"));
 
@@ -170,6 +182,11 @@ class FakeSessionDaemon {
     const queuedResponse = this.queuedResponses.shift();
     if (queuedResponse instanceof Error) return Promise.reject(queuedResponse);
     return Promise.resolve(queuedResponse ?? { statusCode: 200, headers: { "content-type": "application/json" }, body: JSON.stringify({ ok: true }) });
+  }
+
+  async requestStream(method: string, path: string, body?: unknown): Promise<{ statusCode: number; headers: Record<string, string>; body: NodeJS.ReadableStream }> {
+    const response = await this.request(method, path, body);
+    return { ...response, body: Readable.from([response.body]) };
   }
 
   connectWebSocket(path: string): WebSocket {

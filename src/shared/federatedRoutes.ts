@@ -69,6 +69,8 @@ export const FEDERATED_HTTP_ROUTES = [
   { method: "POST", path: "/terminal-command-runs/:runId/cancel" },
   { method: "GET", path: "/activity" },
   { method: "GET", path: "/sessions" },
+  { method: "GET", path: "/sessions/search" },
+  { method: "GET", path: "/sessions/search/stream" },
   { method: "POST", path: "/sessions" },
   { method: "GET", path: "/sessions/unread" },
   { method: "GET", path: "/sessions/notifications" },

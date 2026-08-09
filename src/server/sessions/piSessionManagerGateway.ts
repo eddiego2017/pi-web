@@ -79,16 +79,18 @@ class SettingsAwarePiSessionManagerGateway implements PiSessionManagerGateway {
   constructor(private readonly resolver: SessionDirResolver) {}
 
   async list(cwd: string): Promise<PiSessionListEntry[]> {
+    return (await this.listSearchCandidates(cwd)).map((session) => ({ ...session, allMessagesText: "" }));
+  }
+
+  async listSearchCandidates(cwd: string) {
     const resolution = this.resolver.resolve(cwd);
-    // Lightweight streaming summaries instead of the SDK's full-transcript
-    // listing: same fields, but message bodies are never parsed once the first
-    // user message is found. The cross-project cleanup listing (listAll) keeps
-    // the SDK path.
-    const sessions = (await this.summaryScanner.scanSessionSummariesInDir(resolution.sessionDir)).map((session) => ({
+    // Search and listing project the same scanner-backed memo. Search gets a
+    // lightweight shape rather than maintaining a parallel file enumerator.
+    const sessions = (await this.summaryScanner.scanSearchCandidatesInDir(resolution.sessionDir)).map((session) => ({
       ...session,
       cwd: canonicalizeStoredCwd(session.cwd),
     }));
-    return filterSessionsForCwd(sessions, cwd);
+    return sessions.filter((session) => session.cwd !== "" && cwdPathsEqual(session.cwd, cwd));
   }
 
   resolveSessionFile(cwd: string, sessionId: string): Promise<ResolvedSessionFile | undefined> {

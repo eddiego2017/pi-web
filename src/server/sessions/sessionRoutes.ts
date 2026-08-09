@@ -1,12 +1,18 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
-import { ASK_USER_ID_MAX_LENGTH, ASK_USER_OPTION_LIMIT, ASK_USER_OTHER_TEXT_MAX_LENGTH, ASK_USER_QUESTION_LIMIT, EXTENSION_DIALOG_ID_MAX_LENGTH, EXTENSION_DIALOG_INPUT_MAX_LENGTH, SESSION_TREE_CUSTOM_INSTRUCTIONS_MAX_LENGTH, SESSION_UNREAD_CATALOG_ID_MAX_LENGTH, SESSION_UNREAD_CWD_MAX_LENGTH, SESSION_UNREAD_SESSION_ID_MAX_LENGTH, type AskUserAnswer, type AskUserSubmission, type ExtensionDialogAnswerRequest, type ExtensionDialogCancelRequest, type SessionBulkMutationRequest, type SessionBulkMutationRef, type SessionCleanupRequest, type SessionTreeForkRequest, type SessionTreeNavigateRequest, type SessionTreeSummaryChoice, type SessionUnreadAcknowledgeRequest } from "../../shared/apiTypes.js";
+import { ASK_USER_ID_MAX_LENGTH, ASK_USER_OPTION_LIMIT, ASK_USER_OTHER_TEXT_MAX_LENGTH, ASK_USER_QUESTION_LIMIT, EXTENSION_DIALOG_ID_MAX_LENGTH, EXTENSION_DIALOG_INPUT_MAX_LENGTH, SESSION_TREE_CUSTOM_INSTRUCTIONS_MAX_LENGTH, SESSION_UNREAD_CATALOG_ID_MAX_LENGTH, SESSION_UNREAD_CWD_MAX_LENGTH, SESSION_UNREAD_SESSION_ID_MAX_LENGTH, type AskUserAnswer, type AskUserSubmission, type ExtensionDialogAnswerRequest, type ExtensionDialogCancelRequest, type SessionBulkMutationRequest, type SessionBulkMutationRef, type SessionCleanupRequest, type SessionSearchStreamEvent, type SessionTreeForkRequest, type SessionTreeNavigateRequest, type SessionTreeSummaryChoice, type SessionUnreadAcknowledgeRequest } from "../../shared/apiTypes.js";
 import { projectBrowserMessageResponse } from "../browserMessageProjection.js";
 import { normalizeRequestCwd } from "../workingDirectory.js";
 import type { SessionEventHub } from "../realtime/sessionEventHub.js";
 import type { SessionRouteRef, SessionRouteService } from "./sessionService.js";
 import { normalizeSessionCleanupRequest } from "./sessionCleanup.js";
+import type { SessionSearchRequest } from "./sessionSearchService.js";
 
 interface SessionQuery {
+  cwd?: string;
+}
+
+interface SessionSearchQuery {
+  q?: string;
   cwd?: string;
 }
 
@@ -39,6 +45,31 @@ export function registerSessionRoutes(app: FastifyInstance, sessions: SessionRou
     try {
       return await sessions.list(normalizeRequestCwd(request.query.cwd));
     } catch (error) {
+      return reply.code(400).send({ error: errorMessage(error) });
+    }
+  });
+
+  app.get<{ Querystring: SessionSearchQuery }>(`${prefix}/sessions/search`, async (request, reply) => {
+    try {
+      return await sessions.search(searchRequestFromQuery(request.query));
+    } catch (error) {
+      return reply.code(400).send({ error: errorMessage(error) });
+    }
+  });
+
+  app.get<{ Querystring: SessionSearchQuery }>(`${prefix}/sessions/search/stream`, async (request, reply) => {
+    let streamStarted = false;
+    try {
+      const searchRequest = searchRequestFromQuery(request.query);
+      reply.hijack();
+      streamStarted = true;
+      await writeSearchStream(reply, sessions.searchStream(searchRequest));
+      return undefined;
+    } catch (error) {
+      if (streamStarted) {
+        writeSearchStreamError(reply, error);
+        return undefined;
+      }
       return reply.code(400).send({ error: errorMessage(error) });
     }
   });
@@ -461,6 +492,36 @@ export function registerSessionRoutes(app: FastifyInstance, sessions: SessionRou
   app.get(`${prefix}/events`, { websocket: true }, (socket) => {
     eventHub.addGlobal(socket);
   });
+}
+
+function searchRequestFromQuery(query: SessionSearchQuery): SessionSearchRequest {
+  if (query.q === undefined || query.q.trim() === "") throw new Error("q query parameter is required");
+  const cwd = query.cwd;
+  return { query: query.q, ...(cwd === undefined || cwd === "" ? {} : { cwd: normalizeRequestCwd(cwd) }) };
+}
+
+async function writeSearchStream(reply: FastifyReply, events: AsyncIterable<SessionSearchStreamEvent>): Promise<void> {
+  reply.raw.writeHead(200, {
+    "content-type": "application/x-ndjson; charset=utf-8",
+    "cache-control": "no-cache, no-transform",
+    "x-content-type-options": "nosniff",
+  });
+  for await (const event of events) writeSearchStreamEvent(reply, event);
+  endSearchStream(reply);
+}
+
+function writeSearchStreamEvent(reply: FastifyReply, event: SessionSearchStreamEvent): void {
+  if (reply.raw.destroyed || reply.raw.writableEnded) return;
+  reply.raw.write(`${JSON.stringify(event)}\n`);
+}
+
+function writeSearchStreamError(reply: FastifyReply, error: unknown): void {
+  writeSearchStreamEvent(reply, { type: "error", error: errorMessage(error) });
+  endSearchStream(reply);
+}
+
+function endSearchStream(reply: FastifyReply): void {
+  if (!reply.raw.destroyed && !reply.raw.writableEnded) reply.raw.end();
 }
 
 function bulkMutationRefsFromBody(body: SessionBulkMutationRequest | undefined): SessionBulkMutationRef[] {

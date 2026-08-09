@@ -19,6 +19,8 @@ import type {
   SessionNotificationDismissRequest,
   SessionNotificationInboxSnapshot,
   SessionRef,
+  SessionSearchResponse,
+  SessionSearchStreamEvent,
   SessionStatus,
   SessionStreamSnapshot,
   SessionTreeForkRequest,
@@ -970,6 +972,42 @@ describe("session routes", () => {
     }
   });
 
+  it("validates and forwards session search queries", async () => {
+    const routeApp = Fastify({ logger: false });
+    await routeApp.register(fastifyWebsocket);
+    const eventHub = new SessionEventHub();
+    const routeService = new CapturingRouteSessionService();
+    registerSessionRoutes(routeApp, routeService, eventHub);
+
+    try {
+      const requestCwd = resolve("/repo");
+      const missingQuery = await routeApp.inject({ method: "GET", url: "/sessions/search" });
+      const blankQuery = await routeApp.inject({ method: "GET", url: "/sessions/search?q=%20%20" });
+      const scoped = await routeApp.inject({ method: "GET", url: `/sessions/search?q=nginx&cwd=${encodeURIComponent(requestCwd)}` });
+      const stream = await routeApp.inject({ method: "GET", url: `/sessions/search/stream?q=nginx&cwd=${encodeURIComponent(requestCwd)}` });
+      const global = await routeApp.inject({ method: "GET", url: "/sessions/search?q=deploy%20nginx" });
+      const relativeCwd = await routeApp.inject({ method: "GET", url: "/sessions/search?q=nginx&cwd=relative/path" });
+
+      expect(missingQuery.statusCode).toBe(400);
+      expect(blankQuery.statusCode).toBe(400);
+      expect(scoped.statusCode).toBe(200);
+      expect(scoped.json()).toEqual({ results: [], truncated: false });
+      expect(stream.statusCode).toBe(200);
+      expect(stream.headers["content-type"]).toContain("application/x-ndjson");
+      expect(stream.body.trim().split("\n").map(parseJsonLine)).toEqual([{ type: "done", resultsCount: 0, scannedCount: 0, truncated: false }]);
+      expect(global.statusCode).toBe(200);
+      expect(relativeCwd.statusCode).toBe(400);
+      expect(routeService.searchCalls).toEqual([
+        { query: "nginx", cwd: requestCwd },
+        { query: "nginx", cwd: requestCwd },
+        { query: "deploy nginx" },
+      ]);
+    } finally {
+      await routeService.dispose();
+      await routeApp.close();
+    }
+  });
+
   it("forwards a create's optional correlation token alongside the normalized cwd", async () => {
     const routeApp = Fastify({ logger: false });
     await routeApp.register(fastifyWebsocket);
@@ -1046,6 +1084,7 @@ class CapturingRouteSessionService implements SessionRouteService {
   readonly answerDialogCalls: { lookup: SessionRouteRef; dialogId: string; value: ExtensionDialogAnswer }[] = [];
   readonly cancelDialogCalls: { lookup: SessionRouteRef; dialogId: string }[] = [];
   readonly startCalls: { cwd: string; startupToken: string | undefined }[] = [];
+  readonly searchCalls: { query: string; cwd?: string }[] = [];
   askError: Error | undefined;
   dialogError: Error | undefined;
   reloadError: Error | undefined;
@@ -1142,6 +1181,16 @@ class CapturingRouteSessionService implements SessionRouteService {
   start(cwd: string, options?: { startupToken?: string }): Promise<ClientSession> {
     this.startCalls.push({ cwd, startupToken: options?.startupToken });
     return Promise.resolve({ id: "session-1", path: "/tmp/session-1.jsonl", cwd, created: "2026-06-25T00:00:00.000Z", modified: "2026-06-25T00:00:00.000Z", messageCount: 0, firstMessage: "" });
+  }
+
+  search(request: { query: string; cwd?: string }): Promise<SessionSearchResponse> {
+    this.searchCalls.push(request);
+    return Promise.resolve({ results: [], truncated: false });
+  }
+
+  searchStream(request: { query: string; cwd?: string }): AsyncGenerator<SessionSearchStreamEvent> {
+    this.searchCalls.push(request);
+    return routeSearchStream();
   }
 
   dismissWarning(lookup: SessionRouteRef, dismissId: string): Promise<SessionStatus> {
@@ -1260,6 +1309,10 @@ class RejectingSessionManager implements PiSessionManagerGateway {
     return Promise.resolve([]);
   }
 
+  listSearchCandidates() {
+    return Promise.resolve([]);
+  }
+
   create(): never {
     this.calls.create += 1;
     throw new Error("Session manager should not create sessions for invalid prompt payloads");
@@ -1282,6 +1335,15 @@ class RejectingSessionManager implements PiSessionManagerGateway {
     this.calls.open += 1;
     throw new Error("Session manager should not open sessions for invalid prompt payloads");
   }
+}
+
+function parseJsonLine(line: string): unknown {
+  return JSON.parse(line);
+}
+
+async function* routeSearchStream(): AsyncGenerator<SessionSearchStreamEvent> {
+  await Promise.resolve();
+  yield { type: "done", resultsCount: 0, scannedCount: 0, truncated: false };
 }
 
 function notificationSnapshot(ref: SessionRef): SessionNotificationInboxSnapshot {

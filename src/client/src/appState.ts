@@ -68,6 +68,7 @@ export interface AppState {
   themeDialog: { title: string; options: CommandOption[]; selectedValue?: string } | undefined;
   authDialog: AuthDialogState | undefined;
   actionPaletteOpen: boolean;
+  sessionSearchDialogOpen: boolean;
   projectDialogOpen: boolean;
   machineDialogOpen: boolean;
   workspaceTool: QualifiedContributionId;
@@ -174,6 +175,7 @@ export function initialAppState(): AppState {
     themeDialog: undefined,
     authDialog: undefined,
     actionPaletteOpen: false,
+    sessionSearchDialogOpen: false,
     projectDialogOpen: false,
     machineDialogOpen: false,
     workspaceTool: "core:workspace.files",

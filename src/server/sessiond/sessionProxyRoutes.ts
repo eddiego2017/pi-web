@@ -12,6 +12,12 @@ export interface SessionProxyDaemon {
     body?: unknown,
     options?: SessionDaemonRequestOptions,
   ): Promise<{ statusCode: number; headers: Record<string, string>; body: string }>;
+  requestStream(
+    method: string,
+    path: string,
+    body?: unknown,
+    options?: SessionDaemonRequestOptions,
+  ): Promise<{ statusCode: number; headers: Record<string, string>; body: NodeJS.ReadableStream }>;
   connectWebSocket(path: string): WebSocket;
 }
 
@@ -27,6 +33,18 @@ export function registerSessionProxyRoutes(app: FastifyInstance, daemon: Session
       requestFailed(reply, error);
       return undefined;
     }
+  };
+
+  const proxyStream = async (request: { method: string; url: string; body?: unknown }, reply: FastifyReply) => {
+    try {
+      const upstream = await daemon.requestStream(request.method, stripPrefix(request.url, prefix), request.body);
+      reply.hijack();
+      reply.raw.writeHead(upstream.statusCode, streamResponseHeaders(upstream.headers));
+      upstream.body.pipe(reply.raw);
+    } catch (error) {
+      requestFailed(reply, error);
+    }
+    return undefined;
   };
 
   app.get(`${prefix}/sessiond/health`, (_request, reply) => proxy({ method: "GET", url: `${prefix}/health` }, reply));
@@ -47,6 +65,7 @@ export function registerSessionProxyRoutes(app: FastifyInstance, daemon: Session
   app.all(`${prefix}/activity`, (request, reply) => proxy(request, reply));
   app.all(`${prefix}/auth`, (request, reply) => proxy(request, reply));
   app.all(`${prefix}/auth/*`, (request, reply) => proxy(request, reply));
+  app.get(`${prefix}/sessions/search/stream`, (request, reply) => proxyStream(request, reply));
   app.all(`${prefix}/sessions`, (request, reply) => proxy(request, reply));
   app.all(`${prefix}/sessions/*`, (request, reply) => proxy(request, reply));
 }
@@ -65,6 +84,14 @@ function parseJson(text: string): unknown {
 
 function requestFailed(reply: FastifyReply, error: unknown): void {
   reply.code(502).send({ error: `Session daemon unavailable: ${error instanceof Error ? error.message : String(error)}` });
+}
+
+function streamResponseHeaders(headers: Record<string, string>): Record<string, string> {
+  return {
+    "content-type": headers["content-type"] ?? "application/x-ndjson; charset=utf-8",
+    "cache-control": headers["cache-control"] ?? "no-cache, no-transform",
+    "x-content-type-options": headers["x-content-type-options"] ?? "nosniff",
+  };
 }
 
 function bridgeSockets(client: WebSocket, upstream: WebSocket): void {

@@ -1,4 +1,4 @@
-import type { AskUserSubmission, DeleteWorkspaceFileResponse, ExtensionDialogAnswer, FileSuggestion, MoveWorkspaceFileOptions, PiPackageInstallRequest, PiPackageRemoveRequest, PiPackageScope, PiPackageUpdateRequest, PiWebConfigValues, PromptAttachment, RunTerminalCommandInput, SessionBulkMutationRef, SessionCleanupRequest, SessionNotificationDismissThrough, SessionRef, SessionTreeForkRequest, SessionTreeForkResult, SessionTreeNavigateRequest, SessionUnreadAcknowledgeRequest, TerminalCommandRun, TerminalCommandRunFilter, WorkspaceRemovalRequest, WriteWorkspaceFileOptions } from "../../../shared/apiTypes";
+import type { AskUserSubmission, DeleteWorkspaceFileResponse, ExtensionDialogAnswer, FileSuggestion, MoveWorkspaceFileOptions, PiPackageInstallRequest, PiPackageRemoveRequest, PiPackageScope, PiPackageUpdateRequest, PiWebConfigValues, PromptAttachment, RunTerminalCommandInput, SessionBulkMutationRef, SessionCleanupRequest, SessionNotificationDismissThrough, SessionRef, SessionSearchStreamEvent, SessionTreeForkRequest, SessionTreeForkResult, SessionTreeNavigateRequest, SessionUnreadAcknowledgeRequest, TerminalCommandRun, TerminalCommandRunFilter, WorkspaceRemovalRequest, WriteWorkspaceFileOptions } from "../../../shared/apiTypes";
 import { resolveAppUrl } from "../appUrl";
 import { request } from "./http";
 import {
@@ -40,6 +40,8 @@ import {
   parseSessionCleanupPreviewResponse,
   parseSessionInfo,
   parseSessionNotificationInboxSnapshot,
+  parseSessionSearchResponse,
+  parseSessionSearchStreamEvent,
   parseSessionStatus,
   parseSessionUnreadCatalogSnapshot,
   parseSessionStreamSnapshot,
@@ -57,6 +59,67 @@ import {
 import { messagePath } from "./urls";
 
 const machinePrefix = (machineId = "local") => `api/machines/${encodeURIComponent(machineId)}`;
+
+type SessionSearchStreamHandler = (event: SessionSearchStreamEvent) => void;
+
+export interface SessionSearchStreamHandle {
+  promise: Promise<void>;
+  abort(): void;
+}
+
+function sessionSearchParams(query: string, options?: { cwd?: string }): URLSearchParams {
+  const params = new URLSearchParams({ q: query });
+  if (options?.cwd !== undefined && options.cwd !== "") params.set("cwd", options.cwd);
+  return params;
+}
+
+async function streamNdjson<T>(path: string, parse: (value: unknown) => T, onEvent: (event: T) => void, signal: AbortSignal): Promise<void> {
+  const response = await fetch(resolveAppUrl(path), { signal, headers: { accept: "application/x-ndjson" } });
+  if (!response.ok) {
+    const body: unknown = await response.json().catch((): unknown => ({}));
+    throw new Error(streamErrorMessage(body) ?? response.statusText);
+  }
+  if (response.body === null) throw new Error("Streaming response body is unavailable");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    let done = false;
+    while (!done) {
+      const chunk = await reader.read();
+      done = chunk.done;
+      buffer += decoder.decode(chunk.value, { stream: !done });
+      buffer = parseNdjsonBuffer(buffer, parse, onEvent, done);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function parseNdjsonBuffer<T>(buffer: string, parse: (value: unknown) => T, onEvent: (event: T) => void, flush: boolean): string {
+  let lineStart = 0;
+  for (;;) {
+    const newline = buffer.indexOf("\n", lineStart);
+    if (newline === -1) break;
+    parseNdjsonLine(buffer.slice(lineStart, newline), parse, onEvent);
+    lineStart = newline + 1;
+  }
+  const remaining = buffer.slice(lineStart);
+  if (flush && remaining.trim() !== "") {
+    parseNdjsonLine(remaining, parse, onEvent);
+    return "";
+  }
+  return remaining;
+}
+
+function parseNdjsonLine<T>(line: string, parse: (value: unknown) => T, onEvent: (event: T) => void): void {
+  if (line.trim() === "") return;
+  onEvent(parse(JSON.parse(line)));
+}
+
+function streamErrorMessage(value: unknown): string | undefined {
+  return typeof value === "object" && value !== null && "error" in value && typeof value.error === "string" ? value.error : undefined;
+}
 
 function sessionBasePath(session: SessionRef, machineId = "local"): string {
   return `${machinePrefix(machineId)}/sessions/${encodeURIComponent(session.id)}`;
@@ -208,7 +271,15 @@ export const workspacesApi = {
 };
 
 export const sessionsApi = {
-  sessions: (cwd: string, machineId = "local") => request(`${machinePrefix(machineId)}/sessions?cwd=${encodeURIComponent(cwd)}`, arrayOf(parseSessionInfo)),
+  sessions: (cwd: string, machineId = "local", signal?: AbortSignal) => request(`${machinePrefix(machineId)}/sessions?cwd=${encodeURIComponent(cwd)}`, arrayOf(parseSessionInfo), signal === undefined ? undefined : { signal }),
+  searchSessions: (query: string, options?: { cwd?: string }, machineId = "local") => request(`${machinePrefix(machineId)}/sessions/search?${sessionSearchParams(query, options).toString()}`, parseSessionSearchResponse),
+  streamSearchSessions: (query: string, options: { cwd?: string } | undefined, machineId: string, onEvent: SessionSearchStreamHandler): SessionSearchStreamHandle => {
+    const controller = new AbortController();
+    return {
+      promise: streamNdjson(`${machinePrefix(machineId)}/sessions/search/stream?${sessionSearchParams(query, options).toString()}`, parseSessionSearchStreamEvent, onEvent, controller.signal),
+      abort: () => { controller.abort(); },
+    };
+  },
   unreadCatalog: (machineId = "local") => request(`${machinePrefix(machineId)}/sessions/unread`, parseSessionUnreadCatalogSnapshot, { cache: "no-store" }),
   acknowledgeUnread: (session: SessionRef, catalogId: string, throughCompletionOrder: number, machineId = "local") => {
     const body: SessionUnreadAcknowledgeRequest = { cwd: session.cwd, catalogId, throughCompletionOrder };

@@ -146,6 +146,16 @@ export class SessionSummaryScanner {
     return sortedSessionSummaries(summaries);
   }
 
+  /**
+   * Search-candidate view of the same scanner and memo used by server listing.
+   * Keeping this as a projection prevents search from growing a second file
+   * enumerator/cache while still omitting the deliberately empty transcript
+   * aggregate from its contract.
+   */
+  async scanSearchCandidatesInDir(sessionDir: string): Promise<SessionSearchCandidateSummary[]> {
+    return (await this.scanSessionSummariesInDir(sessionDir)).map((summary) => searchCandidateSummary(summary));
+  }
+
   private pruneEntriesRemovedFrom(sessionDir: string, existingFiles: readonly string[]): void {
     const dirPrefix = sessionDir.endsWith(sep) ? sessionDir : sessionDir + sep;
     const existing = new Set(existingFiles);
@@ -191,6 +201,22 @@ export class SessionSummaryScanner {
 }
 
 /** One memoized file: the identity and size it was scanned at, plus its summary state. */
+export type SessionSearchCandidateSummary = Omit<PiSessionListEntry, "allMessagesText">;
+
+function searchCandidateSummary(summary: PiSessionListEntry): SessionSearchCandidateSummary {
+  return {
+    id: summary.id,
+    path: summary.path,
+    cwd: summary.cwd,
+    created: summary.created,
+    modified: summary.modified,
+    messageCount: summary.messageCount,
+    firstMessage: summary.firstMessage,
+    ...(summary.name === undefined ? {} : { name: summary.name }),
+    ...(summary.parentSessionPath === undefined ? {} : { parentSessionPath: summary.parentSessionPath }),
+  };
+}
+
 interface MemoizedSessionSummary {
   dev: number;
   ino: number;

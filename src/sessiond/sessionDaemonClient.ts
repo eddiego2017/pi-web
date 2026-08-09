@@ -1,4 +1,5 @@
 import http from "node:http";
+import { Readable } from "node:stream";
 import { WebSocket } from "ws";
 import { isHostAbsoluteAgentDir, isSafeAgentCommandForHost } from "../config.js";
 import type { ActiveAgentProfileDescriptor } from "../shared/apiTypes.js";
@@ -44,6 +45,12 @@ export class SessionDaemonClient {
     return getSessionDaemonActiveAgentProfile(this);
   }
 
+  async requestStream(method: string, path: string, body?: unknown, options: SessionDaemonRequestOptions = {}): Promise<{ statusCode: number; headers: Record<string, string>; body: NodeJS.ReadableStream }> {
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    if (this.baseUrl !== undefined && this.baseUrl !== "") return this.requestUrlStream(method, path, payload, options.signal);
+    return this.requestSocketStream(method, path, payload, options.signal);
+  }
+
   connectWebSocket(path: string): WebSocket {
     if (this.baseUrl !== undefined && this.baseUrl !== "") {
       const url = new URL(path, this.baseUrl);
@@ -64,6 +71,20 @@ export class SessionDaemonClient {
       statusCode: response.status,
       headers: Object.fromEntries(response.headers.entries()),
       body: await response.text(),
+    };
+  }
+
+  private async requestUrlStream(method: string, path: string, payload?: string, signal?: AbortSignal): Promise<{ statusCode: number; headers: Record<string, string>; body: NodeJS.ReadableStream }> {
+    const init: RequestInit = { method, ...(signal === undefined ? {} : { signal }) };
+    if (payload !== undefined && payload !== "") {
+      init.headers = { "content-type": "application/json" };
+      init.body = payload;
+    }
+    const response = await fetch(new URL(path, this.baseUrl), init);
+    return {
+      statusCode: response.status,
+      headers: Object.fromEntries(response.headers.entries()),
+      body: response.body === null ? Readable.from([]) : readableFromWebResponseBody(response.body),
     };
   }
 
@@ -98,6 +119,42 @@ export class SessionDaemonClient {
       request.end();
     });
   }
+
+  private requestSocketStream(method: string, path: string, payload?: string, signal?: AbortSignal): Promise<{ statusCode: number; headers: Record<string, string>; body: NodeJS.ReadableStream }> {
+    return new Promise((resolve, reject) => {
+      const request = http.request({
+        socketPath: this.socketPath,
+        path,
+        method,
+        ...(signal === undefined ? {} : { signal }),
+        headers: payload !== undefined && payload !== "" ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : undefined,
+      }, (response) => {
+        resolve({
+          statusCode: response.statusCode ?? 500,
+          headers: Object.fromEntries(Object.entries(response.headers).map(([key, value]) => [key, Array.isArray(value) ? value.join(", ") : value ?? ""])),
+          body: response,
+        });
+      });
+      request.on("error", reject);
+      if (payload !== undefined && payload !== "") request.write(payload);
+      request.end();
+    });
+  }
+}
+
+function readableFromWebResponseBody(body: ReadableStream<Uint8Array>): NodeJS.ReadableStream {
+  const reader = body.getReader();
+  return Readable.from((async function* () {
+    try {
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) return;
+        yield chunk.value;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  })());
 }
 
 export async function getSessionDaemonActiveAgentProfile(client: SessionDaemonRequestClient): Promise<SessionDaemonAgentProfileResult> {

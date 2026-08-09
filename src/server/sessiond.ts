@@ -193,6 +193,10 @@ async function createSessionDaemonRuntime() {
       notificationStore,
       unreadStore,
       catalogRefreshStatus: catalogRefresher,
+      listSearchWorkspaceCwds: async () => {
+        const resolutions = await Promise.all((await projects.list()).map((project) => workspaceProviders.resolve(project)));
+        return [...new Set(resolutions.flatMap((resolution) => resolution.workspaces.map((workspace) => workspace.path)))];
+      },
       sessionManager: createPiSessionManagerGateway({
         agentDir: activeAgentProfile.dir,
         env: daemonEnvironment,

@@ -126,6 +126,8 @@ describe("federated route contract", () => {
       ignoreParseFailure(requestPluginBackend({ pluginId: "board-tools", backendRevision: "server-r1", machineId, projectId: "p 1", workspaceId: "w 1" }, "cards.summary", { includeClosed: false })),
       ignoreParseFailure(filesApi.files("README", { kind: "tracked", mode: "file", projectId: "p 1", workspaceId: "w 1", machineId })),
       ignoreParseFailure(sessionsApi.sessions("/repo", machineId)),
+      ignoreParseFailure(sessionsApi.searchSessions("nginx", { cwd: "/repo" }, machineId)),
+      ignoreStreamFailure(sessionsApi.streamSearchSessions("nginx", { cwd: "/repo" }, machineId, () => undefined).promise),
       ignoreParseFailure(sessionsApi.unreadCatalog(machineId)),
       ignoreParseFailure(sessionsApi.acknowledgeUnread(session, "catalog-a", 7, machineId)),
       ignoreParseFailure(sessionsApi.startSession("/repo", machineId)),
@@ -217,6 +219,10 @@ interface ObservedHttpRoute {
 }
 
 async function ignoreParseFailure(promise: Promise<unknown>): Promise<void> {
+  await promise.catch(() => undefined);
+}
+
+async function ignoreStreamFailure(promise: Promise<void>): Promise<void> {
   await promise.catch(() => undefined);
 }
 

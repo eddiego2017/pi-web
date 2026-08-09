@@ -355,14 +355,26 @@ function fakePiPackageService(): PiPackageService {
 }
 
 function fakeSessionDaemon(): SessionProxyDaemon {
+  const capture = (method: string, path: string, body?: unknown) => {
+    const captured = { method, path, ...(body === undefined ? {} : { body }) } satisfies CapturedSessionDaemonRequest;
+    sessionDaemonRequests.push(captured);
+    return captured;
+  };
   return {
     request: (method, path, body) => {
-      const captured = { method, path, ...(body === undefined ? {} : { body }) } satisfies CapturedSessionDaemonRequest;
-      sessionDaemonRequests.push(captured);
+      const captured = capture(method, path, body);
       return Promise.resolve({
         statusCode: 200,
         headers: { "content-type": "application/json" },
         body: JSON.stringify(captured),
+      });
+    },
+    requestStream: (method, path, body) => {
+      const captured = capture(method, path, body);
+      return Promise.resolve({
+        statusCode: 200,
+        headers: { "content-type": "application/x-ndjson" },
+        body: Readable.from([`${JSON.stringify(captured)}\n`]),
       });
     },
     connectWebSocket: () => { throw new Error("WebSocket not configured for test"); },

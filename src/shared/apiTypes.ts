@@ -1179,6 +1179,65 @@ export interface PiWebStatusMessage {
   command?: string;
 }
 
+export interface SessionSearchMatchRange {
+  start: number;
+  end: number;
+}
+
+export interface SessionSearchMatch {
+  entryId: string;
+  role: "user" | "assistant";
+  /** Single-line excerpt around the first matched token. */
+  snippet: string;
+  /** Sorted, non-overlapping highlight ranges within `snippet`. */
+  ranges: SessionSearchMatchRange[];
+  /** False when the matched entry lives on a branch outside the current conversation path. */
+  onCurrentPath: boolean;
+  timestamp?: string;
+}
+
+export interface SessionSearchResult {
+  session: SessionInfo;
+  /** Up to a few example matches; `totalMatches` counts all of them. */
+  matches: SessionSearchMatch[];
+  totalMatches: number;
+  /** Highlight ranges within the displayed title for title-mode search. */
+  titleRanges?: SessionSearchMatchRange[];
+}
+
+export interface SessionSearchResponse {
+  results: SessionSearchResult[];
+  /** True when more sessions matched than the response includes. */
+  truncated: boolean;
+}
+
+export interface SessionSearchStreamResultEvent {
+  type: "result";
+  result: SessionSearchResult;
+  resultsCount: number;
+  scannedCount: number;
+}
+
+export interface SessionSearchStreamProgressEvent {
+  type: "progress";
+  resultsCount: number;
+  scannedCount: number;
+}
+
+export interface SessionSearchStreamDoneEvent {
+  type: "done";
+  resultsCount: number;
+  scannedCount: number;
+  truncated: boolean;
+}
+
+export interface SessionSearchStreamErrorEvent {
+  type: "error";
+  error: string;
+}
+
+export type SessionSearchStreamEvent = SessionSearchStreamResultEvent | SessionSearchStreamProgressEvent | SessionSearchStreamDoneEvent | SessionSearchStreamErrorEvent;
+
 export interface PiWebVersionResponse {
   packageName: string;
   generatedAt: string;

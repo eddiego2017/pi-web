@@ -1,5 +1,5 @@
 import { PI_WEB_PLUGIN_LIFECYCLE_VERSION, ASK_USER_ID_MAX_LENGTH, ASK_USER_OPTION_LIMIT, ASK_USER_OTHER_TEXT_MAX_LENGTH, ASK_USER_QUESTION_LIMIT, ASK_USER_TEXT_MAX_LENGTH, EXTENSION_DIALOG_ID_MAX_LENGTH, EXTENSION_DIALOG_INPUT_MAX_LENGTH, EXTENSION_DIALOG_OPTION_LIMIT, EXTENSION_DIALOG_TEXT_MAX_LENGTH, SESSION_NOTIFICATION_LIMIT, SESSION_NOTIFICATION_MESSAGE_BYTES, SESSION_UNREAD_CATALOG_ID_MAX_LENGTH, SESSION_UNREAD_COMPLETED_AT_MAX_LENGTH, SESSION_UNREAD_CWD_MAX_LENGTH, SESSION_UNREAD_LIMIT, SESSION_UNREAD_SESSION_ID_MAX_LENGTH, type ArchiveSessionsResponse, type AskUserCloseReason, type AskUserCloseResponse, type AskUserOutcome, type AskUserQuestion, type AskUserQuestionOption, type AskUserQuestionRecord, type PendingAskUser, type PendingExtensionDialog, type AuthProviderOption, type AuthProviderStatus, type AuthProvidersResponse, type AuthStatusSource, type AuthType, type CommandOption, type CommandResult, type DeleteWorkspaceFileResponse, type ExtensionDialogAnswer, type ExtensionDialogCloseReason, type ExtensionDialogCloseResponse, type ExtensionDialogKind, type ExtensionDialogOutcome, type FileContentResponse, type FileSuggestion, type FileTreeEntry, type FileTreeResponse, type GlobalSessionEvent, type Machine, type MachineHealth, type MachineKind, type MachineRuntime, type MachineStatus, type MessagePage, type ModelSelectionResponse, type MoveWorkspaceFileResponse, type OAuthFlowState, type PiWebAgentDirEnvSource, type PiWebCapability, type PiWebComponentStatus, type PiWebConfigEnvOverrides, type PiWebConfigResponse, type PiWebConfigValues, type PiWebInstallationInfo, type PiWebPluginConfigMap, type PiWebPluginInfo, type PiWebPluginsResponse, type PiWebPluginScope, type PiWebReleaseStatus, type PiWebRuntimeComponent, type PiWebRuntimeResponse, type PiWebServiceComponent, type PiWebShortcutConfig, type PiWebStatusMessage, type PiWebStatusResponse, type PiWebStatusSeverity, type Project, type QueuedSessionMessage, type SavedPromptAttachment, type SessionBulkArchiveResponse, type SessionBulkDeleteArchivedResponse, type SessionBulkFailure, type SessionCleanupExecuteResponse, type SessionCleanupPreviewResponse, type SessionCleanupProjectSummary, type SessionCleanupThresholds, type SessionCleanupTotals, type SessionInfo, type SessionModel, type SessionNotification, type SessionNotificationClearReason, type SessionNotificationDismissThrough, type SessionNotificationInboxDelta, type SessionNotificationInboxEvent, type SessionNotificationInboxSnapshot, type SessionNotificationSeverity, type SessionNotificationSummary, type SessionStatus, type SessionStreamSnapshot, type SessionUiEvent, type SessionUnreadCatalogSnapshot, type SessionUnreadEvent, type SessionUnreadSummary, type SessionWarning, type SessionWarningSeverity, type SlashCommand, type TerminalCommandRun, type TerminalCommandRunStatus, type TerminalInfo, type TerminalUiEvent, type ThinkingLevelsResponse, type WriteWorkspaceFileResponse, type Workspace, type WorkspaceEffectiveConfig, type WorkspaceActivity, type WorkspaceActivityUiEvent, type WorkspaceActivityResponse } from "../../../shared/apiTypes";
-import type { JsonValue, PiPackageInfo, PiPackageMutationAction, PiPackageMutationResponse, PiPackageScope, PiPackagesResponse, SessionActivity, SessionStartupProgressEvent, SessionTreeForkResult, SessionTreeNavigateResult, SessionTreeNode, SessionTreeNodeKind, SessionTreeSnapshot, WorkspaceProviderDiagnostic, WorkspaceProviderDiagnosticCode, WorkspaceProviderResolution, WorkspaceProviderResolutionStatus, WorkspaceProviderTier } from "../../../shared/apiTypes";
+import type { JsonValue, PiPackageInfo, PiPackageMutationAction, PiPackageMutationResponse, PiPackageScope, PiPackagesResponse, SessionActivity, SessionSearchMatch, SessionSearchMatchRange, SessionSearchResponse, SessionSearchResult, SessionSearchStreamEvent, SessionStartupProgressEvent, SessionTreeForkResult, SessionTreeNavigateResult, SessionTreeNode, SessionTreeNodeKind, SessionTreeSnapshot, WorkspaceProviderDiagnostic, WorkspaceProviderDiagnosticCode, WorkspaceProviderResolution, WorkspaceProviderResolutionStatus, WorkspaceProviderTier } from "../../../shared/apiTypes";
 import { parseActiveAgentProfileDescriptor } from "../../../shared/activeAgentProfile";
 import { parseKnownPiWebCapabilities } from "../../../shared/capabilities";
 import { PI_WEB_PLUGIN_RECOVERY_COMMANDS, pluginDisableRecoveryCommand } from "../../../shared/pluginRecoveryCommands";
@@ -1954,6 +1954,58 @@ function parseCommandOption(value: unknown): CommandOption {
 
 function optionalSession(value: unknown): Pick<Extract<CommandResult, { type: "done" }>, "session"> | object {
   return value === undefined ? {} : { session: parseSessionInfo(value) };
+}
+
+export function parseSessionSearchResponse(value: unknown): SessionSearchResponse {
+  const record = requireRecord(value);
+  return {
+    results: arrayOf(parseSessionSearchResult)(record["results"]),
+    truncated: requireBoolean(record, "truncated"),
+  };
+}
+
+export function parseSessionSearchStreamEvent(value: unknown): SessionSearchStreamEvent {
+  const record = requireRecord(value);
+  const type = requireString(record, "type");
+  if (type === "result") return { type, result: parseSessionSearchResult(record["result"]), resultsCount: requireNonNegativeSafeInteger(record, "resultsCount"), scannedCount: requireNonNegativeSafeInteger(record, "scannedCount") };
+  if (type === "progress") return { type, resultsCount: requireNonNegativeSafeInteger(record, "resultsCount"), scannedCount: requireNonNegativeSafeInteger(record, "scannedCount") };
+  if (type === "done") return { type, resultsCount: requireNonNegativeSafeInteger(record, "resultsCount"), scannedCount: requireNonNegativeSafeInteger(record, "scannedCount"), truncated: requireBoolean(record, "truncated") };
+  if (type === "error") return { type, error: requireString(record, "error") };
+  throw new Error("Invalid session search stream event type");
+}
+
+function parseSessionSearchResult(value: unknown): SessionSearchResult {
+  const record = requireRecord(value);
+  const titleRanges = record["titleRanges"] === undefined ? undefined : arrayOf(parseSessionSearchMatchRange)(record["titleRanges"]);
+  return {
+    session: parseSessionInfo(record["session"]),
+    matches: arrayOf(parseSessionSearchMatch)(record["matches"]),
+    totalMatches: requireNonNegativeSafeInteger(record, "totalMatches"),
+    ...(titleRanges === undefined ? {} : { titleRanges }),
+  };
+}
+
+function parseSessionSearchMatch(value: unknown): SessionSearchMatch {
+  const record = requireRecord(value);
+  const role = record["role"];
+  if (role !== "user" && role !== "assistant") throw new Error("Expected user or assistant role in search match");
+  const timestamp = optionalString(record, "timestamp");
+  return {
+    entryId: requireString(record, "entryId"),
+    role,
+    snippet: requireString(record, "snippet"),
+    ranges: arrayOf(parseSessionSearchMatchRange)(record["ranges"]),
+    onCurrentPath: requireBoolean(record, "onCurrentPath"),
+    ...(timestamp === undefined ? {} : { timestamp }),
+  };
+}
+
+function parseSessionSearchMatchRange(value: unknown): SessionSearchMatchRange {
+  const record = requireRecord(value);
+  const start = requireNonNegativeSafeInteger(record, "start");
+  const end = requireNonNegativeSafeInteger(record, "end");
+  if (end <= start) throw new Error("Expected search match range end after start");
+  return { start, end };
 }
 
 export function parseAccepted(value: unknown): { accepted: true } {

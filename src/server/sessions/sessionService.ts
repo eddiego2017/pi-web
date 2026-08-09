@@ -11,6 +11,8 @@ import type {
   SessionNotificationDismissAllRequest,
   SessionNotificationDismissRequest,
   SessionNotificationInboxSnapshot,
+  SessionSearchResponse,
+  SessionSearchStreamEvent,
   SessionUnreadAcknowledgeRequest,
   SessionUnreadCatalogSnapshot,
 } from "../../shared/apiTypes.js";
@@ -51,6 +53,8 @@ export interface SessionRouteService {
    * echoes it and never interprets it.
    */
   start(cwd: string, options?: { startupToken?: string }): Promise<ClientSession>;
+  search(request: { query: string; cwd?: string }): Promise<SessionSearchResponse>;
+  searchStream(request: { query: string; cwd?: string }): AsyncGenerator<SessionSearchStreamEvent>;
   messages(ref: SessionRouteRef, page?: { before?: number; limit?: number }): Promise<ClientMessagePage>;
   status(ref: SessionRouteRef): Promise<ClientSessionStatus>;
   streamSnapshot(ref: SessionRouteRef): Promise<SessionStreamSnapshot>;

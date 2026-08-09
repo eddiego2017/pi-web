@@ -24,6 +24,7 @@ function daemonCollaborators(patch: Partial<SessionServiceDependencyInput> = {})
     notificationStore: new SessionNotificationStore(),
     unreadStore: new SessionUnreadStore(),
     catalogRefreshStatus: { isRefreshInFlight: () => false },
+    listSearchWorkspaceCwds: () => Promise.resolve([]),
     subsessionsEnabled: false,
     askUserEnabled: true,
     appendSystemPromptSections: [],
@@ -98,6 +99,11 @@ describe("sessiond session service dependency assembly", () => {
 
   it("passes the extension-dialog timeout through to the session service", () => {
     expect(sessionServiceDependencies(daemonCollaborators({ extensionDialogsTimeoutMs: 60_000 })).extensionDialogsTimeoutMs).toBe(60_000);
+  });
+
+  it("passes provider-authoritative workspace discovery through for session search", () => {
+    const listSearchWorkspaceCwds = () => Promise.resolve(["/worktree"]);
+    expect(sessionServiceDependencies(daemonCollaborators({ listSearchWorkspaceCwds })).listSearchWorkspaceCwds).toBe(listSearchWorkspaceCwds);
   });
 
   it("passes deployment system-prompt sections through to the session service", () => {

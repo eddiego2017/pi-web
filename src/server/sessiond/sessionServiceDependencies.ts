@@ -19,6 +19,8 @@ export interface SessionServiceDependencyInput {
   unreadStore: NonNullable<PiSessionServiceDependencies["unreadStore"]>;
   /** Read-only view of the background refresher; see the assembly below. */
   catalogRefreshStatus: NonNullable<PiSessionServiceDependencies["catalogRefreshStatus"]>;
+  /** Provider-authoritative workspace discovery for all-workspace session search. */
+  listSearchWorkspaceCwds: NonNullable<PiSessionServiceDependencies["listSearchWorkspaceCwds"]>;
   /** Omitted when the operator has not enabled session spawning. */
   spawnTargets?: NonNullable<PiSessionServiceDependencies["spawnTargets"]>;
   /** The operator's subsessions preference, which also requires spawning. */
@@ -60,6 +62,7 @@ export function sessionServiceDependencies(input: SessionServiceDependencyInput)
     // Read-only, so session startup can tell a waiting user that provider
     // model lists are refreshing at the same time.
     catalogRefreshStatus: input.catalogRefreshStatus,
+    listSearchWorkspaceCwds: input.listSearchWorkspaceCwds,
     sessionManager: input.sessionManager,
   };
 }
