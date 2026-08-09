@@ -119,6 +119,7 @@ describe("PiWebApp session unread wiring", () => {
     const selected = session("selected");
     setAppState(app, { ...initialAppState(), sessions: [selected], selectedSession: selected, mainView: "chat" });
     exposeSelectedChat(app);
+    if (!Reflect.set(app, "isRenderedModalOpen", () => Reflect.get(app, "openSessionsDialogOpen") === true)) throw new Error("Could not control the rendered-modal boundary");
     if (!Reflect.set(app, "openSessionsDialogOpen", true)) throw new Error("Could not open the tabs dialog");
 
     handleRealtimeEvent(app, unreadEvent(1, unreadSummary(selected, 1)));
