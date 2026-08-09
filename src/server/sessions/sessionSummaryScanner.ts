@@ -101,8 +101,8 @@ export interface SessionSummaryScannerOptions {
  *
  * The one thing the key cannot detect is an in-place rewrite that keeps the
  * inode and the size, which the stat-only fast path then serves from the
- * memo. The SDK never rewrites session files, but PI WEB's detach does (it
- * clears the header), so callers that rewrite a file in place must call
+ * memo. The SDK never rewrites session files, but PI WEB's message editing and
+ * detach flows do, so callers that rewrite a file in place must call
  * {@link invalidate} for it; {@link clear} remains the escape hatch for
  * unknown external rewrites.
  */

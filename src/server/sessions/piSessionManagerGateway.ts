@@ -97,8 +97,8 @@ class SettingsAwarePiSessionManagerGateway implements PiSessionManagerGateway {
   }
 
   invalidateSessionFile(sessionFile: string): void {
-    // Detach is the only flow that rewrites a session file in place (keeping
-    // the inode), and the summary memo cannot detect such rewrites from
+    // Message editing and detach rewrite a session file in place (keeping the
+    // inode), and the summary memo cannot detect equal-size rewrites from
     // identity + size alone. Drop the entry so the next listing re-reads it.
     this.summaryScanner.invalidate(sessionFile);
   }

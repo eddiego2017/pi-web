@@ -452,8 +452,11 @@ export const chatStyles = css`
   .part + .part { margin-top: 10px; }
   .editable-part { position: relative; padding-right: 30px; }
   .editable-part formatted-text { display: block; }
+  .thinking-summary { display: flex; align-items: center; min-height: 24px; }
+  .thinking-summary.editable-part { padding-right: 30px; }
+  .thinking-part > .edit-shell { margin-top: 8px; }
   .inline-edit-button { position: absolute; top: 0; right: 0; display: inline-grid; place-items: center; width: 24px; height: 24px; border: 1px solid var(--pi-border); border-radius: 6px; background: var(--pi-surface); color: var(--pi-muted); padding: 0; line-height: 1; opacity: 0; }
-  .editable-part:hover .inline-edit-button, .editable-part:focus-within .inline-edit-button { opacity: 1; }
+  .editable-part:hover > .inline-edit-button, .editable-part:focus-within > .inline-edit-button { opacity: 1; }
   .inline-edit-button:hover, .inline-edit-button:focus { color: var(--pi-text); border-color: var(--pi-accent); }
   .edit-shell { display: grid; gap: 8px; }
   .inline-editor { box-sizing: border-box; width: 100%; min-height: 90px; max-height: min(58vh, 720px); resize: vertical; border: 1px solid var(--pi-border); border-radius: 8px; background: var(--pi-bg); color: var(--pi-text); padding: 8px; font: var(--pi-control-font-size, 14px)/1.4 var(--pi-control-font-family, system-ui, sans-serif); field-sizing: content; }

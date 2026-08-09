@@ -352,9 +352,9 @@ export interface PiSessionManagerGateway {
   resolveSessionFile(cwd: string, sessionId: string): Promise<ResolvedSessionFile | undefined>;
   /**
    * Drop any cached listing summary for a session file that was rewritten in
-   * place (detach clears the header while keeping the inode): file identity
-   * and size checks cannot detect such rewrites, so the scanner memo must be
-   * told explicitly.
+   * place (message editing and detach keep the inode): file identity and size
+   * checks cannot detect equal-size rewrites, so the scanner memo must be told
+   * explicitly.
    */
   invalidateSessionFile(sessionFile: string): void;
   create(cwd: string, options?: { parentSession?: string }): PiSessionManager;
@@ -2116,7 +2116,11 @@ export class PiSessionService implements SessionRouteService {
       [{ sessionId, session }],
       "Stop current session activity before editing messages",
       async () => {
-        await editSessionMessageText(session, entryId, partIndex, text);
+        const sessionFile = await editSessionMessageText(session, entryId, partIndex, text);
+        // Editing rewrites the file in place. If the replacement text has the
+        // same encoded size, the summary scanner cannot observe the rewrite
+        // through its inode + size memo key, so invalidate it explicitly.
+        this.sessionManager.invalidateSessionFile(sessionFile);
         await this.closeActive(sessionId, DEFER_RUNTIME_NOTIFICATIONS);
         await this.getActive(ref);
       },
@@ -4220,7 +4224,7 @@ function findPromptForAssistantRegen(session: PiAgentSession, assistantEntryId: 
   throw new Error("Cannot regenerate: no preceding user message found");
 }
 
-async function editSessionMessageText(session: PiAgentSession, entryId: string, partIndex: number | undefined, text: string): Promise<void> {
+async function editSessionMessageText(session: PiAgentSession, entryId: string, partIndex: number | undefined, text: string): Promise<string> {
   const sessionFile = session.sessionFile;
   if (sessionFile === undefined || sessionFile === "") throw new Error("Session is not persisted");
   const content = await readFile(sessionFile, "utf8");
@@ -4243,6 +4247,7 @@ async function editSessionMessageText(session: PiAgentSession, entryId: string, 
   });
   if (editedLine === undefined) throw new Error(`Entry ${entryId} not found`);
   await writeFile(sessionFile, `${nextLines.join("\n")}${hasTrailingNewline ? "\n" : ""}`, "utf8");
+  return sessionFile;
 }
 
 function editUserContent(content: unknown, text: string): unknown {
@@ -4264,16 +4269,29 @@ function editUserContent(content: unknown, text: string): unknown {
 
 function editAssistantContent(content: unknown, partIndex: number | undefined, text: string): unknown {
   if (typeof content === "string") {
-    if (partIndex !== undefined && partIndex !== 0) throw new Error("Text part not found");
+    if (partIndex !== undefined && partIndex !== 0) throw new Error("Editable part not found");
     return text;
   }
-  if (!Array.isArray(content)) throw new Error("Assistant message has no editable text part");
+  if (!Array.isArray(content)) throw new Error("Assistant message has no editable part");
   const parts: unknown[] = content;
-  if (partIndex === undefined || !Number.isInteger(partIndex) || partIndex < 0 || partIndex >= parts.length) throw new Error("partIndex must identify an assistant text part");
+  if (partIndex === undefined || !Number.isInteger(partIndex) || partIndex < 0 || partIndex >= parts.length) throw new Error("partIndex must identify an assistant text or thinking part");
   const part = parts[partIndex];
-  if (!isRecord(part) || part["type"] !== "text") throw new Error("partIndex must identify an assistant text part");
+  if (!isRecord(part)) throw new Error("partIndex must identify an assistant text or thinking part");
+  const type = part["type"];
+  if (type !== "text" && type !== "thinking") throw new Error("partIndex must identify an assistant text or thinking part");
   const next = [...parts];
-  next[partIndex] = { ...part, text };
+  if (type === "thinking") {
+    const editedPart: Record<string, unknown> = { ...part, thinking: text };
+    // Edited content is human-authored, so its provider attestation and any
+    // redaction marker describing the old opaque payload must not survive.
+    delete editedPart["thinkingSignature"];
+    delete editedPart["redacted"];
+    next[partIndex] = editedPart;
+  } else {
+    const editedPart: Record<string, unknown> = { ...part, text };
+    delete editedPart["textSignature"];
+    next[partIndex] = editedPart;
+  }
   return next;
 }
 

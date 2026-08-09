@@ -38,6 +38,7 @@ import "./ToolExecutionView";
 
 const messageTimestampFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
 const notificationTimestampFormatter = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
+type EditableChatPart = Extract<ChatPart, { type: "text" | "thinking" }>;
 
 function renderNotificationDisclosureIcon(collapsed: boolean) {
   return html`
@@ -975,20 +976,25 @@ export class ChatView extends LitElement {
   }
 
   private isEditableMessage(message: ChatLine): boolean {
-    return message.entryId !== undefined && (message.role === "user" || message.role === "assistant") && this.editableTextParts(message).length > 0;
+    return message.entryId !== undefined && (message.role === "user" || message.role === "assistant") && this.editableParts(message).length > 0;
   }
 
   private isRegenerableMessage(message: ChatLine): boolean {
     return this.onRegenerate !== undefined && isLatestAssistantChatLine(message, this.messages);
   }
 
-  private editableTextParts(message: ChatLine): { part: Extract<ChatPart, { type: "text" }>; partIndex: number }[] {
+  private editableParts(message: ChatLine): { part: EditableChatPart; partIndex: number }[] {
     return message.parts.flatMap((part, index) => {
-      if (part.type !== "text") return [];
+      if (part.type !== "text" && (message.role !== "assistant" || part.type !== "thinking")) return [];
       const partIndex = part.partIndex ?? index;
-      const indexedPart: Extract<ChatPart, { type: "text" }> = part.partIndex === undefined ? { ...part, partIndex } : part;
+      const indexedPart: EditableChatPart = part.partIndex === undefined ? { ...part, partIndex } : part;
       return [{ part: indexedPart, partIndex }];
     });
+  }
+
+  private defaultEditablePart(message: ChatLine): EditableChatPart | undefined {
+    const parts = this.editableParts(message);
+    return parts.find(({ part }) => part.type === "text")?.part ?? parts[0]?.part;
   }
 
   private hasActiveWork(): boolean {
@@ -1054,10 +1060,10 @@ export class ChatView extends LitElement {
     });
   }
 
-  private startEdit(message: ChatLine, part: Extract<ChatPart, { type: "text" }> | undefined, event: MouseEvent): void {
+  private startEdit(message: ChatLine, part: EditableChatPart | undefined, event: MouseEvent): void {
     event.stopPropagation();
     if (this.hasActiveWork()) return;
-    const targetPart = part ?? this.editableTextParts(message)[0]?.part;
+    const targetPart = part ?? this.defaultEditablePart(message);
     if (targetPart === undefined) return;
     this.editingKey = this.messageEditKey(message, targetPart.partIndex);
     this.editingText = message.role === "user" && part === undefined ? this.messageCopyText(message) : targetPart.text;
@@ -1068,7 +1074,7 @@ export class ChatView extends LitElement {
     this.editingText = "";
   }
 
-  private async saveEdit(message: ChatLine, part: Extract<ChatPart, { type: "text" }> | undefined): Promise<void> {
+  private async saveEdit(message: ChatLine, part: EditableChatPart | undefined): Promise<void> {
     const entryId = message.entryId;
     if (entryId === undefined || this.onEditMessage === undefined || this.hasActiveWork()) return;
     const partIndex = message.role === "assistant" ? part?.partIndex : undefined;
@@ -1082,7 +1088,7 @@ export class ChatView extends LitElement {
     }
   }
 
-  private onEditKeydown(event: KeyboardEvent, message: ChatLine, part: Extract<ChatPart, { type: "text" }> | undefined): void {
+  private onEditKeydown(event: KeyboardEvent, message: ChatLine, part: EditableChatPart | undefined): void {
     if (event.key === "Escape") {
       event.preventDefault();
       this.cancelEdit();
@@ -1113,7 +1119,7 @@ export class ChatView extends LitElement {
   private renderPart(part: ChatPart, message?: ChatLine, fallbackPartIndex?: number) {
     if (part.type === "text" && message?.role === "bash") return html`<pre class="part shell-output">${part.text}</pre>`;
     if (part.type === "text") return this.renderTextPart(part, message, fallbackPartIndex);
-    if (part.type === "thinking") return html`<details class="part"><summary>thinking</summary><formatted-text .text=${part.text}></formatted-text></details>`;
+    if (part.type === "thinking") return this.renderThinkingPart(part, message, fallbackPartIndex);
     if (part.type === "skillInvocation") return html`
       <details class="part skill-invocation">
         <summary><b>[skill]</b> ${part.name}</summary>
@@ -1150,25 +1156,46 @@ export class ChatView extends LitElement {
   }
 
   private renderTextPart(part: Extract<ChatPart, { type: "text" }>, message: ChatLine | undefined, fallbackPartIndex: number | undefined) {
-    const editorRows = this.editorRowsForText(part.text);
     if (message === undefined) return html`<formatted-text class="part" .text=${part.text}></formatted-text>`;
-    const normalizedPartIndex = part.partIndex ?? fallbackPartIndex;
-    const partWithIndex: Extract<ChatPart, { type: "text" }> = normalizedPartIndex === undefined ? part : { ...part, partIndex: normalizedPartIndex };
+    const partWithIndex = this.withEditablePartIndex(part, fallbackPartIndex);
     const editKey = this.messageEditKey(message, partWithIndex.partIndex);
     if (this.editingKey !== editKey) return html`
-      <div class=${classMap({ part: true, "editable-part": this.isEditableTextPart(message, partWithIndex) })}>
+      <div class=${classMap({ part: true, "editable-part": this.isEditablePart(message, partWithIndex) })}>
         <formatted-text .text=${part.text}></formatted-text>
-        ${message.role === "assistant" && this.isEditableTextPart(message, partWithIndex) ? html`
+        ${message.role === "assistant" && this.isEditablePart(message, partWithIndex) ? html`
           <button type="button" class="inline-edit-button" title="Edit text part" aria-label="Edit assistant text part" ?disabled=${this.hasActiveWork()} @click=${(event: MouseEvent) => { this.startEdit(message, partWithIndex, event); }}>✎</button>
         ` : nothing}
       </div>
     `;
+    return this.renderPartEditor(message, partWithIndex);
+  }
+
+  private renderThinkingPart(part: Extract<ChatPart, { type: "thinking" }>, message: ChatLine | undefined, fallbackPartIndex: number | undefined) {
+    if (message === undefined) return html`<details class="part thinking-part"><summary>thinking</summary><formatted-text .text=${part.text}></formatted-text></details>`;
+    const partWithIndex = this.withEditablePartIndex(part, fallbackPartIndex);
+    const editing = this.editingKey === this.messageEditKey(message, partWithIndex.partIndex);
+    const editable = this.isEditablePart(message, partWithIndex);
+    return html`
+      <details class="part thinking-part" ?open=${editing}>
+        <summary class=${classMap({ "thinking-summary": true, "editable-part": editable })}>
+          <span>thinking</span>
+          ${editable && !editing ? html`
+            <button type="button" class="inline-edit-button" title="Edit thinking part" aria-label="Edit assistant thinking part" ?disabled=${this.hasActiveWork()} @click=${(event: MouseEvent) => { this.startEdit(message, partWithIndex, event); }}>✎</button>
+          ` : nothing}
+        </summary>
+        ${editing ? this.renderPartEditor(message, partWithIndex) : html`<formatted-text .text=${part.text}></formatted-text>`}
+      </details>
+    `;
+  }
+
+  private renderPartEditor(message: ChatLine, part: EditableChatPart) {
+    const editKey = this.messageEditKey(message, part.partIndex);
     const saving = this.savingEditKey === editKey;
     return html`
-      <div class="part edit-shell">
-        <textarea class="inline-editor" rows=${String(editorRows)} .value=${this.editingText} ?disabled=${saving} @input=${(event: InputEvent) => { this.updateEditingText(event); }} @keydown=${(event: KeyboardEvent) => { this.onEditKeydown(event, message, partWithIndex); }}></textarea>
+      <div class="edit-shell">
+        <textarea class="inline-editor" rows=${String(this.editorRowsForText(part.text))} .value=${this.editingText} ?disabled=${saving} @input=${(event: InputEvent) => { this.updateEditingText(event); }} @keydown=${(event: KeyboardEvent) => { this.onEditKeydown(event, message, part); }}></textarea>
         <div class="edit-actions">
-          <button type="button" ?disabled=${saving || this.hasActiveWork()} @click=${() => { void this.saveEdit(message, partWithIndex); }}>Save</button>
+          <button type="button" ?disabled=${saving || this.hasActiveWork()} @click=${() => { void this.saveEdit(message, part); }}>Save</button>
           <button type="button" ?disabled=${saving} @click=${() => { this.cancelEdit(); }}>Cancel</button>
           <small>Esc cancels · Cmd/Ctrl+Enter saves</small>
         </div>
@@ -1176,7 +1203,12 @@ export class ChatView extends LitElement {
     `;
   }
 
-  private isEditableTextPart(message: ChatLine, part: Extract<ChatPart, { type: "text" }>): boolean {
+  private withEditablePartIndex<T extends EditableChatPart>(part: T, fallbackPartIndex: number | undefined): T {
+    const partIndex = part.partIndex ?? fallbackPartIndex;
+    return partIndex === undefined ? part : { ...part, partIndex };
+  }
+
+  private isEditablePart(message: ChatLine, part: EditableChatPart): boolean {
     return this.isEditableMessage(message) && (message.role === "user" || part.partIndex !== undefined);
   }
 
