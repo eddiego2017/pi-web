@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { initialAppState } from "../appState";
 import { SessionController } from "./sessionController";
-import { defaultApi, deferred, EmitSocket, oldSession, runPendingAnimationFrames, status, workspace, type AppState, type MessagePage, type SessionInfo, type SessionStatus, type SessionStreamSnapshot } from "./sessionController.testSupport";
+import { transcriptSnapshotFixture, defaultApi, deferred, EmitSocket, oldSession, runPendingAnimationFrames, status, workspace, type AppState, type MessagePage, type SessionInfo, type SessionStatus, type SessionStreamSnapshot } from "./sessionController.testSupport";
 
 function assistantPartial(text: string): SessionStreamSnapshot["partial"] {
   return { role: "assistant", content: [{ type: "text", text }] };
@@ -13,9 +13,11 @@ describe("SessionController stream seed + watermark reconciliation", () => {
     let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, sessions: [oldSession] };
     const api: typeof defaultApi = {
       ...defaultApi,
-      messages: () => Promise.resolve({ messages: [{ role: "user", content: "question" }], start: 0, total: 1 }),
-      status: () => Promise.resolve({ ...status(oldSession.id), isStreaming: true }),
-      streamSnapshot: () => Promise.resolve({ seq: 4, partial: assistantPartial("streaming answer"), tools: [] }),
+      transcriptSnapshot: () => transcriptSnapshotFixture(
+        { messages: [{ role: "user", content: "question" }], start: 0, total: 1 },
+        { ...status(oldSession.id), isStreaming: true },
+        { seq: 4, tools: [], partial: assistantPartial("streaming answer") },
+      ),
     };
     const controller = new SessionController(
       () => state,
@@ -31,8 +33,6 @@ describe("SessionController stream seed + watermark reconciliation", () => {
       { role: "user", parts: [{ type: "text", text: "question" }] },
       { role: "assistant", parts: [{ type: "text", text: "streaming answer" }] },
     ]);
-    // The seeded partial must never be written to the raw history cache.
-    expect(controller).toBeDefined();
   });
 
   it("drops live events at or below the watermark and applies later events exactly once", async () => {
@@ -40,9 +40,11 @@ describe("SessionController stream seed + watermark reconciliation", () => {
     let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, sessions: [oldSession] };
     const api: typeof defaultApi = {
       ...defaultApi,
-      messages: () => Promise.resolve({ messages: [{ role: "user", content: "question" }], start: 0, total: 1 }),
-      status: () => Promise.resolve({ ...status(oldSession.id), isStreaming: true }),
-      streamSnapshot: () => Promise.resolve({ seq: 4, partial: assistantPartial("seed"), tools: [] }),
+      transcriptSnapshot: () => transcriptSnapshotFixture(
+        { messages: [{ role: "user", content: "question" }], start: 0, total: 1 },
+        { ...status(oldSession.id), isStreaming: true },
+        { seq: 4, tools: [], partial: assistantPartial("seed") },
+      ),
     };
     const controller = new SessionController(
       () => state,
@@ -75,9 +77,7 @@ describe("SessionController stream seed + watermark reconciliation", () => {
     let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, sessions: [oldSession] };
     const api: typeof defaultApi = {
       ...defaultApi,
-      messages: () => page.promise,
-      status: () => statusResult.promise,
-      streamSnapshot: () => snapshot.promise,
+      transcriptSnapshot: () => transcriptSnapshotFixture(page.promise, statusResult.promise, snapshot.promise),
       thinkingLevels: () => Promise.resolve({ levels: [] }),
     };
     const controller = new SessionController(
@@ -95,7 +95,7 @@ describe("SessionController stream seed + watermark reconciliation", () => {
 
     page.resolve({ messages: [{ role: "user", content: "question" }], start: 0, total: 1 });
     statusResult.resolve({ ...status(oldSession.id), isStreaming: true });
-    snapshot.resolve({ seq: 4, partial: assistantPartial("seed"), tools: [] });
+    snapshot.resolve({ seq: 4, tools: [], partial: assistantPartial("seed") });
     await selecting;
     runPendingAnimationFrames();
 
@@ -105,30 +105,24 @@ describe("SessionController stream seed + watermark reconciliation", () => {
     ]);
   });
 
-  it("seeds a running tool's latest output and filters later updates by the same watermark", async () => {
+  it("handles a mid-tool join: null partial, committed tool call in history, live tool.update filtered by seq", async () => {
     const socket = new EmitSocket();
     let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, sessions: [oldSession] };
     const api: typeof defaultApi = {
       ...defaultApi,
-      messages: () => Promise.resolve({
+      transcriptSnapshot: () => transcriptSnapshotFixture({
         messages: [
           { role: "user", content: "run it" },
           { role: "assistant", content: [{ type: "toolCall", id: "tool-1", name: "bash", arguments: { command: "ls" } }] },
         ],
         start: 0,
         total: 2,
-      }),
-      status: () => Promise.resolve({ ...status(oldSession.id), isStreaming: true, isBashRunning: true }),
-      // Mid tool execution the assistant message is committed in history while
-      // transient output is carried by the atomic stream snapshot.
-      streamSnapshot: () => Promise.resolve({
-        seq: 7,
-        partial: null,
-        tools: [
-          { type: "tool.start", toolName: "bash", toolCallId: "tool-1", summary: "ls", args: { command: "ls" } },
-          { type: "tool.update", toolName: "bash", toolCallId: "tool-1", text: "snapshot output" },
-        ],
-      }),
+      }, { ...status(oldSession.id), isStreaming: true, isBashRunning: true },
+      // The committed call and transient output share the transcript watermark.
+      { seq: 7, partial: null, tools: [
+        { type: "tool.start", toolName: "bash", toolCallId: "tool-1", summary: "ls", args: { command: "ls" } },
+        { type: "tool.update", toolName: "bash", toolCallId: "tool-1", text: "snapshot output" },
+      ] }),
     };
     const controller = new SessionController(
       () => state,
@@ -161,11 +155,8 @@ describe("SessionController stream seed + watermark reconciliation", () => {
     let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, sessions: [session] };
     const api: typeof defaultApi = {
       ...defaultApi,
-      messages: () => Promise.resolve({ messages: [{ role: "user", content: "question" }], start: 0, total: 1 }),
-      status: () => Promise.resolve({ ...status(session.id), isStreaming: true }),
-      // No route-level fallback: a failing stream-snapshot fetch rejects the
-      // join refresh like any other join request failure.
-      streamSnapshot: () => Promise.reject(new Error("Not Found")),
+      // No route-level fallback: a failing transcript-snapshot fetch rejects the join.
+      transcriptSnapshot: () => Promise.reject(new Error("Not Found")),
       thinkingLevels: () => Promise.resolve({ levels: [] }),
     };
     const controller = new SessionController(
@@ -180,7 +171,7 @@ describe("SessionController stream seed + watermark reconciliation", () => {
 
     // The failure surfaces instead of being swallowed as "no partial to seed":
     // no history is applied and no watermark is recorded.
-    expect(state.error).toContain("Not Found");
+    expect(Object.values(state.browserErrors).map((error) => error.message).join("\n")).toContain("Not Found");
     expect(state.messages).toEqual([]);
 
     // The failed join still leaves the socket live (selectSession's recovery
@@ -198,9 +189,9 @@ describe("SessionController stream seed + watermark reconciliation", () => {
     let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, sessions: [oldSession] };
     const api: typeof defaultApi = {
       ...defaultApi,
-      messages: () => Promise.resolve({ messages: [{ role: "user", content: "question" }], start: 0, total: 1 }),
-      status: () => Promise.resolve(status(oldSession.id)),
-      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null, tools: [] }),
+      transcriptSnapshot: () => transcriptSnapshotFixture(
+        { messages: [{ role: "user", content: "question" }], start: 0, total: 1 }, status(oldSession.id),
+      ),
     };
     const controller = new SessionController(
       () => state,

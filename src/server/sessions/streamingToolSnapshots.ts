@@ -10,7 +10,7 @@ export class StreamingToolSnapshotStore {
 
   observe(sessionId: string, event: SessionUiEvent): void {
     if (event.type === "tool.start") {
-      this.toolsFor(sessionId).set(event.toolCallId, { start: event });
+      this.toolsFor(sessionId).set(event.toolCallId, { start: structuredClone(event) });
       return;
     }
     if (event.type === "tool.update") {
@@ -23,7 +23,7 @@ export class StreamingToolSnapshotStore {
           toolCallId: event.toolCallId,
           summary: event.toolName,
         },
-        update: event,
+        update: structuredClone(event),
       });
       return;
     }

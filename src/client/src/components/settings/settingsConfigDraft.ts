@@ -1,5 +1,15 @@
 import type { PiWebConfigValues } from "../../api";
 
+export type SettingsConfigValidation =
+  | { kind: "port" }
+  | { kind: "externalPath"; value: string }
+  | { kind: "folderRelative" | "folderTraversal"; field: "upload" | "attachment" };
+
+/** Structured validation provenance; message preserves non-UI callers' English compatibility. */
+export class SettingsConfigValidationError extends Error {
+  constructor(readonly validation: SettingsConfigValidation, message: string) { super(message); }
+}
+
 export interface GatewayServerConfigDraft {
   host: string;
   port: string;
@@ -8,13 +18,10 @@ export interface GatewayServerConfigDraft {
 }
 
 export interface MachineAccessConfigDraft {
+  installationName: string;
   allowedPathsText: string;
   uploadDefaultFolder: string;
-}
-
-export interface AgentProfileConfigDraft {
-  command: string;
-  dir: string;
+  attachmentDefaultFolder: string;
 }
 
 export function emptyGatewayServerConfigDraft(): GatewayServerConfigDraft {
@@ -22,11 +29,7 @@ export function emptyGatewayServerConfigDraft(): GatewayServerConfigDraft {
 }
 
 export function emptyMachineAccessConfigDraft(): MachineAccessConfigDraft {
-  return { allowedPathsText: "", uploadDefaultFolder: "" };
-}
-
-export function emptyAgentProfileConfigDraft(): AgentProfileConfigDraft {
-  return { command: "", dir: "" };
+  return { installationName: "", allowedPathsText: "", uploadDefaultFolder: "", attachmentDefaultFolder: "" };
 }
 
 export function gatewayServerDraftFromConfig(config: PiWebConfigValues): GatewayServerConfigDraft {
@@ -40,33 +43,20 @@ export function gatewayServerDraftFromConfig(config: PiWebConfigValues): Gateway
 
 export function machineAccessDraftFromConfig(config: PiWebConfigValues): MachineAccessConfigDraft {
   return {
+    installationName: config.installationName ?? "",
     allowedPathsText: config.pathAccess?.allowedPaths?.join("\n") ?? "",
     uploadDefaultFolder: config.uploads?.defaultFolder ?? "",
+    attachmentDefaultFolder: config.attachments?.defaultFolder ?? "",
   };
 }
 
-export function agentProfileDraftFromConfig(config: PiWebConfigValues): AgentProfileConfigDraft {
-  return {
-    command: config.agent?.command ?? "",
-    dir: config.agent?.dir ?? "",
-  };
-}
-
-export function agentProfileConfigPatchFromDraft(draft: AgentProfileConfigDraft): PiWebConfigValues {
-  const command = draft.command.trim();
-  const dir = draft.dir.trim();
-  return {
-    agent: {
-      ...(command === "" ? {} : { command }),
-      ...(dir === "" ? {} : { dir }),
-    },
-  };
-}
-
-export function agentProfileDraftMatchesConfig(draft: AgentProfileConfigDraft, config: PiWebConfigValues): boolean {
-  const normalizedDraft = agentProfileConfigPatchFromDraft(draft).agent ?? {};
-  const configured = config.agent ?? {};
-  return normalizedDraft.command === configured.command && normalizedDraft.dir === configured.dir;
+// Refresh untouched fields without replacing edits made against the previous snapshot.
+export function reconcileConfigDraft<T extends object>(draft: T, previous: T, incoming: T): T {
+  const result = { ...incoming };
+  for (const key in draft) {
+    if (draft[key] !== previous[key]) result[key] = draft[key];
+  }
+  return result;
 }
 
 export function gatewayServerConfigFromDraft(draft: GatewayServerConfigDraft, baseConfig: PiWebConfigValues = {}): PiWebConfigValues {
@@ -76,7 +66,7 @@ export function gatewayServerConfigFromDraft(draft: GatewayServerConfigDraft, ba
   if (host !== "") config.host = host;
   if (port !== "") {
     const parsed = Number(port);
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) throw new Error("Port must be an integer from 1 to 65535.");
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) throw new SettingsConfigValidationError({ kind: "port" }, "Port must be an integer from 1 to 65535.");
     config.port = parsed;
   }
   config.allowedHosts = draft.allowedHostsMode === "all" ? true : parseAllowedHostsText(draft.allowedHostsText);
@@ -85,22 +75,32 @@ export function gatewayServerConfigFromDraft(draft: GatewayServerConfigDraft, ba
 
 export function machineAccessConfigPatchFromDraft(draft: MachineAccessConfigDraft): PiWebConfigValues {
   const allowedPaths = parseAllowedPathsText(draft.allowedPathsText);
-  const uploadDefaultFolder = normalizeWorkspaceRelativeFolder(draft.uploadDefaultFolder);
+  const uploadDefaultFolder = normalizeWorkspaceRelativeFolder(draft.uploadDefaultFolder, "upload");
+  const attachmentDefaultFolder = normalizeWorkspaceRelativeFolder(draft.attachmentDefaultFolder, "attachment");
   return {
+    installationName: draft.installationName.trim(),
     pathAccess: { allowedPaths },
     uploads: uploadDefaultFolder === "" ? {} : { defaultFolder: uploadDefaultFolder },
+    attachments: attachmentDefaultFolder === "" ? {} : { defaultFolder: attachmentDefaultFolder },
   };
 }
 
 function preservedGatewayConfigRemainder(baseConfig: PiWebConfigValues): PiWebConfigValues {
   return {
+    ...(baseConfig.installationName === undefined ? {} : { installationName: baseConfig.installationName }),
     ...(baseConfig.shortcuts === undefined ? {} : { shortcuts: baseConfig.shortcuts }),
+    ...(baseConfig.defaultTheme === undefined ? {} : { defaultTheme: baseConfig.defaultTheme }),
+    ...(baseConfig.defaultLocalization === undefined ? {} : { defaultLocalization: baseConfig.defaultLocalization }),
+    ...(baseConfig.defaultStreamingBehavior === undefined ? {} : { defaultStreamingBehavior: baseConfig.defaultStreamingBehavior }),
+    ...(baseConfig.quietMode === undefined ? {} : { quietMode: baseConfig.quietMode }),
     ...(baseConfig.plugins === undefined ? {} : { plugins: baseConfig.plugins }),
     ...(baseConfig.pathAccess === undefined ? {} : { pathAccess: baseConfig.pathAccess }),
     ...(baseConfig.uploads === undefined ? {} : { uploads: baseConfig.uploads }),
+    ...(baseConfig.attachments === undefined ? {} : { attachments: baseConfig.attachments }),
     ...(baseConfig.maxUploadBytes === undefined ? {} : { maxUploadBytes: baseConfig.maxUploadBytes }),
     ...(baseConfig.spawnSessions === undefined ? {} : { spawnSessions: baseConfig.spawnSessions }),
     ...(baseConfig.subsessions === undefined ? {} : { subsessions: baseConfig.subsessions }),
+    ...(baseConfig.sessionMessages === undefined ? {} : { sessionMessages: baseConfig.sessionMessages }),
     ...(baseConfig.askUser === undefined ? {} : { askUser: baseConfig.askUser }),
     ...(baseConfig.agent === undefined ? {} : { agent: baseConfig.agent }),
   };
@@ -113,17 +113,18 @@ function parseAllowedHostsText(value: string): string[] {
 function parseAllowedPathsText(value: string): string[] {
   const paths = value.split("\n").map((path) => path.trim()).filter((path) => path !== "");
   const invalid = paths.find((path) => !isAbsoluteishAllowedPath(path));
-  if (invalid !== undefined) throw new Error(`Allowed external paths must be absolute paths or start with ~: ${invalid}`);
+  if (invalid !== undefined) throw new SettingsConfigValidationError({ kind: "externalPath", value: invalid }, `Allowed external paths must be absolute paths or start with ~: ${invalid}`);
   return paths;
 }
 
-function normalizeWorkspaceRelativeFolder(value: string): string {
+function normalizeWorkspaceRelativeFolder(value: string, field: "upload" | "attachment"): string {
+  const label = field === "upload" ? "Upload default folder" : "Attachment default folder";
   const trimmed = value.trim();
   if (trimmed === "") return "";
-  if (isAbsoluteLike(trimmed)) throw new Error("Upload default folder must be workspace-relative.");
+  if (isAbsoluteLike(trimmed)) throw new SettingsConfigValidationError({ kind: "folderRelative", field }, `${label} must be workspace-relative.`);
   const parts = trimmed.split(/[\\/]+/u).filter((part) => part !== "" && part !== ".");
   if (parts.length === 0) return "";
-  if (parts.some((part) => part === "..")) throw new Error("Upload default folder must not contain path traversal.");
+  if (parts.some((part) => part === "..")) throw new SettingsConfigValidationError({ kind: "folderTraversal", field }, `${label} must not contain path traversal.`);
   return parts.join("/");
 }
 
