@@ -12,6 +12,7 @@ import type {
   WorkspaceProviderTier,
 } from "../../shared/apiTypes.js";
 import { isPiWebPluginId } from "../../shared/pluginIds.js";
+import type { TerminalPluginMode } from "../../shared/requiredTerminalPlugin.js";
 import type { SessionDaemonRequestClient } from "../../sessiond/sessionDaemonClient.js";
 import type {
   ServerPluginHealthInspection,
@@ -27,7 +28,6 @@ import {
   WORKSPACE_PROVIDER_RUNTIME_PROTOCOL_VERSION,
   type WorkspaceCatalog,
   type WorkspaceProviderRuntimeSnapshot,
-  withBrowserV1WorkspaceCompatibility,
 } from "./workspaceCatalog.js";
 
 const WORKSPACE_CATALOG_PATH = "/workspace-catalog";
@@ -53,7 +53,7 @@ export class SessionDaemonWorkspaceCatalog implements WorkspaceCatalog {
     if (workspace.projectId !== projectId || workspace.id !== workspaceId) {
       throw protocolError("workspace resolution response did not match the requested project and workspace");
     }
-    return withBrowserV1WorkspaceCompatibility(workspace);
+    return workspace;
   }
 
   async providerRuntime(): Promise<WorkspaceProviderRuntimeSnapshot> {
@@ -106,8 +106,7 @@ function parseWorkspaceProviderResolution(value: unknown, expectedProjectId: str
     throw protocolError("folder workspace resolution must not identify a provider owner");
   }
 
-  const workspaces = parseWorkspaceList(value["workspaces"], projectId)
-    .map(withBrowserV1WorkspaceCompatibility);
+  const workspaces = parseWorkspaceList(value["workspaces"], projectId);
   const diagnostics = parseArray(
     value["diagnostics"],
     "workspace provider diagnostics",
@@ -187,19 +186,17 @@ function parseWorkspace(value: unknown, label: string): WorkspaceListing {
   if (!isRecord(value)) throw protocolError(`${label} must be an object`);
   const path = requireString(value, "path", label);
   if (!isAbsolute(path)) throw protocolError(`${label} path must be absolute`);
-  const branch = optionalString(value, "branch", label);
   const provider = value["provider"] === undefined ? undefined : parseProvider(value["provider"], label);
   const removal = value["removal"] === undefined ? undefined : parseRemoval(value["removal"], label);
-  return {
+  return Object.freeze({
     id: requireString(value, "id", label),
     projectId: requireString(value, "projectId", label),
     path,
     label: requireString(value, "label", label),
-    ...(branch === undefined ? {} : { branch }),
     isMain: requireBoolean(value, "isMain", label),
     ...(provider === undefined ? {} : { provider }),
     ...(removal === undefined ? {} : { removal }),
-  };
+  });
 }
 
 function parseProvider(value: unknown, workspaceLabel: string): NonNullable<WorkspaceListing["provider"]> {
@@ -208,24 +205,23 @@ function parseProvider(value: unknown, workspaceLabel: string): NonNullable<Work
   const capabilities = value["capabilities"];
   if (!isRecord(capabilities)) throw protocolError(`${label} capabilities must be an object`);
   const metadata = value["metadata"] === undefined ? undefined : parseJsonObject(value["metadata"], `${label} metadata`);
-  return {
+  return Object.freeze({
     pluginId: requirePluginId(value, "pluginId", label),
-    capabilities: {
-      request: requireBoolean(capabilities, "request", `${label} capabilities`),
+    capabilities: Object.freeze({
       remove: requireBoolean(capabilities, "remove", `${label} capabilities`),
-    },
+    }),
     ...(metadata === undefined ? {} : { metadata }),
-  };
+  });
 }
 
 function parseRemoval(value: unknown, workspaceLabel: string): NonNullable<WorkspaceListing["removal"]> {
   const label = `${workspaceLabel} removal`;
   if (!isRecord(value)) throw protocolError(`${label} must be an object`);
-  return {
+  return Object.freeze({
     actionLabel: requireString(value, "actionLabel", label),
     confirmation: requireString(value, "confirmation", label),
     precondition: requireString(value, "precondition", label),
-  };
+  });
 }
 
 function parseProviderRuntimeSnapshot(value: unknown): WorkspaceProviderRuntimeSnapshot {
@@ -233,12 +229,17 @@ function parseProviderRuntimeSnapshot(value: unknown): WorkspaceProviderRuntimeS
   if (value["protocolVersion"] !== WORKSPACE_PROVIDER_RUNTIME_PROTOCOL_VERSION) {
     throw protocolError("provider runtime protocol is unsupported; restart or upgrade the session daemon");
   }
+  const terminalMode = parseTerminalMode(value["terminalMode"]);
   const safeStart = parseSafeStart(value["safeStart"]);
+  if ((safeStart === "none") !== (terminalMode === "recovery-disabled")) {
+    throw protocolError("provider runtime terminalMode does not match safeStart");
+  }
   const records = parseArray(value["records"], "provider runtime records", parseRuntimeRecord);
   const health = parseArray(value["health"], "provider runtime health", parseHealthInspection);
   const diagnostics = parseArray(value["diagnostics"], "provider runtime diagnostics", parseCatalogDiagnostic);
   return Object.freeze({
     protocolVersion: WORKSPACE_PROVIDER_RUNTIME_PROTOCOL_VERSION,
+    terminalMode,
     ...(safeStart === undefined ? {} : { safeStart }),
     records: Object.freeze(records),
     health: Object.freeze(health),
@@ -260,6 +261,9 @@ function parseRuntimeRecord(value: unknown, index: number): ServerPluginRuntimeR
   const name = optionalString(value, "name", label);
   const message = optionalString(value, "message", label);
   const browserRevision = optionalString(value, "browserRevision", label);
+  const pairedRequestVersion = parsePairedCapabilityVersion(value["pairedRequestVersion"], label, "request");
+  const pairedChannelVersion = parsePairedCapabilityVersion(value["pairedChannelVersion"], label, "channel");
+  const pairedResourceVersion = parsePairedCapabilityVersion(value["pairedResourceVersion"], label, "resource");
   return Object.freeze({
     pluginId: requirePluginId(value, "pluginId", label),
     source: requireString(value, "source", label),
@@ -268,11 +272,20 @@ function parseRuntimeRecord(value: unknown, index: number): ServerPluginRuntimeR
     ...(browserRevision === undefined ? {} : { browserRevision }),
     settingsRevision: requireString(value, "settingsRevision", label),
     machineSpecific: requireBoolean(value, "machineSpecific", label),
+    ...(pairedRequestVersion === undefined ? {} : { pairedRequestVersion }),
+    ...(pairedChannelVersion === undefined ? {} : { pairedChannelVersion }),
+    ...(pairedResourceVersion === undefined ? {} : { pairedResourceVersion }),
     state,
     ...(name === undefined ? {} : { name }),
     ...(phase === undefined ? {} : { phase }),
     ...(message === undefined ? {} : { message }),
   });
+}
+
+function parsePairedCapabilityVersion(value: unknown, label: string, capability: "request" | "channel" | "resource"): 1 | undefined {
+  if (value === undefined) return undefined;
+  if (value !== 1) throw protocolError(`${label} paired ${capability} version is invalid`);
+  return value;
 }
 
 function parseCatalogDiagnostic(value: unknown, index: number): PiWebPluginCatalogDiagnostic {
@@ -317,6 +330,11 @@ function parseHealth(value: unknown, inspectionLabel: string): ServerPluginHealt
     ...(message === undefined ? {} : { message }),
     ...(details === undefined ? {} : { details }),
   });
+}
+
+function parseTerminalMode(value: unknown): TerminalPluginMode {
+  if (value === "required" || value === "recovery-disabled") return value;
+  throw protocolError("provider runtime terminalMode is invalid");
 }
 
 function parseSafeStart(value: unknown): ServerPluginSafeStart | undefined {
@@ -387,11 +405,11 @@ function isRuntimeState(value: unknown): value is ServerPluginRuntimeState {
 }
 
 function isLifecyclePhase(value: unknown): value is ServerPluginLifecyclePhase {
-  return value === "import" || value === "activate" || value === "validate" || value === "start" || value === "health" || value === "stop";
+  return value === "import" || value === "activate" || value === "validate" || value === "start" || value === "health" || value === "dispose";
 }
 
 function isCatalogDiagnosticCode(value: unknown): value is PiWebPluginCatalogDiagnosticCode {
-  return value === "invalid-package" || value === "duplicate-id";
+  return value === "invalid-package" || value === "reserved-id" || value === "duplicate-id" || value === "required-plugin-config";
 }
 
 function encodedId(value: string, label: string): string {

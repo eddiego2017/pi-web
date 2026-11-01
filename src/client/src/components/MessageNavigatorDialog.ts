@@ -1,36 +1,59 @@
 import { LitElement, css, html, type PropertyValues } from "lit";
+import { LocalizationController, localization } from "../localization/browser";
+import { stylesheetIntegrationCapability } from "../plugins/styles";
+import { uiDialogStyles, uiSelectionStyles } from "./ui/dialogStyles";
+import type { ModalSurface } from "./ModalSurface";
+import { messageNavigatorMessages as messages } from "../messageNavigatorMessages";
 import { customElement, property, state } from "lit/decorators.js";
-import { MESSAGE_NAVIGATOR_PAGE_SIZE, messageNavigatorPageCount, messageNavigatorPageForPosition, messageNavigatorPageItems, type MessageNavigationEntry } from "../messageNavigator";
+import { MESSAGE_NAVIGATOR_PAGE_SIZE, messageNavigatorPageCount, messageNavigatorPageForPosition, messageNavigatorPageItems, resolveMessageNavigationEntry, type MessageNavigationEntry } from "../messageNavigator";
 import "./ModalSurface";
 import { scrollWhenSelected } from "./scrollWhenSelected";
 
 @customElement("message-navigator-dialog")
 export class MessageNavigatorDialog extends LitElement {
+  constructor() {
+    super();
+    stylesheetIntegrationCapability.createController(this);
+    new LocalizationController(this, localization);
+  }
+
   @property({ attribute: false }) entries: MessageNavigationEntry[] = [];
   @property({ attribute: false }) currentEntry?: MessageNavigationEntry;
   @property({ attribute: false }) onPick?: (entry: MessageNavigationEntry) => void;
   @property({ attribute: false }) onClose?: () => void;
   @property({ type: Boolean }) loading = false;
+  @property({ type: Boolean }) incomplete = false;
+  @property({ attribute: false }) onRetry?: () => void;
   @state() private page = 1;
   @state() private selectedIndex = 0;
+  private previousEntries: readonly MessageNavigationEntry[] = [];
 
   protected override willUpdate(changed: PropertyValues<this>): void {
     if (!changed.has("entries") && !changed.has("currentEntry")) return;
-    const currentPosition = this.entries.findIndex((entry) => this.isCurrent(entry));
+    const selected = changed.has("entries") ? this.previousEntries[this.selectedIndex] : undefined;
+    this.previousEntries = this.entries;
+    const current = resolveMessageNavigationEntry(this.entries, selected ?? this.currentEntry);
+    const currentPosition = this.entries.findIndex((entry) => entry === current);
     this.selectedIndex = currentPosition >= 0 ? currentPosition : Math.max(0, this.entries.length - 1);
     this.page = messageNavigatorPageForPosition(this.selectedIndex + 1);
+  }
+
+  protected override updated(changed: PropertyValues<this>): void {
+    if (changed.has("loading") && !this.loading) {
+      this.renderRoot.querySelector<ModalSurface>("modal-surface")?.focusDialog();
+    }
   }
 
   override render() {
     if (this.loading) return html`
       <modal-surface
-        .label=${"Loading message navigator"}
+        .label=${messages.t("loadingTitle")}
         .initialFocus=${"button"}
         .onClose=${() => { this.onClose?.(); }}
       >
         <div class="loading-content">
-          <strong role="status">Loading message index…</strong>
-          <button type="button" @click=${() => { this.onClose?.(); }}>Close</button>
+          <strong role="status">${messages.t("loading")}</strong>
+          <button class="ui-button ui-button--compact" type="button" @click=${() => { this.onClose?.(); }}>${messages.t("close")}</button>
         </div>
       </modal-surface>
     `;
@@ -41,29 +64,30 @@ export class MessageNavigatorDialog extends LitElement {
     const to = pageEntries.at(-1)?.position ?? 0;
     return html`
       <modal-surface
-        .label=${"Jump to message"}
+        .label=${messages.t("title")}
         .initialFocus=${".message-list"}
         .onClose=${() => { this.onClose?.(); }}
       >
-          <header>
+          <header class="ui-dialog-header">
             <div>
-              <h1 id="message-navigator-title">Jump to message</h1>
-              <p>${this.entries.length} messages <span aria-hidden="true">/</span> Page ${this.page} of ${pageCount}</p>
+              <h1 class="ui-dialog-title" id="message-navigator-title">${messages.t("title")}</h1>
+              <p>${messages.t("overview", { count: this.entries.length, page: this.page, pages: pageCount })}</p>
             </div>
-            <button class="close" type="button" title="Close message navigator" aria-label="Close message navigator" @click=${() => { this.onClose?.(); }}>×</button>
+            <button class="close ui-button ui-button--icon" type="button" title=${messages.t("close")} aria-label=${messages.t("close")} @click=${() => { this.onClose?.(); }}>×</button>
           </header>
-          <div class="column-head" aria-hidden="true"><span>Role</span><span>#</span><span>Preview</span><span>State</span></div>
-          <div class="message-list" tabindex="0" aria-label="Messages" @keydown=${(event: KeyboardEvent) => { this.handleKeyDown(event); }}>
+          ${this.incomplete ? html`<div class="load-error" role="status">${messages.t("incomplete")} <button class="ui-button ui-button--compact" type="button" @click=${() => { this.onRetry?.(); }}>${messages.t("retry")}</button></div>` : null}
+          <div class="column-head" aria-hidden="true"><span>${messages.t("role")}</span><span>#</span><span>${messages.t("preview")}</span><span>${messages.t("state")}</span></div>
+          <div class="message-list ui-selection-list" tabindex="0" aria-label=${messages.t("list")} @keydown=${(event: KeyboardEvent) => { this.handleKeyDown(event); }}>
             ${pageEntries.map((entry) => this.renderEntry(entry))}
           </div>
-          <footer>
-            <span>Showing ${from}–${to} of ${this.entries.length}</span>
-            <nav aria-label="Message pages">
-              <button type="button" aria-label="Previous page" ?disabled=${this.page === 1} @click=${() => { this.setPage(this.page - 1); }}>‹</button>
+          <footer class="ui-dialog-footer">
+            <span>${messages.t("range", { from, to, count: this.entries.length })}</span>
+            <nav aria-label=${messages.t("pages")}>
+              <button class="ui-button ui-button--compact" type="button" aria-label=${messages.t("previousPage")} ?disabled=${this.page === 1} @click=${() => { this.setPage(this.page - 1); }}>‹</button>
               ${messageNavigatorPageItems(this.page, pageCount).map((item) => item === "gap"
                 ? html`<span class="gap" aria-hidden="true">…</span>`
-                : html`<button type="button" class=${item === this.page ? "current-page" : ""} aria-label=${`Page ${String(item)}`} aria-current=${item === this.page ? "page" : "false"} @click=${() => { this.setPage(item); }}>${item}</button>`)}
-              <button type="button" aria-label="Next page" ?disabled=${this.page === pageCount} @click=${() => { this.setPage(this.page + 1); }}>›</button>
+                : html`<button type="button" class=${item === this.page ? "ui-button ui-button--compact current-page" : "ui-button ui-button--compact"} aria-label=${messages.t("page", { page: item })} aria-current=${item === this.page ? "page" : "false"} @click=${() => { this.setPage(item); }}>${item}</button>`)}
+              <button class="ui-button ui-button--compact" type="button" aria-label=${messages.t("nextPage")} ?disabled=${this.page === pageCount} @click=${() => { this.setPage(this.page + 1); }}>›</button>
             </nav>
           </footer>
       </modal-surface>
@@ -73,27 +97,27 @@ export class MessageNavigatorDialog extends LitElement {
   private renderEntry(entry: MessageNavigationEntry) {
     const current = this.isCurrent(entry);
     const selectedEntry = this.entries[this.selectedIndex];
-    const selected = selectedEntry?.index === entry.index && selectedEntry.projection === entry.projection;
+    const selected = selectedEntry?.key === entry.key;
     return html`
       <button
         type="button"
-        class=${current ? "message-row current" : selected ? "message-row selected" : "message-row"}
-        aria-label=${`${entry.role === "assistant" ? "Agent" : "You"} message ${String(entry.position)}${current ? ", current" : ""}: ${entry.preview}`}
+        class=${`message-row ui-button ui-selection-option${current ? " current" : selected ? " selected" : ""}`}
+        aria-label=${messages.t("row", { role: entry.role, position: entry.position, current: current ? "yes" : "no", preview: entry.preview })}
         aria-current=${current ? "true" : "false"}
-        ${scrollWhenSelected(selected, `${String(entry.index)}:${String(entry.projection)}`)}
+        ${scrollWhenSelected(selected, entry.key)}
         @mouseenter=${() => { this.selectedIndex = this.entries.indexOf(entry); }}
         @click=${() => { this.onPick?.(entry); }}
       >
-        <strong>${entry.role === "assistant" ? "Agent" : "You"}</strong>
+        <strong>${messages.t("speaker", { role: entry.role })}</strong>
         <span class="number">${entry.position}</span>
         <span class="preview">${entry.preview}</span>
-        <span class="state">${current ? "Current" : ""}</span>
+        <span class="state">${current ? messages.t("current") : ""}</span>
       </button>
     `;
   }
 
   private isCurrent(entry: MessageNavigationEntry): boolean {
-    return entry.index === this.currentEntry?.index && entry.projection === this.currentEntry.projection;
+    return entry.key === this.currentEntry?.key;
   }
 
   private setPage(page: number): void {
@@ -117,15 +141,17 @@ export class MessageNavigatorDialog extends LitElement {
       this.setPage(this.page + (event.key === "PageDown" ? 1 : -1));
       return;
     }
-    if (event.key !== "Enter") return;
+    // Native row buttons already activate on Enter. Preserve the composite-list
+    // shortcut without overriding a keyboard-focused row or activating twice.
+    if (event.key !== "Enter" || event.target !== event.currentTarget) return;
     event.preventDefault();
     const entry = this.entries[this.selectedIndex];
     if (entry !== undefined) this.onPick?.(entry);
   }
 
-  static override styles = css`
-    :host { position: fixed; inset: 0; z-index: 40; color: var(--pi-text); font: 14px system-ui, sans-serif; --modal-surface-backdrop-padding: max(20px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(20px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left)); --modal-surface-width: min(710px, 100%); --modal-surface-max-height: min(780px, 100%); --modal-surface-radius: 14px; }
-    modal-surface { height: 100dvh; }
+  static override styles = [uiDialogStyles, uiSelectionStyles, css`
+    :host { --ui-dialog-width: min(710px, 100%); --ui-dialog-max-height: min(780px, 100%); }
+    .load-error { display: flex; align-items: center; gap: 12px; padding: 12px 20px; }
     header, .column-head, .message-list, footer { flex: none; }
     .message-list { flex: 1 1 auto; }
     .loading-content { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 24px; }
@@ -137,10 +163,6 @@ export class MessageNavigatorDialog extends LitElement {
     p, footer { color: var(--pi-muted); font-size: 12px; }
     p { margin-top: 4px; }
     .close { width: 34px; height: 34px; display: grid; place-items: center; padding: 0; font-size: 22px; }
-    button { border: 1px solid var(--pi-border); border-radius: 8px; background: var(--pi-surface); color: var(--pi-text); font: inherit; cursor: pointer; }
-    button:hover { background: var(--pi-surface-hover); }
-    button:focus-visible { outline: 2px solid var(--pi-accent); outline-offset: 1px; }
-    button:disabled { opacity: .45; cursor: not-allowed; }
     .column-head, .message-row { display: grid; grid-template-columns: 70px 40px minmax(0, 1fr) 70px; align-items: center; column-gap: 14px; }
     .column-head { margin: 0 16px; padding: 12px; border-bottom: 1px solid var(--pi-border-muted); color: var(--pi-muted); font-size: 10px; font-weight: 700; text-transform: uppercase; }
     .column-head span:nth-child(2), .number { text-align: right; }
@@ -170,7 +192,7 @@ export class MessageNavigatorDialog extends LitElement {
       .state { grid-column: 4; grid-row: 1; align-self: start; min-width: 48px; font-size: 8px; }
       footer { padding: 14px 20px max(14px, env(safe-area-inset-bottom)); font-size: 10px; }
       nav { gap: 2px; }
-      nav .gap, nav button[aria-label^="Page"]:not(.current-page) { display: none; }
+      nav .gap, nav button[aria-current]:not(.current-page) { display: none; }
     }
-  `;
+  `];
 }

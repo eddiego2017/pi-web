@@ -25,13 +25,29 @@ describe("ChatTranscriptStore", () => {
 
     expect(new ChatTranscriptStore(cache).cachedView("s1")).toEqual({
       messages: [
-        { role: "user", parts: [{ type: "text", text: "hi" }], history: { index: 0, projection: 0 } },
-        { role: "assistant", parts: [{ type: "text", text: "hello" }], history: { index: 1, projection: 0 } },
+        { role: "user", parts: [{ type: "text", text: "hi" }] },
+        { role: "assistant", parts: [{ type: "text", text: "hello" }] },
       ],
       messagePageStart: 0,
       messagePageEnd: 2,
       messagePageTotal: 2,
     });
+  });
+
+  it("replaces incompatible cached snapshots even when the cache adapter cannot remove entries", () => {
+    const cache = new MemoryChatHistoryCache();
+    cache.write("s1", page(1, 4, [
+      { role: "user", content: "old-a" }, { role: "assistant", content: "old-b" }, { role: "user", content: "old-c" },
+    ]));
+    const store = new ChatTranscriptStore(cache);
+    const current = page(1, 3, [{ role: "user", content: "new-a" }, { role: "assistant", content: "new-b" }]);
+
+    const view = store.mergeSnapshot("s1", current);
+
+    expect(view.messagePageTotal).toBe(3);
+    expect(store.rawHistoryPage("s1")).toEqual(current);
+    expect(cache.read("s1")).toEqual(current);
+    expect(store.historyRevision("s1")).toBe(1);
   });
 
   it("tracks the raw page end separately from normalized display messages", () => {
@@ -49,15 +65,43 @@ describe("ChatTranscriptStore", () => {
     expect(view.messagePageTotal).toBe(3);
   });
 
-  it("rebuilds a committed view without an in-memory streaming partial", () => {
+  it("seeds partial and running-tool state without duplicate calls or persistent stream data", () => {
     const cache = new MemoryChatHistoryCache();
-    cache.write("s1", page(4, 5, [{ role: "user", content: "hi" }]));
     const store = new ChatTranscriptStore(cache);
-    const committed = store.committedView("s1");
-    const streamed = store.seedStreamingPartial(committed.messages, { role: "assistant", content: "partial" });
+    const raw = page(0, 1, [{ entryId: "prompt", role: "user", content: "Run it" }]);
+    const history = store.mergeHistory("s1", raw);
+    const messages = store.seedStreamingSnapshot(history.messages, {
+      seq: 5,
+      partial: { role: "assistant", streamId: "stream", content: [
+        { type: "text", text: "Working" },
+        { type: "toolCall", id: "call", name: "bash", arguments: { command: "pwd" } },
+      ] },
+      tools: [
+        { type: "tool.start", toolCallId: "call", toolName: "bash", summary: "pwd", args: { command: "pwd" } },
+        { type: "tool.update", toolCallId: "call", toolName: "bash", text: "progress" },
+      ],
+    });
+    expect(messages.find((line) => line.streamId === "stream" && line.role === "assistant")?.parts).toEqual([{ type: "text", text: "Working" }]);
+    expect(messages.flatMap((line) => line.parts).filter((part) => part.type === "toolExecution")).toMatchObject([
+      { toolCallId: "call", status: "running", resultText: "progress", args: { command: "pwd" } },
+    ]);
+    expect(cache.read("s1")).toEqual(raw);
+    expect(store.cachedView("s1")).toEqual(history);
+  });
 
-    expect(streamed.at(-1)).toEqual({ role: "assistant", parts: [{ type: "text", text: "partial" }], history: { index: 5, projection: 0 } });
-    expect(store.committedView("s1")).toEqual(committed);
+  it("seeds running tools already committed in history without regressing a finished result", () => {
+    const store = new ChatTranscriptStore(new MemoryChatHistoryCache());
+    const history = store.mergeHistory("s1", page(0, 2, [
+      { entryId: "call-entry", role: "assistant", content: [{ type: "toolCall", id: "call", name: "bash", arguments: { command: "pwd" } }] },
+      { entryId: "result", role: "toolResult", toolCallId: "call", toolName: "bash", content: "done" },
+    ]));
+    const messages = store.seedStreamingSnapshot(history.messages, {
+      seq: 5, partial: null,
+      tools: [{ type: "tool.start", toolCallId: "call", toolName: "bash", summary: "pwd" }],
+    });
+    expect(messages.flatMap((line) => line.parts).filter((part) => part.type === "toolExecution")).toMatchObject([
+      { toolCallId: "call", status: "success", resultText: "done", args: { command: "pwd" } },
+    ]);
   });
 
   it("keeps live streamed transcript state out of the raw history cache", () => {
@@ -69,13 +113,13 @@ describe("ChatTranscriptStore", () => {
     let visible = store.mergeHistory("s1", initial).messages;
     visible = store.applyLiveEvent(visible, { type: "assistant.delta", text: "lo" }) ?? visible;
 
-    expect(visible.at(-1)).toEqual({ role: "assistant", parts: [{ type: "text", text: "hello" }], history: { index: 1, projection: 0 } });
+    expect(visible.at(-1)).toEqual({ role: "assistant", parts: [{ type: "text", text: "hello" }] });
     expect(cache.read("s1")?.messages).toEqual(initial.messages);
     expect(store.mergeHistory("s1", updated)).toEqual({
       messages: [
-        { role: "user", parts: [{ type: "text", text: "hi" }], history: { index: 0, projection: 0 } },
-        { role: "assistant", parts: [{ type: "text", text: "hello" }], history: { index: 1, projection: 0 } },
-        { role: "user", parts: [{ type: "text", text: "next" }], history: { index: 2, projection: 0 } },
+        { role: "user", parts: [{ type: "text", text: "hi" }] },
+        { role: "assistant", parts: [{ type: "text", text: "hello" }] },
+        { role: "user", parts: [{ type: "text", text: "next" }] },
       ],
       messagePageStart: 0,
       messagePageEnd: 3,

@@ -1,61 +1,79 @@
 import { describe, expect, it } from "vitest";
-import type { ChatLine } from "./components/shared";
-import { adjacentMessageNavigationEntry, currentMessageNavigationEntry, messageNavigationEntries, messageNavigatorPageCount, messageNavigatorPageForPosition, messageNavigatorPageItems } from "./messageNavigator";
+import { normalizeMessages } from "./chatMessages";
+import { applyTranscriptEvent } from "./chatTranscript";
+import type { ChatLine } from "./chatTypes";
+import { adjacentMessageNavigationEntry, currentMessageNavigationEntry, messageNavigationEntries, messageNavigatorPageCount, messageNavigatorPageForPosition, messageNavigatorPageItems, resolveMessageNavigationEntry } from "./messageNavigator";
 
 describe("message navigation entries", () => {
-  const messages: ChatLine[] = [
-    { role: "system", parts: [{ type: "text", text: "internal" }] },
-    { role: "user", parts: [{ type: "text", text: "  First\nmessage  " }] },
-    { role: "tool", parts: [{ type: "toolCall", toolName: "read", summary: "file" }] },
-    { role: "assistant", parts: [{ type: "thinking", text: "hidden" }, { type: "text", text: "Second message" }] },
-    { role: "assistant", parts: [{ type: "text", text: "summary" }], source: "compaction" },
-    { role: "user", parts: [{ type: "image", mimeType: "image/png", data: "abc" }] },
-  ];
-
-  it("includes only readable user and assistant messages with stable raw indices", () => {
-    expect(messageNavigationEntries(messages, 40)).toEqual([
-      { index: 41, projection: 0, position: 1, role: "user", preview: "First message" },
-      { index: 43, projection: 0, position: 2, role: "assistant", preview: "Second message" },
-      { index: 45, projection: 0, position: 3, role: "user", preview: "Image attachment" },
-    ]);
-  });
-
-  it("prefers preserved raw history indices after normalization changes cardinality", () => {
-    const entries = messageNavigationEntries([
-      { role: "user", parts: [{ type: "skillInvocation", name: "browser", location: "/skills/browser", content: "Use browser" }], history: { index: 40, projection: 0 } },
-      { role: "user", parts: [{ type: "text", text: "user prompt" }], history: { index: 40, projection: 1 } },
-      { role: "assistant", parts: [{ type: "text", text: "answer" }], history: { index: 41, projection: 0 } },
-    ], 10);
-
-    expect(entries.map((entry) => [entry.index, entry.projection])).toEqual([[40, 1], [41, 0]]);
-  });
-
-  it("distinguishes multiple readable projections from the same raw history record", () => {
-    const entries = messageNavigationEntries([
-      { role: "user", parts: [{ type: "text", text: "first" }], history: { index: 40, projection: 0 } },
-      { role: "user", parts: [{ type: "text", text: "second" }], history: { index: 40, projection: 1 } },
-    ]);
-
-    expect(currentMessageNavigationEntry(entries, 40, 1)?.preview).toBe("second");
-    expect(adjacentMessageNavigationEntry(entries, 40, -1, 1)?.preview).toBe("first");
-  });
-
-  it("resolves current and adjacent entries around non-navigable raw messages", () => {
+  it("indexes readable presentation slices while ignoring technical, hidden and summary content", () => {
+    const messages: ChatLine[] = [
+      { entryId: "internal", role: "system", parts: [{ type: "text", text: "internal" }] },
+      { entryId: "prompt", role: "user", parts: [{ type: "text", text: "raw", displayText: "  Displayed\nprompt " }] },
+      { entryId: "hidden", role: "assistant", parts: [{ type: "text", text: "hidden", displayText: "" }] },
+      { entryId: "call", role: "tool", parts: [{ type: "toolExecution", toolName: "read", summary: "file", status: "running" }] },
+      { entryId: "reply", role: "assistant", parts: [{ type: "thinking", text: "private" }, { type: "text", text: "Reply" }] },
+      { entryId: "summary", role: "assistant", source: "compaction", parts: [{ type: "text", text: "summary" }] },
+      { entryId: "image", role: "user", parts: [{ type: "image", mimeType: "image/png", data: "abc" }] },
+    ];
     const entries = messageNavigationEntries(messages, 40);
-    expect(currentMessageNavigationEntry(entries, 42)?.index).toBe(43);
-    expect(adjacentMessageNavigationEntry(entries, 43, -1)?.index).toBe(41);
-    expect(adjacentMessageNavigationEntry(entries, 43, 1)?.index).toBe(45);
-    expect(adjacentMessageNavigationEntry(entries, 45, 1)).toBeUndefined();
+    expect(entries.map(({ index, position, role, preview, entryId }) => ({ index, position, role, preview, entryId }))).toEqual([
+      { index: 41, position: 1, role: "user", preview: "Displayed prompt", entryId: "prompt" },
+      { index: 44, position: 2, role: "assistant", preview: "Reply", entryId: "reply" },
+      { index: 46, position: 3, role: "user", preview: "Image attachment", entryId: "image" },
+    ]);
   });
 
-  it("orders projected messages by raw index and projection", () => {
-    const entries = messageNavigationEntries([
-      { role: "user", parts: [{ type: "text", text: "first" }], history: { index: 40, projection: 0 } },
-      { role: "user", parts: [{ type: "text", text: "second" }], history: { index: 40, projection: 2 } },
-      { role: "assistant", parts: [{ type: "text", text: "answer" }], history: { index: 41, projection: 0 } },
+  it("keeps durable identities through skill projection, coalescing and earlier history prepends", () => {
+    const raw = [
+      { entryId: "skill", role: "user", content: '<skill name="browser" location="/skills/browser">\nUse browser\n</skill>\n\nUser prompt' },
+      { entryId: "answer", role: "assistant", content: [{ type: "text", text: "First" }, { type: "toolCall", id: "read-1", name: "read", arguments: {} }, { type: "text", text: "Second" }] },
+      { entryId: "result", role: "toolResult", toolCallId: "read-1", toolName: "read", content: "ok" },
+      { entryId: "image", role: "assistant", content: [{ type: "image", mimeType: "image/png", data: "abc" }] },
+    ];
+    const entries = messageNavigationEntries(normalizeMessages(raw), 50);
+    const prepended = messageNavigationEntries(normalizeMessages([{ entryId: "older", role: "user", content: "Older" }, ...raw]), 0);
+    expect(entries.map(({ entryId, projection, preview }) => ({ entryId, projection, preview }))).toEqual([
+      { entryId: "skill", projection: 0, preview: "User prompt" },
+      { entryId: "answer", projection: 0, preview: "First" },
+      { entryId: "answer", projection: 1, preview: "Second" },
+      { entryId: "image", projection: 0, preview: "Image attachment" },
     ]);
+    expect(prepended.slice(1).map((entry) => entry.key)).toEqual(entries.map((entry) => entry.key));
+    const second = entries[2];
+    expect(second).toBeDefined();
+    expect(currentMessageNavigationEntry(prepended, second?.key)?.preview).toBe("Second");
+    expect(adjacentMessageNavigationEntry(prepended, second?.key, -1)?.preview).toBe("First");
+    expect(adjacentMessageNavigationEntry(prepended, second?.key, 1)?.entryId).toBe("image");
+  });
 
-    expect(currentMessageNavigationEntry(entries, 40, 1)?.preview).toBe("second");
+  it("uses localized presentations instead of raw model text", () => {
+    const entries = messageNavigationEntries([{ role: "user", parts: [{ type: "text", text: "raw model data", presentation: { kind: "imagePlaceholder" } }] }]);
+    expect(entries[0]?.preview).toBe("[image]");
+  });
+
+  it("retains live media-only stream identity until the durable entry arrives", () => {
+    const partial = { role: "assistant" as const, streamId: "live-image", parts: [{ type: "image" as const, mimeType: "image/png", data: "abc" }] };
+    const first = messageNavigationEntries([partial])[0];
+    const ended = applyTranscriptEvent([partial], { type: "message.end", message: { role: "assistant", entryId: "committed-image", streamId: "live-image", content: [{ type: "image", mimeType: "image/png", data: "abc" }] } });
+    const final = messageNavigationEntries(ended ?? [])[0];
+    expect(first?.streamId).toBe("live-image");
+    expect(final).toMatchObject({ streamId: "live-image", entryId: "committed-image", projection: 0 });
+    expect(final?.key).not.toBe(first?.key);
+  });
+
+  it("resolves only the matching provisional stream projection, never a replaced durable entry", () => {
+    const provisional = messageNavigationEntries([{ role: "assistant", streamId: "stream", parts: [{ type: "text", text: "Live" }] }])[0];
+    const committed = messageNavigationEntries([{ role: "assistant", streamId: "stream", entryId: "saved", parts: [{ type: "text", text: "Final" }] }]);
+    expect(resolveMessageNavigationEntry(committed, provisional)).toBe(committed[0]);
+    const otherBranch = messageNavigationEntries([{ role: "assistant", streamId: "stream", entryId: "other", parts: [{ type: "text", text: "Other" }] }]);
+    expect(resolveMessageNavigationEntry(otherBranch, committed[0])).toBeUndefined();
+    expect(resolveMessageNavigationEntry([], provisional)).toBeUndefined();
+  });
+
+  it("does not confuse replaced branch entries at the same display position", () => {
+    const old = messageNavigationEntries([{ entryId: "old", role: "user", parts: [{ type: "text", text: "Old" }] }])[0];
+    const fresh = messageNavigationEntries([{ entryId: "new", role: "user", parts: [{ type: "text", text: "New" }] }])[0];
+    expect(fresh?.key).not.toBe(old?.key);
   });
 });
 

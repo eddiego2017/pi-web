@@ -1,7 +1,8 @@
 import { normalizeMessages } from "./chatMessages";
-import { applyTranscriptEvent, seedStreamingPartial } from "./chatTranscript";
-import { mergeChatHistory, readChatHistoryCache, removeChatHistoryCache, writeChatHistoryCache, type RawMessagePage } from "./chatHistoryCache";
-import type { ChatLine } from "./components/shared";
+import { applyTranscriptEvent, seedStreamingSnapshot } from "./chatTranscript";
+import type { SessionStreamSnapshot } from "./api";
+import { canMergeHistorySnapshot, mergeChatHistory, readChatHistoryCache, removeChatHistoryCache, writeChatHistoryCache, type RawMessagePage } from "./chatHistoryCache";
+import type { ChatLine } from "./chatTypes";
 import type { SessionUiEvent } from "./sessionSocket";
 
 export interface ChatTranscriptView {
@@ -27,6 +28,7 @@ const browserChatHistoryCache: ChatHistoryCacheAdapter = {
 
 export class ChatTranscriptStore {
   private readonly rawHistoryPages = new Map<string, RawMessagePage>();
+  private readonly historyRevisions = new Map<string, number>();
 
   constructor(private readonly cache: ChatHistoryCacheAdapter = browserChatHistoryCache) {}
 
@@ -35,7 +37,23 @@ export class ChatTranscriptStore {
   }
 
   mergeHistory(sessionId: string, page: RawMessagePage): ChatTranscriptView {
-    const history = mergeChatHistory(this.rawHistoryPage(sessionId), page);
+    return this.storeHistory(sessionId, mergeChatHistory(this.rawHistoryPage(sessionId), page));
+  }
+
+  /** Recover current history by reads even when the branch-change event was missed. */
+  mergeSnapshot(sessionId: string, page: RawMessagePage): ChatTranscriptView {
+    const history = this.rawHistoryPage(sessionId);
+    if (history !== undefined && !canMergeHistorySnapshot(history, page)) {
+      // Also retire outstanding pagination reads from the abandoned projection.
+      this.discard(sessionId);
+      return this.storeHistory(sessionId, page);
+    }
+    const merged = mergeChatHistory(history, page);
+    // Unlike pagination's hints, the snapshot owns this projection's count.
+    return this.storeHistory(sessionId, { ...merged, total: page.total });
+  }
+
+  private storeHistory(sessionId: string, history: RawMessagePage): ChatTranscriptView {
     this.rawHistoryPages.set(sessionId, history);
     this.cache.write(sessionId, history);
     return transcriptViewFromHistory(history);
@@ -45,20 +63,18 @@ export class ChatTranscriptStore {
     return applyTranscriptEvent(messages, event);
   }
 
-  /**
-   * Seed the join-time in-flight partial assistant message on top of the
-   * committed history view. Returns a new in-memory message list; the raw
-   * history cache is deliberately untouched so the partial never persists.
-   */
-  seedStreamingPartial(messages: ChatLine[], partial: unknown): ChatLine[] {
-    return seedStreamingPartial(messages, partial);
+  /** Seed join-time stream state without writing it to the raw history cache. */
+  seedStreamingSnapshot(messages: ChatLine[], snapshot: SessionStreamSnapshot & { tools?: readonly SessionUiEvent[] }): ChatLine[] {
+    return seedStreamingSnapshot(messages, snapshot);
   }
 
-  committedView(sessionId: string): ChatTranscriptView {
-    return transcriptViewFromHistory(this.rawHistoryPage(sessionId));
+  /** Reads started before a branch invalidation must not repopulate its cache. */
+  historyRevision(sessionId: string): number {
+    return this.historyRevisions.get(sessionId) ?? 0;
   }
 
   discard(sessionId: string): void {
+    this.historyRevisions.set(sessionId, this.historyRevision(sessionId) + 1);
     this.rawHistoryPages.delete(sessionId);
     this.cache.remove?.(sessionId);
   }
@@ -73,7 +89,7 @@ export class ChatTranscriptStore {
 export function transcriptViewFromHistory(history: RawMessagePage | undefined): ChatTranscriptView {
   const start = history?.start ?? 0;
   return {
-    messages: normalizeMessages(history?.messages ?? [], start),
+    messages: normalizeMessages(history?.messages ?? []),
     messagePageStart: start,
     messagePageEnd: start + (history?.messages.length ?? 0),
     messagePageTotal: history?.total ?? 0,

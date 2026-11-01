@@ -1,8 +1,15 @@
-import type { ChatLine, ChatPart } from "./components/shared";
+import { groupChatMessages } from "./chatGroups";
+import type { ChatLine, ChatPart } from "./chatTypes";
+import { localizedChatText } from "./localizedChatPresentation";
+import { messageNavigatorMessages } from "./messageNavigatorMessages";
 
 export const MESSAGE_NAVIGATOR_PAGE_SIZE = 10;
 
 export interface MessageNavigationEntry {
+  key: string;
+  entryId?: string;
+  streamId?: string;
+  /** Display location only; never a durable history or mutation target. */
   index: number;
   projection: number;
   position: number;
@@ -12,34 +19,47 @@ export interface MessageNavigationEntry {
 
 export type MessageNavigatorPageItem = number | "gap";
 
-export function messageNavigationEntries(messages: readonly ChatLine[], messageStart = 0): MessageNavigationEntry[] {
+/** Index the same readable slices that the transcript renders, not raw page offsets. */
+export function messageNavigationEntries(messages: ChatLine[], messageStart = 0): MessageNavigationEntry[] {
   const entries: MessageNavigationEntry[] = [];
-  messages.forEach((message, offset) => {
-    if (!isNavigableMessage(message)) return;
+  const projections = new Map<string, number>();
+  for (const group of groupChatMessages(messages, messageStart)) {
+    if (group.kind !== "message") continue;
+    const { message, index } = group;
+    if (message.role !== "user" && message.role !== "assistant") continue;
+    const preview = message.parts.flatMap(readablePartText).join(" ").replace(/\s+/g, " ").trim();
+    if (preview === "") continue;
+    const entryId = message.entryId ?? undefined;
+    const streamId = messages[index - messageStart]?.streamId;
+    const identity = entryId !== undefined ? ["entry", entryId] : streamId !== undefined ? ["stream", streamId] : ["display", index];
+    const baseKey = JSON.stringify([...identity, message.role]);
+    const projection = projections.get(baseKey) ?? 0;
+    projections.set(baseKey, projection + 1);
     entries.push({
-      index: message.history?.index ?? messageStart + offset,
-      projection: message.history?.projection ?? 0,
-      position: entries.length + 1,
-      role: message.role,
-      preview: messageNavigationPreview(message),
+      key: JSON.stringify([...identity, message.role, projection]),
+      ...(entryId === undefined ? {} : { entryId }),
+      ...(streamId === undefined ? {} : { streamId }),
+      index, projection, position: entries.length + 1, role: message.role, preview,
     });
-  });
+  }
   return entries;
 }
 
-export function currentMessageNavigationEntry(entries: readonly MessageNavigationEntry[], currentIndex: number | undefined, currentProjection = 0): MessageNavigationEntry | undefined {
-  if (entries.length === 0) return undefined;
-  if (currentIndex === undefined) return entries.at(-1);
-  const exact = entries.find((entry) => entry.index === currentIndex && entry.projection === currentProjection);
-  if (exact !== undefined) return exact;
-  return entries.find((entry) => compareHistoryPosition(entry, currentIndex, currentProjection) > 0) ?? entries.at(-1);
+/** Only a provisional stream target may acquire a new durable entry identity. */
+export function resolveMessageNavigationEntry(entries: readonly MessageNavigationEntry[], target: MessageNavigationEntry | undefined): MessageNavigationEntry | undefined {
+  if (target === undefined) return undefined;
+  return entries.find((entry) => entry.key === target.key)
+    ?? (target.entryId !== undefined || target.streamId === undefined ? undefined
+      : entries.find((entry) => entry.streamId === target.streamId && entry.role === target.role && entry.projection === target.projection));
 }
 
-export function adjacentMessageNavigationEntry(entries: readonly MessageNavigationEntry[], currentIndex: number | undefined, direction: -1 | 1, currentProjection = 0): MessageNavigationEntry | undefined {
-  const current = currentMessageNavigationEntry(entries, currentIndex, currentProjection);
-  if (current === undefined) return undefined;
-  const position = entries.findIndex((entry) => entry.index === current.index && entry.projection === current.projection);
-  return entries[position + direction];
+export function currentMessageNavigationEntry(entries: readonly MessageNavigationEntry[], currentKey?: string): MessageNavigationEntry | undefined {
+  return entries.find((entry) => entry.key === currentKey) ?? entries.at(-1);
+}
+
+export function adjacentMessageNavigationEntry(entries: readonly MessageNavigationEntry[], currentKey: string | undefined, direction: -1 | 1): MessageNavigationEntry | undefined {
+  const current = currentMessageNavigationEntry(entries, currentKey);
+  return current === undefined ? undefined : entries[current.position - 1 + direction];
 }
 
 export function messageNavigatorPageForPosition(position: number, pageSize = MESSAGE_NAVIGATOR_PAGE_SIZE): number {
@@ -65,26 +85,8 @@ export function messageNavigatorPageItems(currentPage: number, pageCount: number
   return result;
 }
 
-function compareHistoryPosition(entry: Pick<MessageNavigationEntry, "index" | "projection">, index: number, projection: number): number {
-  return entry.index === index ? entry.projection - projection : entry.index - index;
-}
-
-function isNavigableMessage(message: ChatLine): message is ChatLine & { role: "user" | "assistant" } {
-  if (message.role !== "user" && message.role !== "assistant") return false;
-  if (message.source === "compaction" || message.source === "branch_summary") return false;
-  return message.parts.some(isReadableMessagePart);
-}
-
-function isReadableMessagePart(part: ChatPart): boolean {
-  return part.type === "text" || part.type === "image";
-}
-
-function messageNavigationPreview(message: ChatLine): string {
-  const parts = message.parts.flatMap((part): string[] => {
-    if (part.type === "text") return [part.text];
-    if (part.type === "image") return ["Image attachment"];
-    return [];
-  });
-  const preview = parts.join(" ").replace(/\s+/g, " ").trim();
-  return preview === "" ? "Message" : preview;
+function readablePartText(part: ChatPart): string[] {
+  if (part.type === "image") return [messageNavigatorMessages.t("image")];
+  if (part.type !== "text") return [];
+  return [part.presentation === undefined ? part.displayText ?? part.text : localizedChatText(part.presentation)];
 }
