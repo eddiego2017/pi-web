@@ -167,7 +167,6 @@ export class ChatView extends LitElement {
   @property({ attribute: false }) onDismissAllNotifications?: () => void;
   @property({ attribute: false }) onLoadMore?: () => void;
   @property({ attribute: false }) onOpenMessageNavigator?: () => void;
-  @property({ attribute: false }) onRegenerate?: (message: ChatLine) => Promise<void> | void;
   @property({ attribute: false }) onEditMessage?: (entryId: string, partIndex: number | undefined, text: string) => Promise<void> | void;
   private readonly messageEditing = new ChatMessageEditingController(() => ({
     machineId: this.machineId,
@@ -175,7 +174,6 @@ export class ChatView extends LitElement {
     messages: this.messages,
     busy: !this.historyReady || this.isSessionLive() || this.isCompacting || this.pendingMessageCount > 0
       || (this.status?.pendingMessageCount ?? 0) > 0 || this.clientQueuedMessages.length > 0,
-    ...(this.onRegenerate === undefined ? {} : { onRegenerate: this.onRegenerate }),
     ...(this.onEditMessage === undefined ? {} : { onEditMessage: this.onEditMessage }),
   }), () => { this.requestUpdate(); });
   @property({ attribute: false }) behaviors: ChatBehaviors = DEFAULT_CHAT_BEHAVIORS;

@@ -190,7 +190,7 @@ export function renderMessageHeader(context: TranscriptRenderContext, message: C
         <pi-message-actions-menu>
           <div class="msg-actions-strip">
             ${renderMessageActions(context, message, key, context.messages[index - context.messageStart] ?? message, entryActionHeaders.has(message))}
-            ${context.editing?.renderActions(context.messages[index - context.messageStart] ?? message, message, entryActionHeaders.has(message)) ?? nothing}
+            ${context.editing?.renderActions(context.messages[index - context.messageStart] ?? message, entryActionHeaders.has(message)) ?? nothing}
             <button type="button" class="msg-meta ui-button ui-button--icon ui-button--small" title=${meta} aria-label=${messages.t("information")} aria-controls=${detailId} aria-expanded=${String(expanded)} @click=${(event: MouseEvent) => {
               context.metadata.expand(expanded ? undefined : key);
               const menu = event.currentTarget instanceof HTMLElement ? event.currentTarget.closest("pi-message-actions-menu") : null;

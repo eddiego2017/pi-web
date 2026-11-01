@@ -262,7 +262,7 @@ describe("ChatView thinking editing", () => {
     expect(view.messageActions.some((action) => action.id === "core:message.back")).toBe(true);
   });
 
-  it("edits raw text/part indexes rather than display transformations and keeps one regenerate action on split output", async () => {
+  it("keeps raw part editing on split output without offering disabled regeneration", async () => {
     const view = new ChatView();
     view.sessionId = "session-1";
     view.messages = normalizeMessages([{ role: "assistant", entryId: "assistant-1", content: [
@@ -272,10 +272,10 @@ describe("ChatView thinking editing", () => {
     ] }]);
     const onEditMessage = vi.fn(() => Promise.resolve());
     view.onEditMessage = onEditMessage;
-    view.onRegenerate = vi.fn();
     document.body.append(view);
     await view.updateComplete;
-    expect(view.shadowRoot?.querySelectorAll('button[aria-label="Regenerate last assistant message"]')).toHaveLength(1);
+    expect(view.shadowRoot?.querySelector('button[aria-label="Regenerate last assistant message"]')).toBeNull();
+    expect(view.shadowRoot?.querySelector('button[aria-label="Edit assistant text part"]')).not.toBeNull();
     requiredElement(view.shadowRoot?.querySelector<HTMLButtonElement>('button[aria-label="Edit assistant text part"]'), "edit text").click();
     await view.updateComplete;
     const editor = requiredElement(view.shadowRoot?.querySelector<HTMLTextAreaElement>(".inline-editor"), "editor");
