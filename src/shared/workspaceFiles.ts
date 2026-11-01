@@ -2,6 +2,8 @@ import type { FileContentMediaType } from "./pluginApiTypes.js";
 
 export const MAX_INLINE_PREVIEW_BYTES = 10 * 1024 * 1024;
 export const MAX_INLINE_PREVIEW_LABEL = "10 MB";
+export const MAX_AUDIO_PREVIEW_BYTES = 50 * 1024 * 1024;
+export const MAX_AUDIO_PREVIEW_LABEL = "50 MB";
 export const MAX_WORKSPACE_FILE_CONTENT_BYTES = 512 * 1024;
 
 type WorkspaceFileClassificationDetails =
@@ -16,8 +18,8 @@ export type WorkspaceFileClassification = WorkspaceFileClassificationDetails & {
 };
 
 // Extension classification is shared by JSON source reads, streamed previews,
-// and proxy response policy. Keep this an allowlist: only classifications with
-// a preview MIME type may be served as browser-rendered bytes.
+// and proxy response policy. Keep this an allowlist: document/image previews
+// require a preview MIME type; audio has its own compatibility allowlist below.
 //
 // `source` decides what a JSON file read carries: "text" formats keep capped
 // literal UTF-8 source so the viewer can offer Raw mode, while "stream" formats
@@ -40,6 +42,26 @@ const WORKSPACE_FILE_CLASSIFICATIONS: Readonly<Record<string, WorkspaceFileClass
   ".md": { mediaType: "markdown", source: "text" },
   ".markdown": { mediaType: "markdown", source: "text" },
 };
+
+// Workspace-path chat audio uses the preview endpoint, not the public file
+// viewer media types. Keep this allowlist separate from JSON file classification.
+const AUDIO_PREVIEW_MIME_TYPES: Readonly<Record<string, string>> = {
+  ".aac": "audio/aac",
+  ".flac": "audio/flac",
+  ".m4a": "audio/mp4",
+  ".mp3": "audio/mpeg",
+  ".oga": "audio/ogg",
+  ".ogg": "audio/ogg",
+  ".opus": "audio/ogg",
+  ".wav": "audio/wav",
+  ".weba": "audio/webm",
+};
+
+export function workspaceAudioPreviewMimeType(path: string): string | undefined {
+  const filename = workspaceFileName(path);
+  const dotIndex = filename.lastIndexOf(".");
+  return dotIndex <= 0 ? undefined : AUDIO_PREVIEW_MIME_TYPES[filename.slice(dotIndex).toLowerCase()];
+}
 
 export function classifyWorkspaceFile(path: string): WorkspaceFileClassification | undefined {
   const slashIndex = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));

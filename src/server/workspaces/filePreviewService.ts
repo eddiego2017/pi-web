@@ -4,25 +4,33 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { pipeline, Readable, Transform } from "node:stream";
 import type { FileContentMediaType, PiWebPathAccessConfig } from "../../shared/apiTypes.js";
-import { classifyWorkspaceFile, MAX_INLINE_PREVIEW_BYTES, MAX_INLINE_PREVIEW_LABEL, workspaceFileName } from "../../shared/workspaceFiles.js";
+import { classifyWorkspaceFile, MAX_AUDIO_PREVIEW_BYTES, MAX_AUDIO_PREVIEW_LABEL, MAX_INLINE_PREVIEW_BYTES, MAX_INLINE_PREVIEW_LABEL, workspaceAudioPreviewMimeType, workspaceFileName } from "../../shared/workspaceFiles.js";
+import { parseSingleByteRange } from "../httpByteRange.js";
 import { resolveWorkspacePathAccessTarget } from "./pathAccessPolicy.js";
 
 export interface WorkspaceFilePreview {
   path: string;
   filename: string;
   mediaType?: FileContentMediaType;
-  /** Byte count of `body`, safe to advertise as `Content-Length`. */
+  /** Response byte count, including the representation length for HEAD. */
   size: number;
   modifiedAt: string;
+  acceptRanges?: "bytes";
+  statusCode?: 206 | 416;
+  contentRange?: string;
   /**
    * Bytes taken from the descriptor that was validated: an exact snapshot for
-   * inline previews, a size-bound stream for downloads.
+   * document/image previews, a size-bound stream for audio/downloads, or an
+   * empty buffer for HEAD and unsatisfiable ranges.
    */
   body: Buffer | Readable;
 }
 
 export interface ReadWorkspaceFilePreviewOptions {
   download?: boolean;
+  head?: boolean;
+  /** Single byte ranges apply only to inline audio, never downloads. */
+  range?: string;
   /** One-request image preview, including paths outside configured roots. Never grants download access. */
   explicitlyRequestedImage?: boolean;
 }
@@ -61,14 +69,34 @@ export async function readWorkspaceFilePreview(
     // size cap: the response is streamed, and the browser writes it straight to
     // disk. The stream still cannot exceed the validated size.
     if (options.download === true) {
-      if (stats.size === 0) return { ...metadata, size: 0, body: Buffer.alloc(0) };
+      if (stats.size === 0 || options.head === true) return { ...metadata, size: stats.size, body: Buffer.alloc(0) };
       streamOwnsHandle = true;
       return { ...metadata, size: stats.size, body: validatedFileStream(handle, stats.size) };
+    }
+
+    if (workspaceAudioPreviewMimeType(displayPath) !== undefined) {
+      if (stats.size > MAX_AUDIO_PREVIEW_BYTES) throw new Error(`Audio is too large to preview (limit ${MAX_AUDIO_PREVIEW_LABEL})`);
+      const { range, unsatisfiable } = parseSingleByteRange(options.range, stats.size);
+      const audio = { ...metadata, acceptRanges: "bytes" as const };
+      if (unsatisfiable) {
+        return { ...audio, statusCode: 416, contentRange: `bytes */${String(stats.size)}`, size: 0, body: Buffer.alloc(0) };
+      }
+      const start = range?.start ?? 0;
+      const size = range === undefined ? stats.size : range.end - range.start + 1;
+      const response = {
+        ...audio,
+        ...(range === undefined ? {} : { statusCode: 206 as const, contentRange: `bytes ${String(range.start)}-${String(range.end)}/${String(stats.size)}` }),
+        size,
+      };
+      if (size === 0 || options.head === true) return { ...response, body: Buffer.alloc(0) };
+      streamOwnsHandle = true;
+      return { ...response, body: validatedFileStream(handle, size, start) };
     }
 
     const classification = classifyWorkspaceFile(displayPath);
     if (classification === undefined || !("previewMimeType" in classification)) throw new Error("Inline preview is not supported for this file type");
     if (stats.size > MAX_INLINE_PREVIEW_BYTES) throw new Error(`File is too large to preview (limit ${MAX_INLINE_PREVIEW_LABEL})`);
+    if (options.head === true) return { ...metadata, mediaType: classification.mediaType, size: stats.size, body: Buffer.alloc(0) };
     const body = await readValidatedSnapshot(handle, stats.size);
     return { ...metadata, mediaType: classification.mediaType, size: body.byteLength, body };
   } finally {
@@ -107,8 +135,8 @@ async function readValidatedSnapshot(handle: FileHandle, size: number): Promise<
  * after validation are never sent, and a short read fails the response instead
  * of silently truncating an advertised `Content-Length`.
  */
-function validatedFileStream(handle: FileHandle, size: number): Readable {
-  const source = handle.createReadStream({ start: 0, end: size - 1, autoClose: true });
+function validatedFileStream(handle: FileHandle, size: number, start = 0): Readable {
+  const source = handle.createReadStream({ start, end: start + size - 1, autoClose: true });
   let streamed = 0;
   const exactLength = new Transform({
     transform(chunk: Buffer, _encoding, done) {

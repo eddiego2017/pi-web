@@ -29,6 +29,20 @@ describe("workspaceFilePreviewResponsePolicy", () => {
     });
   });
 
+  it("contains audio previews without using the unsandboxed PDF policy", () => {
+    const policy = workspaceFilePreviewResponsePolicy("clip.mp3");
+    expect(policy.contentType).toBe("audio/mpeg");
+    expect(policy.contentDisposition).toBe("inline; filename=\"clip.mp3\"; filename*=UTF-8''clip.mp3");
+    expect(policy.contentTypeOptions).toBe("nosniff");
+    expect(policy.contentSecurityPolicy.split("; ")).toEqual([
+      "sandbox", "default-src 'none'", "base-uri 'none'", "form-action 'none'", "frame-src 'none'", "object-src 'none'", "script-src 'none'", "connect-src 'none'", "img-src 'none'", "media-src 'self'", "font-src 'none'", "style-src 'unsafe-inline'", "worker-src 'none'", "frame-ancestors 'self'",
+    ]);
+    const download = workspaceFilePreviewResponsePolicy("clip.mp3", { download: true });
+    expect(download.contentType).toBe("application/octet-stream");
+    expect(download.contentDisposition).toContain("attachment;");
+    expect(download.contentSecurityPolicy).toBe(DOWNLOAD_CSP);
+  });
+
   it("forces every download to an octet-stream attachment with restrictive policy", () => {
     expect(workspaceFilePreviewResponsePolicy("archive.zip", { download: true })).toEqual({
       contentType: "application/octet-stream",

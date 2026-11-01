@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply } from "fastify";
 import type { WebSocket } from "ws";
 import { effectivePiWebCapabilities, PI_WEB_CAPABILITIES } from "../../shared/capabilities.js";
 import { parsePiWebRuntimeResponse } from "../../shared/piWebStatusParsing.js";
+import { MAX_AUDIO_PREVIEW_BYTES, workspaceAudioPreviewMimeType } from "../../shared/workspaceFiles.js";
 import { FEDERATED_HTTP_ROUTES, FEDERATED_WEBSOCKET_ROUTES, WORKSPACE_FILE_PREVIEW_ROUTE_PATH, type FederatedHttpRouteSpec } from "../../shared/federatedRoutes.js";
 import {
   PAIRED_PLUGIN_BACKEND_CHANNEL_ROUTE_PATHS,
@@ -60,10 +61,12 @@ export function registerMachineProxyRoutes(
 ): void {
   for (const spec of REMOTE_HTTP_ROUTES) {
     app.route<{ Params: { machineId: string }; Body: unknown }>({
-      method: spec.method,
+      // Preview HEAD responses retain the remote representation length, rather
+      // than Fastify's generated handler measuring an empty response body.
+      method: spec.path === WORKSPACE_FILE_PREVIEW_ROUTE_PATH ? ["GET", "HEAD"] : spec.method,
       url: `/api/machines/:machineId${spec.path}`,
       ...("bodyLimit" in spec ? { bodyLimit: spec.bodyLimit } : {}),
-      ...(PAIRED_PLUGIN_BACKEND_RESOURCE_ROUTE_PATHS.includes(spec.path) ? { exposeHeadRoute: false } : {}),
+      ...(PAIRED_PLUGIN_BACKEND_RESOURCE_ROUTE_PATHS.includes(spec.path) || spec.path === WORKSPACE_FILE_PREVIEW_ROUTE_PATH ? { exposeHeadRoute: false } : {}),
       handler: async (request, reply) => {
         const cancellation = "propagateCancellation" in spec
           ? requestCancellation(request, reply)
@@ -97,6 +100,7 @@ export function registerMachineProxyRoutes(
             request.headers["content-type"],
             reply,
             cancellation?.signal,
+            request.headers.range,
           );
         } finally {
           cancellation?.dispose();
@@ -154,7 +158,9 @@ async function proxyHttpRequest(
   contentType: string | string[] | undefined,
   reply: FastifyReply,
   signal?: AbortSignal,
+  rangeHeader?: string,
 ): Promise<FastifyReply> {
+  if (spec.path === WORKSPACE_FILE_PREVIEW_ROUTE_PATH) applyWorkspaceFilePreviewErrorResponsePolicy(reply);
   const sessionMedia = spec.path === "/sessions/:sessionId/media/:mediaId";
   if (sessionMedia) applySessionMediaResponsePolicy(reply);
 
@@ -201,7 +207,10 @@ async function proxyHttpRequest(
     const responseBodyLimit = preview === undefined ? spec.responseBodyLimit : preview.responseBodyLimit;
 
     const startedAt = Date.now();
-    const requestOptions = proxyRequestOptions(spec, body, contentType, signal);
+    let requestOptions = proxyRequestOptions(spec, body, contentType, signal);
+    if (preview?.audio === true && rangeHeader !== undefined && rangeHeader.length <= 256) {
+      requestOptions = { ...requestOptions, range: rangeHeader };
+    }
     const upstream = requestOptions === undefined
       ? await client.request(method, remotePath, body)
       : await client.request(method, remotePath, body, requestOptions);
@@ -223,13 +232,14 @@ async function proxyHttpRequest(
         detail: "The remote machine does not support this plugin backend route. Update and restart PI WEB on the remote machine.",
       });
     }
+    if (preview?.audio === true) applyRemoteAudioRangeHeaders(reply, upstream, responseBody, method);
     reply.code(upstream.statusCode);
     applySafeHeaders(reply, upstream.headers);
     if (previewPolicy !== undefined) {
       const enforcedPolicy = isSuccessfulStatus(upstream.statusCode) ? previewPolicy : workspaceFilePreviewErrorResponsePolicy();
       applyWorkspaceFilePreviewResponsePolicy(reply, enforcedPolicy);
     }
-    if (responseBody === undefined) return await reply.send();
+    if (responseBody === undefined || (preview !== undefined && method === "HEAD")) return await reply.send();
     // A bounded body is authoritative over whatever length the remote claimed.
     if (Buffer.isBuffer(responseBody)) reply.header("Content-Length", String(responseBody.byteLength));
     return await reply.send(responseBody);
@@ -396,6 +406,7 @@ function remoteApiPath(machineId: string, requestUrl: string): string {
 interface RemoteFilePreviewRequest {
   policy: WorkspaceFilePreviewResponsePolicy;
   responseBodyLimit: number | undefined;
+  audio: boolean;
 }
 
 function remoteFilePreviewRequest(spec: FederatedHttpRouteSpec, remotePath: string): RemoteFilePreviewRequest | undefined {
@@ -405,12 +416,45 @@ function remoteFilePreviewRequest(spec: FederatedHttpRouteSpec, remotePath: stri
   if (path === null || path === "") throw new Error("path query parameter is required");
   const downloadValue = url.searchParams.get("download");
   const download = downloadValue === "1" || downloadValue === "true";
+  const audio = !download && workspaceAudioPreviewMimeType(path) !== undefined;
+  if (url.searchParams.get("showImage") === "1" && (download || audio)) throw new Error("Explicit image preview requires an image file and cannot be downloaded");
   return {
     policy: workspaceFilePreviewResponsePolicy(path, { download }),
     // Inline previews keep the local inline contract even when the remote is
     // hostile or racy; attachment downloads stay deliberately uncapped.
-    responseBodyLimit: download ? undefined : spec.responseBodyLimit,
+    responseBodyLimit: download ? undefined : audio ? MAX_AUDIO_PREVIEW_BYTES : spec.responseBodyLimit,
+    audio,
   };
+}
+
+/** Only inline audio may carry range metadata across the workspace preview proxy. */
+function applyRemoteAudioRangeHeaders(reply: FastifyReply, upstream: MachineHttpResponse, body: NodeJS.ReadableStream | Buffer | undefined, method: string): void {
+  const contentRange = firstHeaderValue(upstream.headers["content-range"]);
+  if (method === "HEAD" && isSuccessfulStatus(upstream.statusCode)) {
+    const length = firstHeaderValue(upstream.headers["content-length"]);
+    if (length === undefined || !/^\d+$/u.test(length) || !Number.isSafeInteger(Number(length)) || Number(length) > MAX_AUDIO_PREVIEW_BYTES) {
+      throw new RemoteMachineRequestError("Remote machine returned an invalid audio content length", 502);
+    }
+  }
+  if (upstream.statusCode === 206) {
+    const match = /^bytes (\d+)-(\d+)\/(\d+)$/u.exec(contentRange ?? "");
+    const start = Number(match?.[1]);
+    const end = Number(match?.[2]);
+    const total = Number(match?.[3]);
+    if (match === null || ![start, end, total].every(Number.isSafeInteger) || start < 0 || end < start || end >= total || total > MAX_AUDIO_PREVIEW_BYTES
+      || (method === "HEAD" ? Number(firstHeaderValue(upstream.headers["content-length"])) !== end - start + 1 : !Buffer.isBuffer(body) || body.byteLength !== end - start + 1)) {
+      throw new RemoteMachineRequestError("Remote machine returned an invalid audio byte range", 502);
+    }
+    reply.header("Content-Range", contentRange);
+  } else if (upstream.statusCode === 416) {
+    const match = /^bytes \*\/(\d+)$/u.exec(contentRange ?? "");
+    const total = Number(match?.[1]);
+    if (match === null || !Number.isSafeInteger(total) || total > MAX_AUDIO_PREVIEW_BYTES) {
+      throw new RemoteMachineRequestError("Remote machine returned an invalid audio byte range", 502);
+    }
+    reply.header("Content-Range", contentRange);
+  }
+  if (firstHeaderValue(upstream.headers["accept-ranges"]) === "bytes") reply.header("Accept-Ranges", "bytes");
 }
 
 function proxyRequestOptions(
