@@ -441,8 +441,8 @@ describe("WorkspaceController session-list snapshots", () => {
     await restoring;
 
     expect(test.state().sessions).toEqual([refreshed]);
-    expect(test.selectSession).toHaveBeenCalledTimes(selectionsBeforeRestore + 2);
-    expect(test.selectSession).toHaveBeenLastCalledWith(refreshed, expect.objectContaining({ deferChatLoading: false, updateUrl: false }));
+    expect(test.state().selectedSession).toEqual(refreshed);
+    expect(test.selectSession).toHaveBeenCalledTimes(selectionsBeforeRestore + 1);
   });
 
   it("caches a superseded session list without updating the active workspace", async () => {
@@ -482,7 +482,7 @@ describe("WorkspaceController session-list snapshots", () => {
 
     expect(test.state().sessions).toEqual([firstSession]);
     expect(test.selectSession).toHaveBeenCalledTimes(selectionsBeforeRevisit + 1);
-    expect(test.selectSession).toHaveBeenLastCalledWith(firstSession, expect.objectContaining({ deferChatLoading: false, updateUrl: false }));
+    expect(test.selectSession).toHaveBeenLastCalledWith(firstSession, expect.objectContaining({ deferChatLoading: true, updateUrl: false }));
 
     firstRevalidation.resolve([firstSession]);
     await revisitingFirst;

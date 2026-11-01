@@ -339,6 +339,7 @@ export class PiWebApp extends LitElement {
     {
       navigateToMachine: (machine, options) => this.navigateToMachineFromController(machine, options),
       captureNavigation: () => navigationSelectionFromState(this.state),
+      onMachineForgotten: (machineId) => { this.workspaces.forgetMachine(machineId); },
     },
   );
   private readonly piWebStatusController = new PiWebStatusController(
@@ -1571,7 +1572,9 @@ export class PiWebApp extends LitElement {
     contributionQuery: Readonly<ContributionQueryRecord> = this.currentContributionQueryForState(),
   ): void {
     this.replaceActiveAppTabFromState(contributionQuery);
-    this.commitMachineNavigationSnapshot(machineNavigationSnapshotFromState(this.state, contributionQuery), options);
+    this.commitMachineNavigationSnapshot(machineNavigationSnapshotFromState(this.state, contributionQuery), {
+      ...options, replace: this.activeAppTabId !== "" ? true : options?.replace,
+    });
   }
 
   /** Replace a completed async destination without pairing a new route with an old surface query. */
@@ -1579,7 +1582,13 @@ export class PiWebApp extends LitElement {
     contributionQuery: Readonly<ContributionQueryRecord> = this.currentContributionQueryForState(),
   ): void {
     this.replaceActiveAppTabFromState(contributionQuery);
-    this.replaceMachineNavigationSnapshot(machineNavigationSnapshotFromState(this.state, contributionQuery));
+    const snapshot = machineNavigationSnapshotFromState(this.state, contributionQuery);
+    // Finishing an unchanged implicit destination must not turn provider defaults
+    // into an explicit blank session. Changed destinations still capture selection.
+    if (snapshot.sessionId === undefined && this.routeLocationMatchesUrl(routeFromMachineNavigationSnapshot(snapshot))) {
+      snapshot.sessionSpecified = readRoute().sessionSpecified;
+    }
+    this.replaceMachineNavigationSnapshot(snapshot);
   }
 
   /**
@@ -1590,7 +1599,7 @@ export class PiWebApp extends LitElement {
   private commitMachineNavigationSnapshot(snapshot: MachineNavigationSnapshot, options?: { replace?: boolean | undefined }): void {
     this.syncNavigationFreshness();
     this.machineNavigation.remember(snapshot);
-    writeRoute(routeFromMachineNavigationSnapshot(snapshot), { ...options, replace: this.activeAppTabId !== "" ? true : options?.replace, contributionQuery: snapshot.surface.contributionQuery ?? {} });
+    writeRoute(routeFromMachineNavigationSnapshot(snapshot), { ...options, contributionQuery: snapshot.surface.contributionQuery ?? {} });
     this.syncNavigationFreshness();
   }
 
@@ -1627,8 +1636,7 @@ export class PiWebApp extends LitElement {
     return (current.machineId ?? "local") === (route.machineId ?? "local")
       && current.projectId === route.projectId
       && current.workspaceId === route.workspaceId
-      && current.sessionId === route.sessionId
-      && current.sessionSpecified === route.sessionSpecified
+      && navigationRouteValue(current, "session") === navigationRouteValue(route, "session")
       && current.tool === route.tool
       && current.view === route.view;
   }
@@ -2594,7 +2602,7 @@ export class PiWebApp extends LitElement {
     this.replaceActiveAppTabFromState();
     this.applyAppTabsState(this.appTabStore.create(appTabLocationFromState(this.state, session, this.currentContributionQueryForState())));
     this.openSessionsDialogOpen = false;
-    await this.withChatScrollTransition(() => this.withoutAppTabCapture(() => this.navigateToSessionFromController(session)));
+    await this.withChatScrollTransition(() => this.withoutAppTabCapture(() => this.navigateToSessionFromController(session, { replace: true })));
     if (this.appShell.isMobileNavigationLayout) this.selectMainView("chat");
   }
 

@@ -8,6 +8,7 @@ import type { ProjectController } from "./projectController";
 export interface MachineControllerDependencies {
   navigateToMachine?: (machine: Machine, options?: NavigationDestinationOptions) => Promise<boolean>;
   captureNavigation?: () => NavigationSelection;
+  onMachineForgotten?: (machineId: string) => void;
 }
 
 export class MachineController {
@@ -16,6 +17,7 @@ export class MachineController {
   private readonly pendingIdentityEdits = new Set<string>();
   private readonly navigateToMachine: MachineControllerDependencies["navigateToMachine"];
   private readonly captureNavigation: MachineControllerDependencies["captureNavigation"];
+  private readonly onMachineForgotten: MachineControllerDependencies["onMachineForgotten"];
   private readonly browserErrors: BrowserErrorReporter;
 
   constructor(
@@ -27,6 +29,7 @@ export class MachineController {
   ) {
     this.navigateToMachine = deps.navigateToMachine;
     this.captureNavigation = deps.captureNavigation;
+    this.onMachineForgotten = deps.onMachineForgotten;
     this.browserErrors = new BrowserErrorReporter(getState, setState);
   }
 
@@ -36,6 +39,9 @@ export class MachineController {
       const machines = await api.machines();
       const selectedMachine = await this.selectInitialMachine(machines, routeMachineId);
       const machineIds = new Set(machines.map((machine) => machine.id));
+      for (const previous of this.getState().machines) {
+        if (!machineIds.has(previous.id)) this.onMachineForgotten?.(previous.id);
+      }
       for (const error of Object.values(this.getState().browserErrors)) {
         if (error.scope.kind !== "global" && !machineIds.has(error.scope.machineId)) this.browserErrors.discard(machineBrowserErrorScope(error.scope.machineId));
       }
@@ -159,6 +165,7 @@ export class MachineController {
     }
     try {
       await api.deleteMachine(machine.id);
+      this.onMachineForgotten?.(machine.id);
       this.invalidateMachineIdentity(machine.id);
       this.pendingIdentityEdits.delete(machine.id);
       const machines = this.getState().machines.filter((candidate) => candidate.id !== machine.id);
