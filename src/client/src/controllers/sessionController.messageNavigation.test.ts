@@ -168,10 +168,10 @@ describe("SessionController message navigation history", () => {
       h.transcriptSnapshot.mockImplementation(() => { readStarted.resolve(undefined); return response.promise; });
       const loading = h.controller.loadAllMessages();
       await readStarted.promise;
-      expect(h.state().messages.at(-1)?.parts).toEqual([{ type: "text", text: "Live" }]);
+      expect(h.state().messages.at(-1)?.parts).toEqual([{ type: "text", text: "Live", partIndex: 0 }]);
       response.resolve(snapshot(tail, { partial: { role: "assistant", streamId: "stream", content: "Live" } }));
       await loading;
-      expect(h.state().messages.at(-1)?.parts).toEqual([{ type: "text", text: "Live" }]);
+      expect(h.state().messages.at(-1)?.parts).toEqual([{ type: "text", text: "Live", partIndex: 0 }]);
     } finally { h.controller.dispose(); }
   });
 

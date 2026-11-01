@@ -852,6 +852,8 @@ export function parseSessionStreamEvent(value: unknown): SessionUiEvent {
       return { type: "session.created", session: parseSessionInfo(record["session"]) };
     case "session.tree.changed":
       return { type: "session.tree.changed" };
+    case "session.history.refresh":
+      return { type: "session.history.refresh" };
     case "pi.event":
       return { type: "pi.event", eventType: requireString(record, "eventType") };
     default:
@@ -2281,6 +2283,12 @@ export function parseAccepted(value: unknown): { accepted: true } {
   const record = requireRecord(value);
   if (record["accepted"] !== true) throw new Error("Expected accepted response");
   return { accepted: true };
+}
+
+export function parseEdited(value: unknown): { edited: true } {
+  const record = requireRecord(value);
+  if (record["edited"] !== true) throw new Error("Expected edited response");
+  return { edited: true };
 }
 
 export function parseSavedAttachments(value: unknown): SavedPromptAttachment[] {

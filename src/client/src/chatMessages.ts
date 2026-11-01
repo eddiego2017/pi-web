@@ -32,12 +32,15 @@ export function withMessageMeta(line: ChatLine, rawMessage: unknown): ChatLine {
   const meta = normalizeMeta(rawMessage);
   const entryId = getString(rawMessage, "entryId");
   const streamId = getString(rawMessage, "streamId");
+  const editText = line.role === "user" && getString(rawMessage, "role") === "user" && entryId !== undefined && entryId !== ""
+    ? rawUserText(getProperty(rawMessage, "content")) : "";
   if (meta === undefined && entryId === undefined && streamId === undefined) return line;
   return {
     ...line,
     ...(streamId === undefined ? {} : { streamId }),
     ...(meta === undefined ? {} : { meta }),
     ...(entryId === undefined || entryId === "" ? {} : { entryId }),
+    ...(editText === "" ? {} : { editText }),
   };
 }
 
@@ -150,6 +153,16 @@ function normalizeSource(message: unknown): ChatLine["source"] | undefined {
   return undefined;
 }
 
+function rawUserText(content: unknown): string {
+  if (typeof content === "string") return content;
+  return Array.isArray(content) ? content.flatMap((part) => getString(part, "type") === "text" ? [getString(part, "text") ?? ""] : []).join("\n\n") : "";
+}
+
+function normalizeEntryId(message: unknown): string | undefined {
+  const entryId = getString(message, "entryId");
+  return entryId === "" ? undefined : entryId;
+}
+
 function normalizeMeta(message: unknown): ChatLine["meta"] | undefined {
   const timestamp = normalizeTimestamp(getProperty(message, "timestamp"));
   const model = normalizeModel(message);
@@ -212,21 +225,26 @@ function normalizeRole(role: unknown): ChatLine["role"] {
 function normalizeContent(content: unknown, message: unknown): ChatPart[] {
   const askUserRecord = askUserRecordPart(message);
   if (askUserRecord !== undefined) return [askUserRecord];
+  // Preserve SDK content indexes before filtering, tool coalescing or CAS splits.
+  // A stream's later identity handoff supplies the entry ID, not these indexes.
+  const hasAssistantIdentity = getString(message, "role") === "assistant"
+    && (normalizeEntryId(message) !== undefined || getString(message, "streamId") !== undefined);
   if (typeof content === "string") {
     const displayText = getString(message, "displayText");
-    return content === "" ? [] : referenceTextParts(content, displayText);
+    return content === "" ? [] : referenceTextParts(content, displayText, hasAssistantIdentity ? 0 : undefined);
   }
   if (!Array.isArray(content)) return objectFallback(content);
 
-  return content.flatMap((part): ChatPart[] => {
+  return content.flatMap((part, partIndex): ChatPart[] => {
     const type = getString(part, "type");
     const text = getString(part, "text");
     const displayText = getString(part, "displayText");
     const display = displayText === undefined ? {} : { displayText };
-    if (type === "text") return text !== undefined && text !== "" ? referenceTextParts(text, displayText) : [];
+    const contentIndex = hasAssistantIdentity ? { partIndex } : {};
+    if (type === "text") return text !== undefined && text !== "" ? referenceTextParts(text, displayText, contentIndex.partIndex) : [];
     if (type === "thinking") {
       const thinking = getString(part, "thinking") ?? text;
-      return thinking !== undefined && thinking !== "" ? [{ type: "thinking", text: thinking, ...display }] : [];
+      return thinking !== undefined && thinking !== "" ? [{ type: "thinking", text: thinking, ...display, ...contentIndex }] : [];
     }
     if (type === "toolCall") {
       const toolName = getString(part, "name") ?? "tool";
@@ -293,19 +311,22 @@ function parsedAskUserRecord(value: unknown): Extract<ChatPart, { type: "askUser
   }
 }
 
-function referenceTextParts(text: string, displayText?: string): ChatPart[] {
+function referenceTextParts(text: string, displayText?: string, partIndex?: number): ChatPart[] {
   const references = parseImageMediaReferences(text);
-  if (references.length === 0) return [{ type: "text", text, ...(displayText === undefined ? {} : { displayText }) }];
+  const editableIndex = partIndex === undefined ? {} : { partIndex };
+  if (references.length === 0) return [{ type: "text", text, ...editableIndex, ...(displayText === undefined ? {} : { displayText }) }];
+  // Media display fragments must still edit the complete canonical text block.
+  const editing = partIndex === undefined ? {} : { partIndex, editText: text };
   const parts: ChatPart[] = [];
   let cursor = 0;
   for (const reference of references) {
     const before = text.slice(cursor, reference.start);
-    if (before !== "") parts.push({ type: "text", text: before });
+    if (before !== "") parts.push({ type: "text", text: before, ...editing });
     parts.push({ type: "media", kind: "image", ref: reference.ref, name: reference.name, mimeType: reference.mimeType, size: reference.size });
     cursor = reference.end;
   }
   const after = text.slice(cursor);
-  if (after !== "") parts.push({ type: "text", text: after });
+  if (after !== "") parts.push({ type: "text", text: after, ...editing });
   return parts;
 }
 
@@ -343,6 +364,7 @@ function coalesceToolExecutions(lines: ChatLine[]): ChatLine[] {
       ...(line.streamId === undefined ? {} : { streamId: line.streamId }),
       ...(line.mediaToolCallIds === undefined ? {} : { mediaToolCallIds: line.mediaToolCallIds }),
       ...(line.entryId === undefined ? {} : { entryId: line.entryId }),
+      ...(line.editText === undefined ? {} : { editText: line.editText }),
       ...(line.source === undefined ? {} : { source: line.source }),
       ...(line.meta === undefined ? {} : { meta: line.meta }),
     };

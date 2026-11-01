@@ -82,6 +82,17 @@ describe("SessionActivityMarker", () => {
     expect((await contents()).updatedAt).toBe(now);
   });
 
+  it("forces a fresh ownership check before a history mutation inside the idle throttle window", async () => {
+    const observer = service("observer");
+    await observer.refresh(file, false);
+    await writeFile(sidecar, JSON.stringify({ owner: "new-owner", updatedAt: now }));
+    await observer.refresh(file, false);
+    expect(observer.isActiveElsewhere(file)).toBe(false);
+    await observer.refresh(file, false, { force: true });
+    expect(observer.isActiveElsewhere(file)).toBe(true);
+    expect((await contents()).owner).toBe("new-owner");
+  });
+
   it("expires crashed owners after fifteen seconds, without idle observers claiming stale markers", async () => {
     await writeFile(sidecar, JSON.stringify({ owner: "crashed", updatedAt: now }));
     const observer = service("observer");

@@ -872,6 +872,10 @@ describe("API parsers", () => {
     expect(() => parseSessionStreamEvent({ type: "message.identity", entryId: "", streamId: "stream" })).toThrow();
   });
 
+  it("accepts payload-free history refreshes from persisted message mutations", () => {
+    expect(parseSessionStreamEvent({ type: "session.history.refresh" })).toEqual({ type: "session.history.refresh" });
+  });
+
   it("rebuilds a payload-free tree invalidation and rejects retired tree result events", () => {
     expect(parseSessionStreamEvent({ type: "session.tree.changed", result: { editorText: "ignored" } })).toEqual({ type: "session.tree.changed" });
     for (const type of ["session.tree.navigated", "session.tree.forked"]) {

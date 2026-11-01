@@ -31,7 +31,7 @@ export class SessionActivityMarker {
     this.onError = options.onError;
   }
 
-  async refresh(sessionFile: string | undefined, busy: boolean): Promise<void> {
+  async refresh(sessionFile: string | undefined, busy: boolean, options: { force?: boolean } = {}): Promise<void> {
     if (sessionFile === undefined || sessionFile === "" || this.disposal) return;
     let entry = this.entries.get(sessionFile);
     if (!entry) {
@@ -41,7 +41,7 @@ export class SessionActivityMarker {
     const state = entry;
     await this.enqueue(state, async () => {
       const now = this.now();
-      if (state.busy === busy && state.refreshedAt !== undefined && now - state.refreshedAt < 2_000) return;
+      if (options.force !== true && state.busy === busy && state.refreshedAt !== undefined && now - state.refreshedAt < 2_000) return;
       state.busy = busy;
       state.refreshedAt = now;
       // Keep the last known activity visible until the filesystem read completes.

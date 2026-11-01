@@ -1634,6 +1634,14 @@ export type SessionStreamToolSnapshotEvent =
   | Extract<SessionUiEventBody, { type: "tool.start" }>
   | Extract<SessionUiEventBody, { type: "tool.update" }>;
 
+export interface SessionRegenerateResponse {
+  accepted: true;
+}
+
+export interface SessionEditMessageResponse {
+  edited: true;
+}
+
 /** History, status, partial, and running tools captured at one watermark for refresh/replay. */
 export interface SessionTranscriptSnapshot extends SessionStreamSnapshot {
   page: MessagePage;
@@ -1679,6 +1687,7 @@ type SessionUiEventBody =
   | { type: "session.diagnostic"; message: string }
   | { type: "dialog.opened"; dialog: PendingExtensionDialog }
   | { type: "dialog.closed"; dialogId: string; reason: ExtensionDialogCloseReason; answer?: ExtensionDialogAnswer }
+  | { type: "session.history.refresh" }
   | { type: "session.name"; sessionId: string; name?: string }
   | { type: "session.created"; session: SessionInfo }
   /** The selected branch/runtime changed; clients refresh reads without changing local selection or drafts. */

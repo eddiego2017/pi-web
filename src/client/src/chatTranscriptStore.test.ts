@@ -81,7 +81,7 @@ describe("ChatTranscriptStore", () => {
         { type: "tool.update", toolCallId: "call", toolName: "bash", text: "progress" },
       ],
     });
-    expect(messages.find((line) => line.streamId === "stream" && line.role === "assistant")?.parts).toEqual([{ type: "text", text: "Working" }]);
+    expect(messages.find((line) => line.streamId === "stream" && line.role === "assistant")?.parts).toEqual([{ type: "text", text: "Working", partIndex: 0 }]);
     expect(messages.flatMap((line) => line.parts).filter((part) => part.type === "toolExecution")).toMatchObject([
       { toolCallId: "call", status: "running", resultText: "progress", args: { command: "pwd" } },
     ]);

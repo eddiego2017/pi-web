@@ -46,6 +46,20 @@ const MAX_NOTIFICATION_CWD_LENGTH = 32 * 1024;
 const MAX_NOTIFICATION_DAEMON_ID_LENGTH = 512;
 const MAX_NOTIFICATION_ID_LENGTH = 1024;
 
+interface RegenerateRequestBody {
+  cwd?: unknown;
+  entryId?: unknown;
+  expectedLeafId?: unknown;
+}
+
+interface EditMessageRequestBody {
+  cwd?: unknown;
+  entryId?: unknown;
+  partIndex?: unknown;
+  text?: unknown;
+  expectedLeafId?: unknown;
+}
+
 export function registerSessionRoutes(app: FastifyInstance, sessions: SessionRouteService, eventHub: SessionEventHub, prefix = ""): void {
   app.get<{ Querystring: SessionQuery }>(`${prefix}/sessions`, async (request, reply) => {
     if (request.query.cwd === undefined || request.query.cwd === "") return reply.code(400).send({ error: "cwd query parameter is required" });
@@ -490,6 +504,24 @@ export function registerSessionRoutes(app: FastifyInstance, sessions: SessionRou
     }
   });
 
+  app.post<{ Params: { sessionId: string }; Body: RegenerateRequestBody | undefined }>(`${prefix}/sessions/:sessionId/regenerate`, async (request, reply) => {
+    try {
+      const body = optionalRecord(request.body);
+      return await sessions.regenerate(sessionRefFromBody(request.params.sessionId, body), requireNonEmptyString(body, "entryId"), requireNullableString(body, "expectedLeafId"));
+    } catch (error) {
+      return reply.code(mutationErrorStatus(error)).send({ error: errorMessage(error) });
+    }
+  });
+
+  app.patch<{ Params: { sessionId: string }; Body: EditMessageRequestBody | undefined }>(`${prefix}/sessions/:sessionId/message`, async (request, reply) => {
+    try {
+      const body = optionalRecord(request.body);
+      return await sessions.editMessage(sessionRefFromBody(request.params.sessionId, body), requireNonEmptyString(body, "entryId"), optionalInteger(body, "partIndex"), requireString(body, "text"), requireNullableString(body, "expectedLeafId"));
+    } catch (error) {
+      return reply.code(mutationErrorStatus(error)).send({ error: errorMessage(error) });
+    }
+  });
+
   app.post<{ Params: { sessionId: string }; Body: { cwd?: unknown; text?: unknown } | undefined }>(`${prefix}/sessions/:sessionId/shell`, async (request, reply) => {
     try {
       const body = optionalRecord(request.body);
@@ -885,6 +917,12 @@ function optionalNumber(value: string | undefined): number | undefined {
   if (value === undefined || value === "") return undefined;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function optionalInteger(record: Record<string, unknown>, field: string): number | undefined {
+  const value = record[field];
+  if (value === undefined) return undefined;
+  return requireNonNegativeSafeInteger(value, field);
 }
 
 function isSessionModelScopeMode(value: unknown): value is SessionModelScopeMode {

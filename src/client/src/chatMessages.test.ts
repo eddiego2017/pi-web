@@ -82,6 +82,21 @@ describe("chat message normalization", () => {
     ]);
   });
 
+  it("retains the complete raw user text independently of display parts for editing", () => {
+    const reference = `![PI WEB image: image.png](pi-web-media:sha256:${"a".repeat(64)} "image/png 68")`;
+    const content = [
+      { type: "text", text: "Original caption", displayText: "Visible caption" },
+      { type: "text", text: reference },
+      imageReference,
+      { type: "text", text: "Following text" },
+    ];
+    const [line] = normalizeMessages([{ role: "user", entryId: "user-1", content }]);
+    const rawText = `Original caption\n\n${reference}\n\nFollowing text`;
+    expect(line?.editText).toBe(rawText);
+    expect(groupChatMessages(line === undefined ? [] : [line]).every((group) => group.kind === "group"
+      ? group.messages.every(({ message }) => message.editText === rawText) : group.message.editText === rawText)).toBe(true);
+  });
+
   it("preserves already-normalized chat lines", () => {
     const line = { role: "assistant" as const, parts: [{ type: "text" as const, text: "cached" }] };
 

@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import { readFile, writeFile } from "node:fs/promises";
+import { rewriteSessionMessageText } from "./sessionMessageEdit.js";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentMessage, StreamFn } from "@earendil-works/pi-agent-core";
 import type { McpAuthServerOption, McpAuthServersResponse, OAuthFlowState, SessionActivity, SessionQueueMessageMutation } from "../../shared/apiTypes.js";
@@ -94,6 +95,8 @@ import type {
   SessionUnreadAcknowledgeRequest,
   SessionUnreadCatalogSnapshot,
   SessionWarning,
+  SessionEditMessageResponse,
+  SessionRegenerateResponse,
 } from "../../shared/apiTypes.js";
 import type { SessionDefaults, SessionDefaultsUpdate } from "../../shared/apiTypes.js";
 import { parseSessionDefaults, parseSessionDefaultsUpdate } from "../../shared/sessionDefaults.js";
@@ -440,10 +443,8 @@ export interface PiSessionManagerGateway {
   /** Search projection of the same SessionSummaryScanner and memo as listing. */
   listSearchCandidates?(cwd: string, signal?: AbortSignal): Promise<Omit<PiSessionListEntry, "allMessagesText">[]>;
   /**
-   * Drop any cached listing summary for a session file that was rewritten in
-   * place (detach clears the header while keeping the inode): file identity
-   * and size checks cannot detect such rewrites, so the scanner memo must be
-   * told explicitly.
+   * Drop listing and transcript snapshots after rewriting a session file.
+   * Equal-size, same-mtime rewrites are invisible to stat-only cache checks.
    */
   invalidateSessionFile(sessionFile: string): void;
   /**
@@ -562,6 +563,8 @@ export interface PiAgentSession {
    * support synchronous lossless mutation without widening existing fakes.
    */
   agent: { streamFunction: StreamFn } & Partial<QueueAgent>;
+  /** Re-project finalized context after changing the canonical manager's leaf. */
+  refreshContext(): void;
 }
 
 export interface PiSessionRuntime {
@@ -1422,7 +1425,7 @@ export class PiSessionService implements SessionRouteService {
           return projectSessionTree(session.sessionManager.getTree(), session.sessionManager.getLeafId());
         },
         hasActiveWork: (session) => this.hasActiveWork(session),
-        isTreeNavigationActive: (session) => this.treeNavigations.has(session),
+        isTreeNavigationActive: (session) => this.treeNavigations.has(session) || this.messageEdits.has(session.sessionId),
         runSessionReplacement: (session, operation) => this.runTreeExclusiveOperation(
           [{ sessionId: session.sessionId, session }],
           "Stop current session activity before replacing the session",
@@ -3381,7 +3384,98 @@ export class PiSessionService implements SessionRouteService {
   async runCommand(ref: PiSessionRef, text: string): Promise<ClientCommandResult> {
     await this.assertWritable(ref);
     const active = await this.getActive(ref);
+    if (this.messageEdits.has(active.runtime.session.sessionId)) throw new Error("Stop current session activity before running a command");
     return this.commandService.run(active.runtime.session.sessionId, text);
+  }
+
+  async regenerate(ref: PiSessionRef, assistantEntryId: string, expectedLeafId: string | null): Promise<SessionRegenerateResponse> {
+    if (this.isTreeExclusiveSessionIdentityActive(ref.id)) throw new Error("Stop current session activity before regenerating");
+    await this.assertWritable(ref);
+    const session = await this.getOrOpen(ref);
+    return this.runTreeExclusiveOperation(
+      [{ sessionId: session.sessionId, session }],
+      "Stop current session activity before regenerating",
+      async () => {
+        this.treeNavigations.add(session);
+        try {
+          await this.assertHistoryMutationLeaf(session, expectedLeafId);
+          assertAssistantRegenerationTarget(session, assistantEntryId);
+          // Pi 1.4 exposes no session-level continuation without a new message.
+          // Agent.continue() skips run preparation, recovery, and settlement.
+          // Reject before changing the leaf or queues; custom messages are not
+          // equivalent because they change context and the start-hook trigger.
+          throw new Error("Regeneration is unavailable: Pi does not expose a public session-level continuation API that preserves the existing user entry and extension lifecycle. Use session tree navigation to resubmit the prompt as a new branch.");
+        } finally {
+          this.treeNavigations.delete(session);
+          if (this.isCurrentActiveSession(session)) this.flushDeferredTreeNavigationWork(session);
+        }
+      },
+    );
+  }
+
+  async editMessage(ref: PiSessionRef, entryId: string, partIndex: number | undefined, text: string, expectedLeafId: string | null): Promise<SessionEditMessageResponse> {
+    if (this.isTreeExclusiveSessionIdentityActive(ref.id)) throw new Error("Stop current session activity before editing messages");
+    await this.assertWritable(ref);
+    const session = await this.getOrOpen(ref);
+    const sessionId = session.sessionId;
+    await this.runTreeExclusiveOperation(
+      [{ sessionId, session }],
+      "Stop current session activity before editing messages",
+      async () => {
+        this.messageEdits.add(sessionId);
+        try {
+          const persistedLeafId = await this.assertHistoryMutationLeaf(session, expectedLeafId);
+          const branch = session.sessionManager.getBranch();
+          if (!branch.some((entry) => isRecord(entry) && entry["id"] === entryId)) throw new Error("Message is no longer on the active branch");
+          const sessionFile = session.sessionFile ?? session.sessionManager.getSessionFile();
+          if (sessionFile === undefined) throw new Error("Session is not persisted");
+          await rewriteSessionMessageText(sessionFile, entryId, partIndex, text, persistedLeafId);
+          this.sessionManager.invalidateSessionFile(sessionFile);
+          // Never keep an SDK manager with the pre-edit canonical projection.
+          // Close before rebuilding; a failed reopen leaves a recoverable file,
+          // not a stale runtime that could append over the saved edit.
+          try {
+            const priorGeneration = this.notificationGenerationBySession.get(session);
+            await this.closeActive(sessionId, priorGeneration === undefined ? CLEAR_RUNTIME_NOTIFICATIONS : DEFER_RUNTIME_NOTIFICATIONS);
+            const candidate = priorGeneration === undefined ? undefined
+              : this.notificationStore.beginReplacement(priorGeneration, notificationIdentityForSession(session));
+            const selectedLeaf = this.unpersistedTreeBranchLeaves.has(session) ? session.sessionManager.getLeafId() : undefined;
+            let reopened: PiAgentSession | undefined;
+            try {
+              reopened = (await this.openExistingSession(sessionId, ref.cwd, () => {
+                const manager = this.sessionManager.open(sessionFile);
+                if (selectedLeaf !== undefined) setSessionTreeLeaf(manager, selectedLeaf);
+                return manager;
+              }, candidate === undefined ? {} : { notificationGeneration: candidate })).runtime.session;
+              reopened.refreshContext();
+              if (candidate !== undefined) this.publishNotificationMutations(this.notificationStore.commitReplacement(candidate));
+            } catch (error: unknown) {
+              // A failed projection must not leave a writable runtime whose
+              // context disagrees with the successfully saved transcript.
+              try {
+                if (reopened !== undefined) await this.closeActive(sessionId, DEFER_RUNTIME_NOTIFICATIONS);
+              } finally {
+                if (candidate !== undefined) this.publishNotificationMutations(this.notificationStore.abortReplacement(candidate));
+              }
+              throw error;
+            }
+            if (selectedLeaf !== undefined && reopened.sessionManager.getLeafId() === selectedLeaf) {
+              this.unpersistedTreeBranchLeaves.set(reopened, selectedLeaf);
+            }
+            this.reconcileRuntimeMessageCount(reopened);
+            this.publishActivity(reopened, { kind: "idle" }, "idle");
+          } finally {
+            this.events.publish(sessionId, { type: "session.tree.changed" });
+            this.events.publish(sessionId, { type: "session.history.refresh" });
+          }
+        } finally {
+          this.messageEdits.delete(sessionId);
+          if (this.isCurrentActiveSession(session)) this.flushDeferredTreeNavigationWork(session);
+          else this.deferredGeneratedSessionNames.delete(session);
+        }
+      },
+    );
+    return { edited: true };
   }
 
   async respondToCommand(ref: PiSessionRef, requestId: string, value: string): Promise<ClientCommandResult> {
@@ -3822,7 +3916,9 @@ export class PiSessionService implements SessionRouteService {
   }
 
   async detachParent(ref: PiSessionRef): Promise<void> {
+    if (this.messageEdits.has(ref.id)) throw new Error("Stop current session activity before detaching");
     const session = await this.getOrOpen(ref);
+    this.assertTreeNavigationInactive(session, "detach the session");
     const sessionFile = session.sessionFile;
     if (sessionFile === undefined || sessionFile === "") throw new Error("Session is not persisted");
     await clearParentSession(sessionFile);
@@ -4297,6 +4393,8 @@ export class PiSessionService implements SessionRouteService {
     const pending = this.pendingSessionOpens.get(JSON.stringify([canonicalizeStoredCwd(ref.cwd), active?.runtime.session.sessionId ?? ref.id]));
     if (pending !== undefined) return pending.promise;
     if (active !== undefined) return active;
+    // Only editMessage owns the gap between closing and reopening its runtime.
+    if (this.messageEdits.has(ref.id)) throw new Error("Stop current session activity before accessing the session");
 
     const archived = await this.getArchived(ref);
     if (archived?.archivePath !== undefined) {
@@ -5119,7 +5217,7 @@ export class PiSessionService implements SessionRouteService {
 
   private applyGeneratedSessionName(session: PiAgentSession, name: string | undefined): void {
     if (name === undefined || session.sessionName !== undefined) return;
-    if (this.treeNavigations.has(session)) {
+    if (this.treeNavigations.has(session) || this.messageEdits.has(session.sessionId)) {
       this.deferredGeneratedSessionNames.set(session, name);
       return;
     }
@@ -5284,8 +5382,36 @@ export class PiSessionService implements SessionRouteService {
     return undefined;
   }
 
+  private readonly messageEdits = new Set<string>();
+
+  private async assertHistoryMutationLeaf(session: PiAgentSession, expectedLeafId: string | null): Promise<string | null | undefined> {
+    const stale = () => new Error("The session changed. Refresh the conversation and try again.");
+    if (session.sessionManager.getLeafId() !== expectedLeafId) throw stale();
+    await this.assertWritable({ id: session.sessionId, cwd: session.sessionManager.getCwd() });
+    const path = session.sessionFile ?? session.sessionManager.getSessionFile();
+    await this.activityMarker.refresh(path, false, { force: true });
+    if (this.activityMarker.isActiveElsewhere(path)) throw new Error("This session is active in another Pi process. Stop it before changing history.");
+    // A bare branch selection differs from disk's last append. Compare the
+    // complete manager snapshot so external appends still invalidate that view.
+    const entries = session.sessionManager.getEntries?.();
+    let persistedLeafId: string | null | undefined = expectedLeafId;
+    if (this.unpersistedTreeBranchLeaves.has(session)) {
+      persistedLeafId = entries === undefined ? undefined : getString(entries.at(-1), "id") ?? null;
+    }
+    if (path !== undefined && this.sessionManager.readBranch !== undefined) {
+      const branch = await this.sessionManager.readBranch(path);
+      if (branch !== undefined) {
+        const diskLeafId = getString(branch.at(-1), "id") ?? null;
+        if (persistedLeafId !== undefined && diskLeafId !== persistedLeafId) throw stale();
+        persistedLeafId = diskLeafId;
+      }
+    }
+    if (!this.isCurrentActiveSession(session) || session.sessionManager.getLeafId() !== expectedLeafId) throw stale();
+    return persistedLeafId;
+  }
+
   private assertTreeNavigationInactive(session: PiAgentSession, action: string): void {
-    if (this.treeNavigations.has(session)) throw new Error(`Cannot ${action} while session tree navigation is active`);
+    if (this.treeNavigations.has(session) || this.messageEdits.has(session.sessionId)) throw new Error(`Cannot ${action} while session tree navigation is active`);
   }
 
   private async runSessionEntryMutation<T>(session: PiAgentSession, action: string, operation: () => Promise<T>): Promise<T> {
@@ -5522,6 +5648,7 @@ export class PiSessionService implements SessionRouteService {
   private hasQueuedMessageText(session: PiAgentSession, text: string): boolean {
     return this.queuedMessages(session).some((message) => message.text === text);
   }
+
 }
 
 function previewResponseFromPlan(plan: SessionCleanupPlan): ClientSessionCleanupPreviewResponse {
@@ -6087,6 +6214,37 @@ function setSessionTreeLeaf(manager: PiSessionManager, leafId: string | null): v
 
 function transcriptBranchIncludesEntry(entries: readonly unknown[], entryId: string): boolean {
   return entries.some((entry) => isRecord(entry) && entry["id"] === entryId);
+}
+
+function assertAssistantRegenerationTarget(session: PiAgentSession, assistantEntryId: string): void {
+  const branch = session.sessionManager.getBranch();
+  const assistantIndex = branch.findIndex((entry) => isRecord(entry) && entry["id"] === assistantEntryId);
+  if (assistantIndex < 0) throw new Error("Assistant message is not on the current branch");
+  const lastAssistant = [...branch].reverse().find(isAssistantMessageEntry);
+  if (!isRecord(lastAssistant) || lastAssistant["id"] !== assistantEntryId) throw new Error("Can only regenerate the last assistant message");
+  if (branch.slice(assistantIndex + 1).some(isUserMessageEntry)) throw new Error("A newer user message follows this response. Refresh the conversation.");
+  for (let index = assistantIndex - 1; index >= 0; index -= 1) {
+    const entry = branch[index];
+    if (!isUserMessageEntry(entry)) continue;
+    const id = getString(entry, "id");
+    if (id === undefined || id === "") break;
+    return;
+  }
+  throw new Error("Cannot regenerate: no preceding user message found");
+}
+
+function isUserMessageEntry(entry: unknown): entry is Record<string, unknown> {
+  return isMessageEntryWithRole(entry, "user");
+}
+
+function isAssistantMessageEntry(entry: unknown): entry is Record<string, unknown> {
+  return isMessageEntryWithRole(entry, "assistant");
+}
+
+function isMessageEntryWithRole(entry: unknown, role: "user" | "assistant"): entry is Record<string, unknown> {
+  if (!isRecord(entry) || entry["type"] !== "message") return false;
+  const message = entry["message"];
+  return isRecord(message) && message["role"] === role;
 }
 
 /** custom entry type used to persist parent -> child subsession links outside LLM context. */

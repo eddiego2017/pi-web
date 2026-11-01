@@ -307,7 +307,7 @@ test("native CAS audio playback survives identity handoff, navigation, same-sess
     await page.evaluate(() => window.chatMediaRetention.completeNeighbor());
     await expectPlaybackRetained("neighbor message.end");
     const completed = await page.evaluate(() => window.chatMediaRetention.state());
-    expect(completed.messages.find((line) => line.streamId === "retention-neighbor")?.parts).toEqual([{ type: "text", text: "Finished" }]);
+    expect(completed.messages.find((line) => line.streamId === "retention-neighbor")?.parts).toEqual([{ type: "text", text: "Finished", partIndex: 0 }]);
     expect(completed.current?.entryId).toBe("cas-first");
     await page.evaluate(() => window.chatMediaRetention.handoffNeighbor());
     await expectPlaybackRetained("neighbor message.identity");

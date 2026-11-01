@@ -114,10 +114,12 @@ class SettingsAwarePiSessionManagerGateway implements PiSessionManagerGateway {
   }
 
   invalidateSessionFile(sessionFile: string): void {
-    // Detach is the only flow that rewrites a session file in place (keeping
-    // the inode), and the summary memo cannot detect such rewrites from
-    // identity + size alone. Drop the entry so the next listing re-reads it.
+    // Message editing and detach rewrite an existing session file. Drop both
+    // projections explicitly, including equal-size rewrites on the same inode.
     this.summaryScanner.invalidate(sessionFile);
+    this.transcriptBranches.invalidate(sessionFile);
+    // Detached readers may finish, but must not repopulate a rewritten file's cache.
+    this.pendingTranscriptBranches.delete(sessionFile);
   }
 
   create(cwd: string, options?: { parentSession?: string }): PiSessionManager {
@@ -144,9 +146,9 @@ class SettingsAwarePiSessionManagerGateway implements PiSessionManagerGateway {
     if (cached !== undefined) return cached;
     const pending = this.pendingTranscriptBranches.get(path);
     if (pending !== undefined) return pending;
-    const read = this.readSnapshot(path, file, signature)
+    const read: Promise<TranscriptBranchSnapshot | undefined> = this.readSnapshot(path, file, signature)
       .then((snapshot) => {
-        this.transcriptBranches.set(path, snapshot);
+        if (this.pendingTranscriptBranches.get(path) === read) this.transcriptBranches.set(path, snapshot);
         return snapshot;
       })
       .catch((error: unknown) => {
@@ -154,7 +156,7 @@ class SettingsAwarePiSessionManagerGateway implements PiSessionManagerGateway {
         if (isNodeErrorWithCode(error, "ENOENT")) return undefined;
         throw error;
       })
-      .finally(() => { this.pendingTranscriptBranches.delete(path); });
+      .finally(() => { if (this.pendingTranscriptBranches.get(path) === read) this.pendingTranscriptBranches.delete(path); });
     this.pendingTranscriptBranches.set(path, read);
     return read;
   }

@@ -1013,6 +1013,36 @@ describe("session routes", () => {
     }
   });
 
+  it("routes regenerate and message edits with normalized workspace context", async () => {
+    const routeApp = Fastify({ logger: false });
+    await routeApp.register(fastifyWebsocket);
+    const eventHub = new SessionEventHub();
+    const routeService = new CapturingRouteSessionService();
+    registerSessionRoutes(routeApp, routeService, eventHub);
+
+    try {
+      const requestCwd = resolve("/repo");
+      const regenerateResponse = await routeApp.inject({ method: "POST", url: "/sessions/session-1/regenerate", payload: { cwd: requestCwd, entryId: "assistant-1", expectedLeafId: "leaf-1" } });
+      const editResponse = await routeApp.inject({ method: "PATCH", url: "/sessions/session-1/message", payload: { cwd: requestCwd, entryId: "assistant-1", partIndex: 2, text: "updated", expectedLeafId: "leaf-1" } });
+
+      expect(regenerateResponse.statusCode).toBe(200);
+      expect(regenerateResponse.json()).toEqual({ accepted: true });
+      expect(editResponse.statusCode).toBe(200);
+      expect(editResponse.json()).toEqual({ edited: true });
+      expect(routeService.regenerateCalls).toEqual([{ lookup: { id: "session-1", cwd: requestCwd }, entryId: "assistant-1", expectedLeafId: "leaf-1" }]);
+      expect(routeService.editCalls).toEqual([{ lookup: { id: "session-1", cwd: requestCwd }, entryId: "assistant-1", partIndex: 2, text: "updated", expectedLeafId: "leaf-1" }]);
+      const missingLeaf = await routeApp.inject({ method: "POST", url: "/sessions/session-1/regenerate", payload: { cwd: requestCwd, entryId: "assistant-1" } });
+      const invalidPart = await routeApp.inject({ method: "PATCH", url: "/sessions/session-1/message", payload: { cwd: requestCwd, entryId: "assistant-1", partIndex: -1, text: "", expectedLeafId: null } });
+      expect(missingLeaf.statusCode).toBe(400);
+      expect(invalidPart.statusCode).toBe(400);
+      expect(routeService.regenerateCalls).toHaveLength(1);
+      expect(routeService.editCalls).toHaveLength(1);
+    } finally {
+      await routeService.dispose();
+      await routeApp.close();
+    }
+  });
+
   it("passes cwd when per-session routes include workspace context", async () => {
     const routeApp = Fastify({ logger: false });
     await routeApp.register(fastifyWebsocket);
@@ -1588,6 +1618,8 @@ class CapturingRouteSessionService implements SessionRouteService {
   readonly searchCalls: Parameters<SessionRouteService["search"]>[0][] = [];
   askError: Error | undefined;
   dialogError: Error | undefined;
+  readonly regenerateCalls: { lookup: SessionRouteRef; entryId: string; expectedLeafId: string | null }[] = [];
+  readonly editCalls: { lookup: SessionRouteRef; entryId: string; partIndex: number | undefined; text: string; expectedLeafId: string | null }[] = [];
   reloadError: Error | undefined;
   clearQueueError: Error | undefined;
 
@@ -1697,6 +1729,16 @@ class CapturingRouteSessionService implements SessionRouteService {
   searchStream(request: Parameters<SessionRouteService["searchStream"]>[0]): AsyncGenerator<SessionSearchStreamEvent> {
     this.searchCalls.push(request);
     return routeSearchStream();
+  }
+
+  regenerate(lookup: SessionRouteRef, entryId: string, expectedLeafId: string | null) {
+    this.regenerateCalls.push({ lookup, entryId, expectedLeafId });
+    return Promise.resolve({ accepted: true as const });
+  }
+
+  editMessage(lookup: SessionRouteRef, entryId: string, partIndex: number | undefined, text: string, expectedLeafId: string | null) {
+    this.editCalls.push({ lookup, entryId, partIndex, text, expectedLeafId });
+    return Promise.resolve({ edited: true as const });
   }
 
   dismissWarning(lookup: SessionRouteRef, dismissId: string): Promise<SessionStatus> {

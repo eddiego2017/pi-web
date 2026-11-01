@@ -7,7 +7,10 @@ import { createAssistantMessageEventStream, type AssistantMessage } from "@earen
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, type BoundaryResult, type BoundaryState, type ExtensionFactory, type SessionBoundaryDraft } from "../../piSdk.js";
 import { describe, expect, it, vi } from "vitest";
 import { chatMediaFromToolDetails } from "../../shared/chatMedia.js";
+import { imageMediaReferenceMarkdown } from "../../shared/mediaReferences.js";
 import { createTestModelRuntime, testModel } from "../sessions/piSessionService.testSupport.js";
+import { normalizeMessages } from "../../client/src/chatMessages.js";
+import { rewriteSessionMessageText } from "../sessions/sessionMessageEdit.js";
 import { createSendMediaToolDefinition } from "../sessions/sendMediaTool.js";
 import { LocalCasMediaStore } from "./localCasMediaStore.js";
 import { createMediaReferenceResourceLoaderOptions } from "./mediaReferenceExtension.js";
@@ -85,6 +88,71 @@ describe("durable media through the selected SDK", () => {
       expect(media).toMatchObject([{ kind: "audio" }]);
       expect(media?.[0]?.ref).toMatch(/^sha256:[a-f0-9]{64}$/u);
       expect(session.messages.some((message) => message.role === "toolResult" && message.content.some((part) => part.type === "image"))).toBe(false);
+    } finally {
+      await session?.abort();
+      session?.dispose();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("hydrates the original CAS image for the provider after an unchanged raw user-text save and reopen", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "pi-web-edited-media-sdk-"));
+    let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+    try {
+      const store = new LocalCasMediaStore({ dataDir: join(directory, "data") });
+      const stored = await store.putImage({ bytes: Buffer.from(PNG, "base64"), mimeType: "image/png", originalName: "photo.png" });
+      const reference = imageMediaReferenceMarkdown(stored);
+      const text = `Caption\n\n${reference}\n\nFollowing text`;
+      const manager = SessionManager.create(directory, join(directory, "sessions"));
+      const userId = manager.appendMessage({ role: "user", content: [
+        { type: "text", text: "Caption" }, { type: "text", text: reference }, { type: "text", text: "Following text" },
+      ], timestamp: 1 });
+      manager.appendMessage({ role: "assistant", content: [{ type: "text", text: "Original answer" }],
+        api: "anthropic-messages", provider: testModel().provider, model: testModel().id, stopReason: "stop", timestamp: 2,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      });
+      const file = manager.getSessionFile();
+      if (file === undefined) throw new Error("Expected persistent fixture history");
+      const user = manager.getBranch().find((entry) => entry.id === userId);
+      if (user?.type !== "message") throw new Error("Expected user entry");
+      const [displayed] = normalizeMessages([{ ...user.message, entryId: userId }]);
+      expect(displayed?.parts.some((part) => part.type === "media")).toBe(true);
+      expect(displayed?.editText).toBe(text);
+      if (displayed?.editText === undefined) throw new Error("Expected raw editable text");
+      await rewriteSessionMessageText(file, userId, undefined, displayed.editText, manager.getLeafId());
+      const reopened = SessionManager.open(file, join(directory, "sessions"));
+      expect(reopened.getBranch().find((entry) => entry.id === userId)).toMatchObject({ message: { content: [{ type: "text", text }] } });
+      const settingsManager = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false }, cacheWarming: "off" });
+      const loader = new DefaultResourceLoader({
+        cwd: directory, agentDir: directory, settingsManager,
+        noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+        ...createMediaReferenceResourceLoaderOptions({
+          mediaStore: store, hydratedImageCache: createHydratedImageCache(), hydratedImageCoordinator: createHydratedImageCoordinator(),
+        }),
+      });
+      await loader.reload();
+      const modelRuntime = await createTestModelRuntime();
+      await modelRuntime.setRuntimeApiKey(testModel().provider, "isolated-test-key");
+      ({ session } = await createAgentSession({ cwd: directory, agentDir: directory, settingsManager, resourceLoader: loader,
+        sessionManager: reopened, modelRuntime, model: testModel(), noTools: "all" }));
+      const errors: unknown[] = [];
+      await session.bindExtensions({ onError: (error) => errors.push(error) });
+      const requests: unknown[] = [];
+      session.agent.streamFunction = (_model, context) => {
+        requests.push(structuredClone(context.messages));
+        return completedResponse(3);
+      };
+      await session.prompt("Use the original image");
+      expect(requests).toHaveLength(1);
+      expect(JSON.stringify(requests[0])).toContain('"type":"image"');
+      expect(JSON.stringify(requests[0])).toContain(PNG);
+      expect(errors).toEqual([]);
+      const history = await readFile(file, "utf8");
+      expect(history).toContain(JSON.stringify({ type: "text", text }));
+      expect(history).not.toContain(PNG);
+      expect(reopened.getEntries().filter((entry) => entry.type === "message" && entry.id === userId)).toHaveLength(1);
+      expect(session.messages[0]).toMatchObject({ role: "user", content: [{ type: "text", text }] });
     } finally {
       await session?.abort();
       session?.dispose();

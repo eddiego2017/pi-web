@@ -102,8 +102,9 @@ describe("assistant stream identity", () => {
       let messages = seedStreamingPartial([], { ...start, content });
       messages = applyTranscriptEvent(messages, { ...toolStart, toolCallId: "call-2" }) ?? messages;
       messages = applyTranscriptEvent(messages, { type: "assistant.delta", streamId: start.streamId, text: "answer" }) ?? messages;
+      // Delta-only parts have no SDK content index until raw finalization.
       expect(messages.filter((line) => line.role === "assistant")).toEqual([
-        { ...normalizeMessages([{ ...start, content: [{ type: "text", text: "answer" }] }])[0] },
+        { role: "assistant", streamId: start.streamId, meta: normalizeMessages([finalAssistant])[0]?.meta, parts: [{ type: "text", text: "answer" }] },
       ]);
     }
   });
@@ -138,6 +139,52 @@ describe("assistant stream identity", () => {
 });
 
 describe("post-persistence message identity", () => {
+  it.each(["string", "array"] as const)("preserves a raw %s text index through finalization and the durable handoff", (shape) => {
+    const raw = { role: "assistant", streamId: "stream", content: shape === "string" ? "Same" : [{ type: "text", text: "Same" }] };
+    let live = applyTranscriptEvent([], { type: "assistant.start", message: { ...raw, content: [] } }) ?? [];
+    live = applyTranscriptEvent(live, { type: "assistant.delta", streamId: raw.streamId, text: "Same" }) ?? live;
+    expect(live[0]?.parts).toEqual([{ type: "text", text: "Same" }]);
+    live = applyTranscriptEvent(live, { type: "message.end", message: raw }) ?? live;
+    expect(live[0]?.entryId).toBeUndefined();
+    expect(live[0]?.parts).toEqual([{ type: "text", text: "Same", partIndex: 0 }]);
+    const handoff = { type: "message.identity" as const, streamId: raw.streamId, entryId: "saved" };
+    const saved = applyTranscriptEvent(live, handoff) ?? [];
+    expect(saved).toEqual(normalizeMessages([{ ...raw, entryId: "saved" }]));
+    expect(applyTranscriptEvent(saved, handoff)).toEqual(saved);
+  });
+
+  it("retains original SDK indexes and whole CAS blocks across filtering, tool coalescing and the identity handoff", () => {
+    const rawText = `Caption\n\n![PI WEB image: image.png](pi-web-media:sha256:${"a".repeat(64)} "image/png 68")\n\nFollowing text`;
+    const raw = { role: "assistant", streamId: "stream", content: [
+      { type: "text", text: "" },
+      { type: "toolCall", id: "call", name: "bash", arguments: {} },
+      { type: "thinking", thinking: "raw plan", displayText: "visible plan" },
+      { type: "text", text: rawText },
+      { type: "text", text: rawText },
+    ] };
+    let live = seedStreamingPartial([], raw);
+    live = applyTranscriptEvent(live, { type: "message.end", message: raw }) ?? live;
+    expect(live.every((line) => line.entryId === undefined)).toBe(true);
+    const saved = applyTranscriptEvent(live, { type: "message.identity", streamId: raw.streamId, entryId: "saved" }) ?? [];
+    const editableParts = saved.flatMap((line) => line.parts.filter((part) => part.type === "text" || part.type === "thinking"));
+    expect(editableParts).toEqual([
+      { type: "thinking", text: "raw plan", displayText: "visible plan", partIndex: 2 },
+      { type: "text", text: "Caption\n\n", partIndex: 3, editText: rawText },
+      { type: "text", text: "\n\nFollowing text", partIndex: 3, editText: rawText },
+      { type: "text", text: "Caption\n\n", partIndex: 4, editText: rawText },
+      { type: "text", text: "\n\nFollowing text", partIndex: 4, editText: rawText },
+    ]);
+    expect(saved).toEqual(normalizeMessages([{ ...raw, entryId: "saved" }]));
+  });
+
+  it("does not invent edit indexes from a rendered-only stream during a handoff", () => {
+    const rendered: ChatLine[] = [{ role: "assistant", streamId: "stream", parts: [
+      { type: "thinking", text: "plan" }, { type: "text", text: "answer" },
+    ] }];
+    expect(applyTranscriptEvent(rendered, { type: "message.identity", streamId: "stream", entryId: "saved" }))
+      .toEqual([{ ...rendered[0], entryId: "saved" }]);
+  });
+
   it("assigns only the named stream and never overwrites a different durable entry", () => {
     const messages = normalizeMessages([
       { role: "assistant", streamId: "selected", content: "Same" },

@@ -107,6 +107,10 @@ export class TranscriptBranchCache {
     }
   }
 
+  invalidate(path: string): void {
+    this.snapshots.delete(path);
+  }
+
   private refresh(path: string, snapshot: TranscriptBranchSnapshot): void {
     this.snapshots.delete(path);
     this.snapshots.set(path, snapshot);

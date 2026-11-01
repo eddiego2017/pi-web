@@ -7,6 +7,7 @@ import { customElement, property, query, state } from "lit/decorators.js";
 import { repeat } from "lit/directives/repeat.js";
 import { keyed } from "lit/directives/keyed.js";
 import { ChatMessageActionController } from "./ChatMessageActionController";
+import { ChatMessageEditingController } from "./ChatMessageEditingController";
 import * as transcript from "./chatTranscriptTemplates";
 import type { TranscriptRenderContext } from "./chatTranscriptTemplates";
 import { ChatDisclosureController } from "../chatDisclosure";
@@ -166,6 +167,17 @@ export class ChatView extends LitElement {
   @property({ attribute: false }) onDismissAllNotifications?: () => void;
   @property({ attribute: false }) onLoadMore?: () => void;
   @property({ attribute: false }) onOpenMessageNavigator?: () => void;
+  @property({ attribute: false }) onRegenerate?: (message: ChatLine) => Promise<void> | void;
+  @property({ attribute: false }) onEditMessage?: (entryId: string, partIndex: number | undefined, text: string) => Promise<void> | void;
+  private readonly messageEditing = new ChatMessageEditingController(() => ({
+    machineId: this.machineId,
+    sessionId: this.sessionId,
+    messages: this.messages,
+    busy: !this.historyReady || this.isSessionLive() || this.isCompacting || this.pendingMessageCount > 0
+      || (this.status?.pendingMessageCount ?? 0) > 0 || this.clientQueuedMessages.length > 0,
+    ...(this.onRegenerate === undefined ? {} : { onRegenerate: this.onRegenerate }),
+    ...(this.onEditMessage === undefined ? {} : { onEditMessage: this.onEditMessage }),
+  }), () => { this.requestUpdate(); });
   @property({ attribute: false }) behaviors: ChatBehaviors = DEFAULT_CHAT_BEHAVIORS;
   /**
    * Start every event group collapsed, including the growing live group. The
@@ -270,6 +282,7 @@ export class ChatView extends LitElement {
     this.scrollFlows.dispose();
     clearTimeout(this.highlightTimer);
     this.messageActionController.reset();
+    this.messageEditing.reset();
     window.removeEventListener("resize", this.onViewportResize);
     window.removeEventListener("pagehide", this.onPageHide);
     window.visualViewport?.removeEventListener("resize", this.onViewportResize);
@@ -306,6 +319,7 @@ export class ChatView extends LitElement {
       this.messageActionController.reset();
     }
     if (changed.has("sessionId") || changed.has("machineId") || changed.has("scrollKey")) {
+      this.messageEditing.reset();
       this.prepareSessionUiState();
     }
     if (changed.has("behaviors")) {
@@ -658,6 +672,7 @@ export class ChatView extends LitElement {
         expand: (key) => { this.expandedMetaKey = key; },
       },
       actions: this.messageActionController,
+      editing: this.messageEditing,
       openQuestionId: () => this.openQuestion()?.askId,
       questionOutcomes: this.questionOutcomes,
       questionIds: this.questionIds,

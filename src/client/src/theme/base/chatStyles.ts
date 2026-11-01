@@ -2,11 +2,13 @@ import { css } from "lit";
 import { uiButtonStyles, uiToolbarStyles } from "./controlStyles";
 import { uiTranscriptStyles } from "./transcriptStyles";
 import { chatNavigationStyles } from "./chatNavigationStyles";
+import { uiFormStyles } from "./formStyles";
 
 export const chatStyles = css`
   ${uiButtonStyles}
   ${uiToolbarStyles}
   ${uiTranscriptStyles}
+  ${uiFormStyles}
   ${chatNavigationStyles}
   @layer pi-web-base {
   :host { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: visible; color: var(--pi-text); font: 14px var(--pi-font, system-ui, sans-serif); }
@@ -44,6 +46,11 @@ export const chatStyles = css`
   .group-msg + .group-msg { border-block-start: 1px solid var(--pi-muted); }
   /* Section surfaces meet without exterior gaps; their children own body padding. */
   .transcript-section { min-width: 0; }
+  .editable-part { min-width: 0; position: relative; }
+  .inline-edit-button { display: block; margin-inline-start: auto; }
+  .edit-shell { display: grid; gap: 8px; min-width: 0; }
+  .inline-editor { box-sizing: border-box; width: 100%; resize: vertical; }
+  .edit-actions { display: flex; gap: 8px; }
   .transcript-content { min-width: 0; padding: 8px 12px; }
   .transcript-content + .transcript-content { padding-top: 0; }
   .chat-image { --pi-image-max-height: 320px; --pi-image-radius: 8px; display: block; max-width: 100%; margin: 8px 0 0; }

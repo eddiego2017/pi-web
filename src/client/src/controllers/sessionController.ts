@@ -1551,6 +1551,38 @@ export class SessionController {
     }
   }
 
+  async regenerate(message: { entryId?: string }): Promise<void> {
+    if (message.entryId === undefined) return;
+    const entryId = message.entryId;
+    await this.mutateMessageHistory(entryId, (session, leaf, machineId) => this.api.regenerate(session, entryId, leaf, machineId));
+  }
+
+  async editMessage(entryId: string, partIndex: number | undefined, text: string): Promise<void> {
+    await this.mutateMessageHistory(entryId, (session, leaf, machineId) => this.api.editMessage(session, entryId, partIndex, text, leaf, machineId));
+  }
+
+  private async mutateMessageHistory(entryId: string, mutate: (session: SessionInfo, leaf: string | null, machineId: string) => Promise<unknown>): Promise<void> {
+    const state = this.getState();
+    const session = state.selectedSession;
+    if (session === undefined || session.archived === true || isClientPendingStartSessionInfo(session)) throw new HistoryActionError("conversationUnavailable");
+    const machineId = selectedMachineId(state);
+    const errorOwner = this.captureSessionErrorOwner(session);
+    const selectionSeq = this.selectionSeq;
+    const navigation = this.beginNavigationOperation?.(SESSION_RESTORE_SCOPE);
+    const isCurrent = () => this.isCurrentSessionSelection(session.id, machineId, selectionSeq) && navigationIsCurrent(navigation);
+    try {
+      const result = await this.api.runCommand(session, "/tree", machineId);
+      if (result.type !== "tree" || !result.tree.nodes.some((node) => node.id === entryId)) throw new HistoryActionError("messageUnavailable");
+      if (!isCurrent()) throw new HistoryActionError("conversationUnavailable");
+      await mutate(session, result.tree.activeLeafId, machineId);
+      this.transcripts.discard(machineSessionKey(machineId, session.id));
+      if (isCurrent()) await this.refreshSelectedSession(session.id);
+    } catch (error) {
+      this.reportSessionError(session, machineId, error, errorOwner);
+      throw error;
+    }
+  }
+
   resumeSelectedSession(options?: { reconnect?: boolean }): Promise<void> {
     if (options?.reconnect !== false) {
       const wasOpen = this.sessionConnectionOpen;
@@ -2415,6 +2447,10 @@ export class SessionController {
       this.queueTranscriptEvent(event);
       return;
     }
+    if (event.type === "session.history.refresh") {
+      this.invalidateSessionTree();
+      return;
+    }
 
     this.flushPendingUpdates();
     if (event.type === "dialog.opened") {
@@ -2619,7 +2655,7 @@ export class SessionController {
     // These effects are not part of the history/status/partial snapshot.
     // Tree invalidations also retire a separately loaded tree picker.
     if (event.type === "session.name" || event.type === "session.error" || event.type === "command.output"
-      || event.type === "session.tree.changed") return false;
+      || event.type === "session.tree.changed" || event.type === "session.history.refresh") return false;
     const watermark = this.streamWatermark;
     if (watermark === undefined || watermark.sessionId !== this.getState().selectedSession?.id) return false;
     return event.seq !== undefined && event.seq <= watermark.seq;

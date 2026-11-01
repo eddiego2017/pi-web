@@ -1,4 +1,4 @@
-import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -372,6 +372,27 @@ describe("Pi session manager gateway", () => {
 
     expect(branchIds(second)).toEqual(["m1", "m2"]);
     expect(second?.[0]).not.toBe(first?.[0]);
+  });
+
+  it("invalidates both listing and transcript snapshots for equal-size same-mtime text edits", async () => {
+    const directory = join(tempDir, "equal-size-edits");
+    const path = await writeNamedSessionFile(directory, "edit.jsonl", { id: "edited", cwd });
+    await appendFile(path, `${snapshotMessage("user", "root", "old text")}\n`, "utf8");
+    const gateway = createPiSessionManagerGateway(piProfileOptions({ PI_CODING_AGENT_SESSION_DIR: directory }));
+    if (gateway.readBranch === undefined || gateway.readEntries === undefined) throw new Error("Expected transcript readers");
+    await gateway.list(cwd);
+    const before = await gateway.readBranch(path);
+    await gateway.readEntries(path);
+    const metadata = await stat(path);
+    const original = await readFile(path, "utf8");
+    await writeFile(path, original.replace("old text", "new text"), "utf8");
+    await utimes(path, metadata.atime, metadata.mtime);
+    gateway.invalidateSessionFile(path);
+    const after = await gateway.readBranch(path);
+    expect(after).not.toBe(before);
+    expect(JSON.stringify(after)).toContain("new text");
+    expect(JSON.stringify(await gateway.readEntries(path))).not.toContain("old text");
+    expect(await gateway.list(cwd)).toEqual([expect.objectContaining({ firstMessage: "new text" })]);
   });
 
   it("invalidateSessionFile drops the memo for a header rewritten in place", async () => {

@@ -29,10 +29,10 @@ export type ChatImagePart =
   | (SessionMediaReference & { data?: never });
 
 export type ChatPart =
-  | { type: "text"; text: string; displayText?: string; presentation?: ChatTextPresentation }
+  | { type: "text"; text: string; partIndex?: number; editText?: string; displayText?: string; presentation?: ChatTextPresentation }
   | ChatImagePart
   | ({ type: "media" } & ChatMediaItem)
-  | { type: "thinking"; text: string; displayText?: string }
+  | { type: "thinking"; text: string; partIndex?: number; displayText?: string }
   | { type: "skillInvocation"; name: string; location: string; content: string }
   | { type: "skillRead"; name: string; path: string; toolCallId?: string }
   | { type: "askUserQuestion"; ask: AskUserRequest }
@@ -53,6 +53,8 @@ export interface ChatLine {
   entryId?: string;
   /** A coalesced tool result's media belongs to this entry, not its call entry. */
   toolResultEntryId?: string;
+  /** Raw whole-entry user text, before skill/display projection. */
+  editText?: string;
   role: "user" | "assistant" | "tool" | "system" | "bash" | "skill";
   parts: ChatPart[];
   source?: "compaction" | "branch_summary";
