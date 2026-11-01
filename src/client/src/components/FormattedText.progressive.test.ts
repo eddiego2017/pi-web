@@ -62,6 +62,43 @@ it("paints escaped source before Markdown, renderer inspection, and plugin execu
   expect(host?.renderRoot.querySelector("b")?.textContent).toBe("Enhanced");
 });
 
+it.each([false, true])("defers math and preserves it through streaming and content enhancement (previews: %s)", async (previews) => {
+  const view = new FormattedText();
+  if (previews) view.contentRendering = createContentRenderingService(() => []);
+  view.text = "Computing $\\sqrt{x";
+  document.body.append(view);
+  await settleDeferredContent(view);
+  expect(view.renderRoot.querySelector("math")).toBeNull();
+  expect(view.renderRoot.textContent).toContain(view.text);
+
+  view.text += "}$ with `$literal$`.";
+  await view.updateComplete;
+  expect(view.renderRoot.querySelector("math")).toBeNull();
+  await settleDeferredContent(view);
+  expect(view.renderRoot.querySelector("math annotation")?.textContent).toBe("\\sqrt{x}");
+  expect(view.renderRoot.querySelector("code")?.textContent).toBe("$literal$");
+
+  view.text += "\n\n$$\nx^2 + y^2 = z^2\n$$";
+  await settleDeferredContent(view);
+  expect(view.renderRoot.querySelectorAll("math")).toHaveLength(2);
+  expect(view.renderRoot.querySelector('math[display="block"] annotation')?.textContent).toBe("x^2 + y^2 = z^2");
+});
+
+it("does not mistake indented display math for source blocks when matching later previews", async () => {
+  const draw = vi.fn<ContentRendererContribution["render"]>(({ text }) => html`<b>${text}</b>`);
+  const select = vi.fn(() => [{ id: "diagram", label: "Diagram", renderer: { id: "diagram", languages: ["diagram"], renderMode: "automatic" as const, render: draw } }]);
+  const view = new FormattedText();
+  view.contentRendering = createContentRenderingService(select);
+  view.text = "$$\n\\begin{aligned}\n\n    x &= 1\n\\end{aligned}\n$$\n\n```diagram\nactual diagram\n```";
+  document.body.append(view);
+  await settleDeferredContent(view);
+  expect(view.renderRoot.querySelector('math[display="block"]')).not.toBeNull();
+  expect(select).toHaveBeenCalledExactlyOnceWith({ machineId: "local", text: "actual diagram", language: "diagram" });
+  const host = view.renderRoot.querySelector<ContentRendererHost>("pi-web-content-renderer");
+  expect(host?.renderRoot.querySelector("b")?.textContent).toBe("actual diagram");
+  expect(draw).toHaveBeenCalledOnce();
+});
+
 it.each([false, true])("keeps formatted content without a raw tail between streaming updates (previews: %s)", async (previews) => {
   const view = new FormattedText();
   if (previews) view.contentRendering = createContentRenderingService(() => []);

@@ -1,4 +1,5 @@
-import { marked, type Renderer } from "marked";
+import { Marked, type Renderer, type Tokens } from "marked";
+import { mathExtension } from "./math";
 import messages from "../components/formattedText.messages";
 import { DEFAULT_CODE_BLOCK_POLICY, type CodeBlockPolicy } from "./codeBlockPolicy";
 import { replaceLocalMarkdownImages } from "./markdownImages";
@@ -6,10 +7,11 @@ import { workspaceFilePreviewUrl } from "../api/urls";
 import { resolveAppUrl } from "../appUrl";
 import { workspaceMarkdownFilePath, type MarkdownWorkspaceContext } from "./workspaceLinks";
 
-const nativeCodeRenderer = new marked.Renderer();
+const markdown = new Marked(mathExtension());
+const nativeCodeRenderer = new markdown.Renderer();
 
 function markdownRenderer(codeBlocks: CodeBlockPolicy): Renderer {
-  const renderer = new marked.Renderer();
+  const renderer = new markdown.Renderer();
   renderer.html = ({ text }) => escapeHtml(text);
   renderer.code = (token) => {
     const block = codeBlocks.presentation === "code"
@@ -31,6 +33,19 @@ function markdownRenderer(codeBlocks: CodeBlockPolicy): Renderer {
   return renderer;
 }
 
+function isCodeToken(token: Tokens.Generic | Tokens.Code): token is Tokens.Code {
+  return token.type === "code" && typeof token.text === "string";
+}
+
+// Preview hosts must match the same blocks that produced the sanitized chat HTML.
+export function markdownCodeTokens(text: string): Tokens.Code[] {
+  const tokens: Tokens.Code[] = [];
+  void markdown.walkTokens(markdown.lexer(text, { ...markdown.defaults, gfm: true, breaks: true }), (token) => {
+    if (isCodeToken(token)) tokens.push(token);
+  });
+  return tokens;
+}
+
 const MAX_MARKDOWN_CACHE_ENTRIES = 300;
 const markdownHtmlCache = new Map<string, string>();
 
@@ -42,7 +57,7 @@ export function toSafeMarkdownHtml(text: string, workspace?: MarkdownWorkspaceCo
   ]]);
   const cached = markdownHtmlCache.get(key);
   if (cached !== undefined) return cached;
-  const html = marked.parse(text, { async: false, breaks: true, gfm: true, renderer: markdownRenderer(codeBlocks) });
+  const html = markdown.parse(text, { async: false, breaks: true, gfm: true, renderer: markdownRenderer(codeBlocks) });
   const safeHtml = sanitizeHtml(html, workspace, imageIntentKey, imagesEnabled);
   markdownHtmlCache.set(key, safeHtml);
   if (markdownHtmlCache.size > MAX_MARKDOWN_CACHE_ENTRIES) {

@@ -1,3 +1,4 @@
+import "katex/dist/katex.min.css";
 import "./components/PiWebApp";
 import { initializeLocalization, localizationPolicyFromConfig } from "./localization/browser.js";
 import { configApi } from "./api.js";

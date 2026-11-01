@@ -14,6 +14,8 @@
   pre code { border: 0; padding: 0; background: transparent; }
   blockquote { border-left: 3px solid var(--formatted-muted-color, var(--pi-border)); padding-left: 10px; color: var(--formatted-muted-color, var(--pi-muted)); }
   img { max-width: 100%; height: auto; }
+  .katex-display { max-width: 100%; margin: 0 0 10px; overflow-x: auto; overflow-y: hidden; text-align: center; }
+  .katex-display:last-child { margin-bottom: 0; }
   a { color: var(--formatted-link-color, var(--pi-accent)); }
   h1, h2, h3, h4 { margin: 14px 0 8px; line-height: 1.2; }
   h1:first-child, h2:first-child, h3:first-child, h4:first-child { margin-top: 0; }

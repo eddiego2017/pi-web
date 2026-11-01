@@ -10,6 +10,7 @@ import "../components/ContentRendererHost";
 import "../components/ContentRenderingBoundary";
 import { renderIntentMemory } from "./renderIntentMemory";
 import type { CodeBlockSourcePolicy } from "./codeBlockPolicy";
+import { markdownCodeTokens } from "./markdown";
 
 export const contentRenderingCapabilityToken: PluginCapability<ContentRenderingCapability> = {
   pluginId: "pi-web", id: "content-rendering", version: 1,
@@ -67,7 +68,9 @@ export function createContentRenderingService(select: SelectRenderer, revision?:
       const template = document.createElement("template");
       template.innerHTML = request.toSafeHtml(request.text);
       const tokens: Tokens.Code[] = [];
-      void marked.walkTokens(marked.lexer(request.text, { gfm: true, breaks: true }), (token) => {
+      // Only the host Chat seam supplies source policy; public callers own their HTML parser.
+      if (sourcePolicy !== undefined) tokens.push(...markdownCodeTokens(request.text));
+      else void marked.walkTokens(marked.lexer(request.text, { gfm: true, breaks: true }), (token) => {
         if (isCodeToken(token)) tokens.push(token);
       });
       const hosts = new Map<Node, TemplateResult>();
