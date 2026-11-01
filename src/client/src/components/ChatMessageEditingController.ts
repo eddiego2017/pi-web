@@ -8,22 +8,7 @@ interface EditingInputs {
   sessionId: string;
   messages: readonly ChatLine[];
   busy: boolean;
-  onRegenerate?: (message: ChatLine) => Promise<void> | void;
   onEditMessage?: (entryId: string, partIndex: number | undefined, text: string) => Promise<void> | void;
-}
-
-function isLatestAssistantChatLine(message: ChatLine, messages: readonly ChatLine[]): boolean {
-  if (message.role !== "assistant" || message.entryId === undefined) return false;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const line = messages[index];
-    if (line?.role === "assistant") return line.entryId === message.entryId;
-  }
-  return false;
-}
-
-function assistantEntryLineIndex(message: ChatLine, messages: readonly ChatLine[]): number {
-  const direct = messages.indexOf(message);
-  return direct >= 0 ? direct : messages.findIndex((line) => line.role === "assistant" && line.entryId === message.entryId);
 }
 
 /** Local editor state; all durable writes still belong to the session service. */
@@ -51,16 +36,14 @@ export class ChatMessageEditingController {
       && (message.role === "user" || (message.role === "assistant" && part.partIndex !== undefined));
   }
 
-  renderActions(source: ChatLine, displayed: ChatLine, includeEntryActions: boolean) {
+  renderActions(source: ChatLine, includeEntryActions: boolean) {
     if (!includeEntryActions) return nothing;
     const input = this.inputs();
     const part = source.parts.find((part): part is EditableChatPart => part.type === "text")
       ?? source.parts.find((part): part is EditableChatPart => part.type === "thinking");
     const editable = part !== undefined && this.editable(source, part);
-    const regenerate = input.onRegenerate !== undefined && isLatestAssistantChatLine(displayed, input.messages);
     const disabled = input.busy || this.pending;
     return html`
-      ${regenerate ? html`<button type="button" class="msg-action ui-button ui-button--icon ui-button--small" aria-label="Regenerate last assistant message" title="Regenerate response" ?disabled=${disabled} @click=${(event: MouseEvent) => { event.stopPropagation(); void this.regenerate(source); }}>⟳</button>` : nothing}
       ${editable ? html`<button type="button" class="msg-action ui-button ui-button--icon ui-button--small" aria-label=${`Edit ${source.role} message`} title="Edit message" ?disabled=${disabled} @click=${(event: MouseEvent) => { event.stopPropagation(); this.start(source, part); }}>✎</button>` : nothing}
       ${this.error === undefined ? nothing : html`<span role="alert">${this.error}</span>`}
     `;
@@ -116,29 +99,17 @@ export class ChatMessageEditingController {
     const entryId = message.entryId;
     await this.perform(async () => {
       await onEditMessage(entryId, message.role === "assistant" ? part.partIndex : undefined, text);
-    }, true);
+    });
   }
 
-  private async regenerate(message: ChatLine): Promise<void> {
-    const input = this.inputs();
-    if (input.busy || this.pending || input.onRegenerate === undefined || !isLatestAssistantChatLine(message, input.messages)) return;
-    const index = assistantEntryLineIndex(message, input.messages);
-    let userIndex = index - 1;
-    while (userIndex >= 0 && input.messages[userIndex]?.role !== "user") userIndex -= 1;
-    const effects = input.messages.slice(Math.max(0, userIndex + 1)).some((line) => line.role === "bash"
-      || line.parts.some((part) => part.type === "toolCall" || part.type === "toolExecution" || part.type === "toolResult"));
-    if (effects && !window.confirm("Regenerate the last response? Files, shell commands, and other side effects will not be reverted.")) return;
-    await this.perform(async () => { await input.onRegenerate?.(message); }, false);
-  }
-
-  private async perform(action: () => Promise<void>, closeEditor: boolean): Promise<void> {
+  private async perform(action: () => Promise<void>): Promise<void> {
     const generation = this.generation;
     this.pending = true;
     this.error = undefined;
     this.update();
     try {
       await action();
-      if (generation === this.generation && closeEditor) this.editing = undefined;
+      if (generation === this.generation) this.editing = undefined;
     } catch (error: unknown) {
       if (generation === this.generation) this.error = error instanceof Error ? error.message : String(error);
     } finally {

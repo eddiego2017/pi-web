@@ -917,6 +917,19 @@ describe("application rendering boundaries", () => {
     expect(promptEditor(app).disabled).toBe(true);
   });
 
+  it("keeps message editing wired without exposing response regeneration", async () => {
+    const app = await mountApp({ selectedSession: session, sessions: [session], messages: [
+      { role: "assistant", entryId: "assistant-1", parts: [{ type: "text", text: "Saved answer", partIndex: 0 }] },
+    ] });
+    await settle(app);
+    const chat = app.shadowRoot?.querySelector("chat-view");
+    if (!(chat instanceof ChatView)) throw new Error("Expected selected chat");
+
+    expect(chat.onEditMessage).toBeTypeOf("function");
+    expect(Reflect.get(chat, "onRegenerate")).toBeUndefined();
+    expect(chat.shadowRoot?.querySelector('button[aria-label="Regenerate last assistant message"]')).toBeNull();
+  });
+
   it("does not update the selected chat for unrelated shell state, but does update its transcript", async () => {
     const app = await mountApp({ selectedSession: session, sessions: [session], messages: [{ role: "user", parts: [{ type: "text", text: "hello" }] }] });
     await settle(app);

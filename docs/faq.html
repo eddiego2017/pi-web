@@ -106,6 +106,7 @@
             <a href="#navigation-order">How do I arrange navigation lists?</a>
             <a href="#session-notices">Where are persistent session warnings?</a>
             <a href="#chat-images">How do chat images load?</a>
+            <a href="#response-regeneration">Why is response regeneration unavailable?</a>
             <a href="#chat-updates">Chat updates stopped</a>
             <a href="#sessions-stop">Sessions stop unexpectedly</a>
             <a href="#model-response-terminated">Model responses fail with 'terminated'</a>
@@ -125,6 +126,17 @@
                 <li><strong>WSL:</strong> if your distro has systemd enabled, the installer may work; otherwise use the manual run path.</li>
                 <li><strong>Native Windows:</strong> outside WSL is not the recommended path today.</li>
               </ul>
+            </article>
+
+            <article id="response-regeneration" class="faq-item">
+              <h2>Why is response regeneration unavailable?</h2>
+              <p>
+                Response regeneration is temporarily disabled and its chat action is hidden. Pi 1.4 has no public API
+                that can reuse the original user entry while preserving the complete extension lifecycle. Requests from
+                older clients are rejected without changing session history. Sending new prompts and editing persisted
+                messages remain available. To ask for another answer, send a new prompt; this creates a new user entry
+                and does not undo earlier file changes or commands.
+              </p>
             </article>
 
             <article id="is-pi-web-a-web-ui" class="faq-item">
