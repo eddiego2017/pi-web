@@ -12,7 +12,7 @@ import { smokeInstalledPluginApi } from "./plugin-api-package-smoke.mjs";
 
 const NPM_VERSION = "12.0.1";
 // These are independently provisioned fixture hosts, never PI WEB dependencies.
-const HOST_PI_VERSIONS = ["1.3.0", "1.2.0"];
+const HOST_PI_VERSIONS = ["1.4.0", "1.3.0", "1.2.0"];
 const MARKER = "pi-web-package-pty-ok";
 const execFileAsync = promisify(execFile);
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -158,7 +158,7 @@ try {
     entrypoint: join(repoRoot, "src", "server", "sessiond.ts"),
     nodeOptions: ["--import", import.meta.resolve("tsx")],
   });
-  // Replace the same host installation only after all 1.3 checks have finished.
+  // Replace the primary host installation only after its compatibility checks finish.
   // Fresh processes must see the replacement, not the earlier process's SDK cache.
   await runNpm(npm12ExecPath, [
     "install", "--global", `@earendil-works/pi-coding-agent@${hosts[1].version}`,

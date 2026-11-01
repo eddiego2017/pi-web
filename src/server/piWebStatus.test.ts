@@ -33,6 +33,7 @@ afterEach(() => {
   restoreEnv("PI_WEB_DOCKER_DEV_REPO_ROOT", originalDockerDevRepoRoot);
   restoreEnv("PI_WEB_AGENT_DIR", originalAgentDir);
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 describe("PI WEB status", () => {
@@ -244,7 +245,7 @@ describe("PI WEB status", () => {
   });
 
   it("bypasses cached npm release data for a forced check", async () => {
-    Reflect.deleteProperty(process.env, "PI_WEB_SKIP_VERSION_CHECK");
+    for (const name of ["PI_WEB_SKIP_VERSION_CHECK", "PI_WEB_OFFLINE", "PI_SKIP_VERSION_CHECK", "PI_OFFLINE"]) vi.stubEnv(name, "0");
     process.env["PI_WEB_DOCKER_RUNTIME"] = "1";
     process.env["PI_WEB_DOCKER_MODE"] = "runtime";
     const fetchMock = vi.spyOn(globalThis, "fetch")
@@ -260,6 +261,18 @@ describe("PI WEB status", () => {
     expect(cached.release.latestVersion).toBe("1.202607.1");
     expect(forced.release.latestVersion).toBe("1.202607.2");
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not bypass offline policy for a forced release check", async () => {
+    vi.stubEnv("PI_WEB_OFFLINE", "1");
+    process.env["PI_WEB_DOCKER_RUNTIME"] = "1";
+    process.env["PI_WEB_DOCKER_MODE"] = "runtime";
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+
+    const status = await getPiWebStatus(daemonWithRuntime(runningSessiondRuntime()), { forceReleaseCheck: true });
+
+    expect(status.release.latestVersion).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("marks the session daemon unavailable without falling back to the legacy health payload", async () => {
