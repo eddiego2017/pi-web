@@ -1,47 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { ActiveAgentProfileDescriptor, PiWebConfigResponse, PiWebConfigValues } from "../../api";
-import { agentDirFieldOverridden, agentProfileActivationState, askUserConfigPatch, mergeSelectedMachineSessiondConfig, spawnSessionsConfigPatch, subsessionsConfigPatch } from "./settingsSessiondConfig";
+import type { PiWebConfigResponse, PiWebConfigValues } from "../../api";
+import { mergeSelectedMachineSessiondConfig } from "./settingsSessiondConfig";
 
 describe("session daemon settings config helpers", () => {
-  it("builds daemon-only save patches for the sessiond toggles", () => {
-    expect(spawnSessionsConfigPatch(false)).toEqual({ spawnSessions: false });
-    expect(subsessionsConfigPatch(true)).toEqual({ subsessions: true });
-    expect(askUserConfigPatch(false)).toEqual({ askUser: false });
-  });
-
-  it("compares the desired effective profile with the daemon-owned active profile", () => {
-    const config = configResponse(
-      { agent: { command: "configured-agent", dir: "/configured" } },
-      {},
-      { agent: { command: "effective-agent", dir: "/effective" } },
-    );
-
-    expect(agentProfileActivationState(config, activeProfile("effective-agent", "/effective"))).toBe("active");
-    expect(agentProfileActivationState(config, activeProfile("other-agent", "/effective"))).toBe("restart-required");
-    expect(agentProfileActivationState(config, activeProfile("effective-agent", "/other"))).toBe("restart-required");
-    expect(agentProfileActivationState(configResponse({}, {}, { agent: { command: "pi", dir: "/effective" } }), activeProfile("pi", "/effective"))).toBe("restart-required");
-    expect(agentProfileActivationState(configResponse({}, {}, { agent: { command: "pi", dir: "/effective" } }), activeProfile("pi", "/effective", ["PI_WEB_AGENT_SESSION_DIR", "PI_CODING_AGENT_SESSION_DIR"]))).toBe("active");
-    expect(agentProfileActivationState(config, undefined)).toBe("unavailable");
-    expect(agentProfileActivationState(undefined, activeProfile("effective-agent", "/effective"))).toBe("unavailable");
-  });
-
-  it("releases only Pi's compatibility directory override when the draft selects an alternate command", () => {
-    const baseOverrides = configResponse({}).envOverrides;
-
-    expect(agentDirFieldOverridden({ ...baseOverrides, agentDir: true, agentDirSource: "pi-compatibility" }, "pi")).toBe(true);
-    expect(agentDirFieldOverridden({ ...baseOverrides, agentDir: true, agentDirSource: "pi-compatibility" }, "pi.exe")).toBe(true);
-    expect(agentDirFieldOverridden({ ...baseOverrides, agentDir: true, agentDirSource: "pi-compatibility" }, "alternate-agent")).toBe(false);
-    expect(agentDirFieldOverridden({ ...baseOverrides, agentDir: true, agentDirSource: "pi-web" }, "alternate-agent")).toBe(true);
-    expect(agentDirFieldOverridden({ ...baseOverrides, agentDir: true }, "alternate-agent")).toBe(false);
-  });
-
-  it("does not leak the gateway agent directory source into a selected-machine response", () => {
-    const gateway = configResponse({}, { agentDir: true, agentDirSource: "pi-web" });
-    const selectedMachine = configResponse({}, { agentDir: false });
-
-    expect(mergeSelectedMachineSessiondConfig(gateway, selectedMachine).envOverrides.agentDirSource).toBeUndefined();
-  });
-
   it("merges local selected-machine daemon config into gateway config without dropping gateway-only values", () => {
     const gateway = configResponse({
       host: "127.0.0.1",
@@ -55,7 +16,7 @@ describe("session daemon settings config helpers", () => {
     });
     const selectedMachine = configResponse(
       { spawnSessions: true, subsessions: true, agent: { command: "machine-agent", dir: "/srv/machine-agent" } },
-      { spawnSessions: true, subsessions: false, agentCommand: true, agentDir: false, agentDirSource: "pi-compatibility", agentSessionDir: true },
+      { spawnSessions: true, subsessions: false },
       { spawnSessions: true, subsessions: true, agent: { command: "env-agent", dir: "/srv/machine-agent" } },
     );
 
@@ -87,25 +48,38 @@ describe("session daemon settings config helpers", () => {
         allowedHosts: false,
         spawnSessions: true,
         subsessions: false,
+        sessionMessages: false,
         askUser: false,
-        agentCommand: true,
-        agentDir: false,
-        agentDirSource: "pi-compatibility",
-        agentSessionDir: true,
       },
     });
   });
-});
 
-function activeProfile(command: string, dir: string, sessionDirEnvKeys: readonly string[] = ["PI_WEB_AGENT_SESSION_DIR"]): ActiveAgentProfileDescriptor {
-  return {
-    schemaVersion: 1,
-    revision: `sha256:${"a".repeat(64)}`,
-    command,
-    dir,
-    sessionDirEnvKeys,
-  };
-}
+  it("replaces selected-machine messaging values and metadata without leaking gateway overrides", () => {
+    const gateway = configResponse({ host: "gateway", sessionMessages: false });
+    gateway.defaultsConfig = { sessionMessages: false };
+    gateway.configSources = { "/host": "config", "/sessionMessages": "environment" };
+    gateway.enforcedSettings = { "/sessionMessages": "PI_WEB_SESSION_MESSAGES" };
+    const selected = configResponse({ sessionMessages: true }, { sessionMessages: true }, { sessionMessages: false });
+    selected.defaultsConfig = { sessionMessages: true };
+    selected.configSources = { "/sessionMessages": "environment" };
+    selected.enforcedSettings = { "/sessionMessages": "PI_WEB_SESSION_MESSAGES" };
+    const merged = mergeSelectedMachineSessiondConfig(gateway, selected);
+    expect(merged.config).toEqual({ host: "gateway", sessionMessages: true });
+    expect(merged.effectiveConfig.sessionMessages).toBe(false);
+    expect(merged.defaultsConfig?.sessionMessages).toBe(true);
+    expect(merged.envOverrides.sessionMessages).toBe(true);
+    expect(merged.enforcedSettings).toEqual(selected.enforcedSettings);
+    expect(merged.configSources).toEqual({ "/host": "config", "/sessionMessages": "environment" });
+
+    const cleared = mergeSelectedMachineSessiondConfig(gateway, configResponse({}));
+    expect(cleared.config).not.toHaveProperty("sessionMessages");
+    expect(cleared.effectiveConfig).not.toHaveProperty("sessionMessages");
+    expect(cleared.defaultsConfig).not.toHaveProperty("sessionMessages");
+    expect(cleared.enforcedSettings).not.toHaveProperty("/sessionMessages");
+    expect(cleared.configSources).not.toHaveProperty("/sessionMessages");
+    expect(cleared.envOverrides.sessionMessages).toBe(false);
+  });
+});
 
 function configResponse(
   config: PiWebConfigValues,
@@ -123,10 +97,8 @@ function configResponse(
       allowedHosts: false,
       spawnSessions: false,
       subsessions: false,
+      sessionMessages: false,
       askUser: false,
-      agentCommand: false,
-      agentDir: false,
-      agentSessionDir: false,
       ...overrides,
     },
   };
