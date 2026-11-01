@@ -341,7 +341,7 @@ export class MediaStorageDiagnosticsService {
   }
 
   private async discoverSessionSources(errors: ErrorCollector): Promise<Set<string>> {
-    const paths = new Set<string>([this.resolver.defaultSessionsRoot(), this.archiveDir]);
+    const paths = new Set<string>([this.resolver.defaultSessionsRoot(), join(this.dataDir, "archived-sessions"), this.archiveDir]);
     const envDir = this.resolver.globalEnvSessionDir();
     if (envDir !== undefined) paths.add(envDir);
 
@@ -566,14 +566,14 @@ export class MediaStorageDiagnosticsService {
       const expectedPaths = [blobPath, join(prefixPath, mimeName), ...(markerEntry === undefined ? [] : [join(prefixPath, markerName)])];
       const expectedEntries = await Promise.all(expectedPaths.map((path) => this.fileSystem.lstat(path)));
       if (expectedEntries.some((entry) => entry.isSymbolicLink() || !entry.isFile())) throw new Error("CAS set changed to a non-file entry");
-      const [blob, mimeFile, markerFile] = await Promise.all([
-        this.fileSystem.readFile(blobPath),
-        this.fileSystem.readFile(join(prefixPath, mimeName)),
-        markerEntry === undefined ? Promise.resolve(undefined) : this.fileSystem.readFile(join(prefixPath, markerName)),
-      ]);
+      if ((expectedEntries[1]?.size ?? 0) > 256 || (expectedEntries[2]?.size ?? 0) > 1024) throw new Error("CAS metadata exceeds its size limit");
+      const mimeFile = await this.fileSystem.readFile(join(prefixPath, mimeName));
       const mimeType = mimeFile.toString("utf8").trim();
       const kind = mediaKindForMimeType(mimeType);
       if (kind === undefined) throw new Error("unsupported MIME metadata");
+      if ((expectedEntries[0]?.size ?? 0) > this.maxBytes[kind]) throw new Error("blob exceeds its configured media limit");
+      const blob = await this.fileSystem.readFile(blobPath);
+      const markerFile = markerEntry === undefined ? undefined : await this.fileSystem.readFile(join(prefixPath, markerName));
       if (blob.byteLength > this.maxBytes[kind]) throw new Error("blob exceeds its configured media limit");
       if (createHash("sha256").update(blob).digest("hex") !== digest) throw new Error("blob failed SHA-256 verification");
       const markerFirstObservedAt = markerFile === undefined ? undefined : parseOrphanMarker(markerFile, digest);

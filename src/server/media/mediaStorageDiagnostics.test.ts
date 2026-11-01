@@ -114,6 +114,18 @@ describe("MediaStorageDiagnosticsService", () => {
     expect(oldOrphan).toHaveLength(64);
   });
 
+  it("scans both historical default archives and a newly configured archive directory", async () => {
+    const previous = await writeBlob("old archive", "image/png");
+    const current = await writeBlob("new archive", "audio/mpeg");
+    const customArchiveDir = join(root, "custom-archives");
+    await writeJsonl(join(archiveDir, "previous.jsonl"), [{ ref: `sha256:${previous}` }]);
+    await writeJsonl(join(customArchiveDir, "current.jsonl"), [{ ref: `sha256:${current}` }]);
+    const diagnostics = await service({ archiveDir: customArchiveDir }).inspect();
+    expect(diagnostics.complete).toBe(true);
+    expect(diagnostics.referenced.count).toBe(2);
+    expect(diagnostics.sessionFilesScanned).toBe(2);
+  });
+
   it("defaults orphan grace to 30 days", async () => {
     await writeBlob("still within default grace", "audio/mpeg", { markerAt: "2026-01-01T00:00:00.000Z" });
 

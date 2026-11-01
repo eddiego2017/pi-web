@@ -140,16 +140,22 @@ export class LocalCasMediaStore implements MediaStore {
     if (blobFile === undefined || mimeFile === undefined) throw new MediaStoreCorruptionError("Stored media is incomplete");
     if (!blobFile.isFile() || !mimeFile.isFile()) throw new MediaStoreCorruptionError("Stored media contains a non-file entry");
 
-    let bytes: Buffer;
-    let mimeText: string;
+    if (mimeFile.size > 256) throw new MediaStoreCorruptionError("Stored media metadata exceeds its size limit");
+    let mimeType: string;
     try {
-      [bytes, mimeText] = await Promise.all([readFile(path), readFile(mimePath, "utf8")]);
+      mimeType = (await readFile(mimePath, "utf8")).trim();
+    } catch (error) {
+      throw new MediaStoreCorruptionError("Stored media metadata could not be read", { cause: error });
+    }
+    const kind = mediaKindForMimeType(mimeType);
+    if (kind === undefined) throw new MediaStoreCorruptionError(`Stored media has an unsupported content type: ${mimeType || "unknown"}`);
+    if (blobFile.size > this.maxBytes[kind]) throw new MediaStoreCorruptionError("Stored media exceeds the configured media limit");
+    let bytes: Buffer;
+    try {
+      bytes = await readFile(path);
     } catch (error) {
       throw new MediaStoreCorruptionError("Stored media could not be read", { cause: error });
     }
-    const mimeType = mimeText.trim();
-    const kind = mediaKindForMimeType(mimeType);
-    if (kind === undefined) throw new MediaStoreCorruptionError(`Stored media has an unsupported content type: ${mimeType || "unknown"}`);
     if (bytes.byteLength !== blobFile.size) throw new MediaStoreCorruptionError("Stored media changed during integrity verification");
     if (bytes.byteLength > this.maxBytes[kind]) throw new MediaStoreCorruptionError("Stored media exceeds the configured media limit");
     if (sha256For(bytes) !== sha256) throw new MediaStoreCorruptionError("Stored media failed integrity verification");
@@ -204,6 +210,7 @@ async function assertExistingBlob(path: string, sha256: string, expectedSize: nu
   try {
     const file = await lstat(path);
     if (!file.isFile()) throw new MediaStoreCorruptionError("Stored media blob is not a file");
+    if (file.size !== expectedSize) throw new MediaStoreCorruptionError("Stored media failed integrity verification");
     await chmod(path, 0o600);
     bytes = await readFile(path);
   } catch (error) {

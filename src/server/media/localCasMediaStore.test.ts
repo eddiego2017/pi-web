@@ -80,6 +80,13 @@ describe("LocalCasMediaStore", () => {
     await expect(store.putMedia({ kind: "image", bytes: Buffer.from("svg"), mimeType: "image/svg+xml" })).resolves.toMatchObject({ kind: "image" });
   });
 
+  it("rejects stored blobs against current limits before reading their contents", async () => {
+    const stored = await new LocalCasMediaStore({ dataDir }).putMedia({ kind: "audio", bytes: Buffer.from("audio bytes"), mimeType: "audio/mpeg" });
+    await expect(new LocalCasMediaStore({ dataDir, maxAudioBytes: 2 }).resolveMedia(stored.ref)).rejects.toThrow("configured media limit");
+    await writeFile(`${blobPath(stored.sha256)}.mime`, "x".repeat(257));
+    await expect(new LocalCasMediaStore({ dataDir }).resolveMedia(stored.ref)).rejects.toThrow("metadata exceeds its size limit");
+  });
+
   it("keeps provider image adapters restricted while generic chat media accepts the broader image set", async () => {
     const store = new LocalCasMediaStore({ dataDir });
     const providerImage = await store.putImage({ bytes: Buffer.from("PNG"), mimeType: "image/png" });

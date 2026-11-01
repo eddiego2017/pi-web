@@ -1,5 +1,5 @@
-import type { ImageContent } from "@earendil-works/pi-ai";
-import { resizeImage, type ExtensionAPI, type InlineExtension } from "@earendil-works/pi-coding-agent";
+import type { ImageContent, JsonObject, JsonValue, TextContent } from "@earendil-works/pi-ai";
+import { resizeImage, type ExtensionAPI, type InlineExtension, type MessageEndEventResult } from "../../piSdk.js";
 import { imageMediaReferenceMarkdown, parseImageMediaReferences, type ImageMediaReference } from "../../shared/mediaReferences.js";
 import { sharedHydratedImageCache, type HydratedImageCache } from "./hydratedImageCache.js";
 import { sharedHydratedImageCoordinator, type HydratedImageCoordinator } from "./hydratedImageCoordinator.js";
@@ -52,17 +52,14 @@ function registerMediaReferenceExtension(pi: ExtensionAPI, options: MediaReferen
   // Last line of defense before AgentSession persists the finalized message.
   // If an earlier hook misses an image, fail closed: externalize it here rather
   // than allowing ImageContent.data into the session JSONL.
-  pi.on("message_end", async (event, ctx) => {
+  pi.on("message_end", async (event, ctx): Promise<MessageEndEventResult | undefined> => {
     const message = event.message;
     if ((message.role !== "user" && message.role !== "toolResult" && message.role !== "custom") || !hasImageContent(message.content)) return;
     const externalized = await externalizeContent(message.content, options.mediaStore, now(), ctx.signal);
-    return {
-      message: {
-        ...message,
-        content: externalized.content,
-        ...(message.role !== "toolResult" ? {} : { details: mergeMediaDetails(message.details, externalized.stored) }),
-      },
-    };
+    if (message.role === "toolResult") {
+      return { message: { ...message, content: externalized.content, details: mergeMediaDetails(message.details, externalized.stored) } };
+    }
+    return { message: { ...message, content: externalized.content } };
   });
 
   pi.on("context", async (event, ctx) => {
@@ -84,23 +81,22 @@ function registerMediaReferenceExtension(pi: ExtensionAPI, options: MediaReferen
   });
 }
 
-async function externalizeContent(
-  content: string | readonly unknown[],
+async function externalizeContent<T>(
+  content: string | readonly T[],
   mediaStore: ProviderImageMediaStore,
   createdAt: Date,
   signal?: AbortSignal,
   originalName?: string,
-): Promise<{ content: { type: "text"; text: string }[]; stored: StoredImage[]; failures: string[] }> {
-  const values = typeof content === "string" ? [{ type: "text", text: content }] : content;
-  const result: { type: "text"; text: string }[] = [];
+): Promise<{ content: (T | TextContent)[]; stored: StoredImage[]; failures: string[] }> {
+  const values: readonly (T | TextContent)[] = typeof content === "string" ? [{ type: "text", text: content }] : content;
+  const result: (T | TextContent)[] = [];
   const stored: StoredImage[] = [];
   const failures: string[] = [];
   for (const value of values) {
-    if (isTextContent(value)) {
-      result.push({ type: "text", text: value.text });
+    if (!isImageContent(value)) {
+      result.push(value);
       continue;
     }
-    if (!isImageContent(value)) continue;
     try {
       const externalized = await externalizeInlineImage(value, mediaStore, { createdAt, signal, originalName });
       stored.push(externalized.stored);
@@ -227,6 +223,10 @@ function storedImageReference(image: StoredImage): ImageMediaReference {
   return { ref: image.ref, name: image.name, mimeType: image.mimeType, size: image.size };
 }
 
+// Merging only JSON media metadata preserves the finalized message's JSON contract;
+// tool_result hooks may still carry arbitrary, not-yet-persisted details.
+function mergeMediaDetails(details: JsonValue | undefined, images: StoredImage[]): JsonObject;
+function mergeMediaDetails(details: unknown, images: StoredImage[]): Record<string, unknown>;
 function mergeMediaDetails(details: unknown, images: StoredImage[]): Record<string, unknown> {
   const base = isRecord(details) ? details : {};
   const existing: unknown[] = Array.isArray(base["media"]) ? base["media"] : [];
@@ -253,17 +253,18 @@ function originalNameFromToolEvent(event: { toolName: string; input: Record<stri
   return typeof path === "string" ? path.split(/[\\/]/u).pop() : undefined;
 }
 
-function coalesceTextContent(content: { type: "text"; text: string }[]): { type: "text"; text: string }[] {
-  const result: { type: "text"; text: string }[] = [];
+function coalesceTextContent<T>(content: (T | TextContent)[]): (T | TextContent)[] {
+  const result: (T | TextContent)[] = [];
   for (const part of content) {
     const previous = result.at(-1);
-    if (previous === undefined) result.push(part);
-    else previous.text += `${previous.text === "" || part.text === "" ? "" : "\n"}${part.text}`;
+    if (isTextContent(previous) && isTextContent(part) && Object.keys(previous).length === 2 && Object.keys(part).length === 2) {
+      result[result.length - 1] = { type: "text", text: `${previous.text}${previous.text === "" || part.text === "" ? "" : "\n"}${part.text}` };
+    } else result.push(part);
   }
   return result;
 }
 
-function hasImageContent(content: unknown): content is readonly unknown[] {
+function hasImageContent(content: unknown): boolean {
   return Array.isArray(content) && content.some(isImageContent);
 }
 
@@ -271,7 +272,7 @@ function isImageContent(value: unknown): value is ImageContent {
   return isRecord(value) && value["type"] === "image" && typeof value["data"] === "string" && typeof value["mimeType"] === "string";
 }
 
-function isTextContent(value: unknown): value is { type: "text"; text: string } {
+function isTextContent(value: unknown): value is TextContent {
   return isRecord(value) && value["type"] === "text" && typeof value["text"] === "string";
 }
 

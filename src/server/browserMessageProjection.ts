@@ -1,47 +1,56 @@
-import type { MessagePage, SessionUiEvent } from "../shared/apiTypes.js";
-import { imageMediaReferenceMarkdown } from "../shared/mediaReferences.js";
+import type { MessagePage, SessionStreamSnapshot, SessionTranscriptSnapshot, SessionUiEvent } from "../shared/apiTypes.js";
+import type { SessionMediaReference } from "../shared/sessionMedia.js";
+
+export type BrowserImageProjector = (image: Record<string, unknown>) => SessionMediaReference | undefined;
 
 /**
- * Remove provider-only thinking data at the browser transport boundary. The
- * runtime message remains unchanged because only affected messages and content
- * blocks are copied.
+ * Strip provider-only thinking data and optionally reference images at the
+ * browser transport boundary. Runtime messages stay unchanged: only affected
+ * messages and content blocks are copied.
  */
-export function projectBrowserMessage(message: unknown): unknown {
+export function projectBrowserMessage(message: unknown, images?: BrowserImageProjector): unknown {
   if (!isRecord(message)) return message;
   const originalContent = message["content"];
-  if (!isUnknownArray(originalContent)) return message;
-
-  let imageReferenceUsed = false;
-  const content = mapChanged(originalContent, (part) => {
-    if (isRecord(part) && part["type"] === "thinking" && Object.hasOwn(part, "thinkingSignature")) {
-      const projected = { ...part };
-      delete projected["thinkingSignature"];
-      return projected;
-    }
-    // Defense-in-depth for old or foreign runtime messages: browser history
-    // must never transport persisted image base64 once a durable media reference
-    // is available in tool details.
-    if (isRecord(part) && part["type"] === "image" && typeof part["data"] === "string") {
-      const reference = imageReferenceUsed ? undefined : firstImageReference(message);
-      imageReferenceUsed = reference !== undefined;
-      return reference ?? { type: "text", text: "[image omitted from browser transcript]" };
-    }
-    return part;
-  });
-
+  const content = projectBrowserContent(originalContent, images);
   return content === originalContent ? message : { ...message, content };
 }
 
-export function projectBrowserMessageResponse(response: MessagePage): MessagePage {
-  const messages = mapChanged(response.messages, projectBrowserMessage);
+function projectBrowserContent(content: unknown, images?: BrowserImageProjector): unknown {
+  if (isUnknownArray(content)) return mapChanged(content, (part) => projectBrowserContent(part, images));
+  if (!isRecord(content)) return content;
+  if (content["type"] === "image" && images !== undefined) return images(content) ?? content;
+  if (content["type"] !== "thinking" || !Object.hasOwn(content, "thinkingSignature")) return content;
+  const projected = { ...content };
+  delete projected["thinkingSignature"];
+  return projected;
+}
+
+export function projectBrowserMessageResponse(response: MessagePage, images?: BrowserImageProjector): MessagePage {
+  const messages = mapChanged(response.messages, (message) => projectBrowserMessage(message, images));
   return messages === response.messages ? response : { ...response, messages };
 }
 
-export function projectBrowserSessionEvent(event: SessionUiEvent): SessionUiEvent {
-  if (event.type !== "message.end" && event.type !== "message.append") return event;
-  if (event.message === undefined || typeof event.message === "string") return event;
-  const message = projectBrowserMessage(event.message);
-  return message === event.message ? event : { ...event, message };
+export function projectBrowserStreamSnapshot<T extends SessionStreamSnapshot>(snapshot: T, images?: BrowserImageProjector): T {
+  const partial = projectBrowserMessage(snapshot.partial, images);
+  return partial === snapshot.partial ? snapshot : { ...snapshot, partial };
+}
+
+export function projectBrowserTranscriptSnapshot(snapshot: SessionTranscriptSnapshot, images?: BrowserImageProjector): SessionTranscriptSnapshot {
+  const stream = projectBrowserStreamSnapshot(snapshot, images);
+  const page = projectBrowserMessageResponse(snapshot.page, images);
+  return page === snapshot.page ? stream : { ...stream, page };
+}
+
+export function projectBrowserSessionEvent(event: SessionUiEvent, images?: BrowserImageProjector): SessionUiEvent {
+  if ((event.type === "assistant.start" || event.type === "message.end" || event.type === "message.append") && event.message !== undefined) {
+    const message = projectBrowserMessage(event.message, images);
+    return message === event.message ? event : { ...event, message };
+  }
+  if (event.type === "tool.end" || event.type === "tool.update") {
+    const content = projectBrowserContent(event.content, images);
+    return content === event.content ? event : { ...event, content };
+  }
+  return event;
 }
 
 function mapChanged<T>(values: T[], project: (value: T) => T): T[] {
@@ -60,24 +69,6 @@ function mapChanged<T>(values: T[], project: (value: T) => T): T[] {
     index += 1;
   }
   return projectedValues ?? values;
-}
-
-function firstImageReference(message: Record<string, unknown>): { type: "text"; text: string } | undefined {
-  const details = message["details"];
-  if (!isRecord(details) || !Array.isArray(details["media"])) return undefined;
-  const mediaItems: unknown[] = details["media"];
-  const media = mediaItems.find((item) => isRecord(item) && item["kind"] === "image" && typeof item["ref"] === "string");
-  if (!isRecord(media)) return undefined;
-  const ref = media["ref"];
-  const name = media["name"];
-  const mimeType = media["mimeType"];
-  const size = media["size"];
-  if (typeof ref !== "string" || typeof mimeType !== "string" || typeof size !== "number") return undefined;
-  try {
-    return { type: "text", text: imageMediaReferenceMarkdown({ ref, name: typeof name === "string" ? name : "image", mimeType, size }) };
-  } catch {
-    return undefined;
-  }
 }
 
 function isUnknownArray(value: unknown): value is unknown[] {

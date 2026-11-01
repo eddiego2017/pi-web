@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { normalizeMessage } from "../client/src/chatMessages.js";
 import type { MessagePage } from "../shared/apiTypes.js";
-import { projectBrowserMessage, projectBrowserMessageResponse, projectBrowserSessionEvent } from "./browserMessageProjection.js";
+import { projectBrowserMessage, projectBrowserMessageResponse, projectBrowserSessionEvent, projectBrowserTranscriptSnapshot } from "./browserMessageProjection.js";
+import { SessionMediaIndex } from "./sessions/sessionMediaIndex.js";
 
 function signedAssistantMessage() {
   return {
@@ -34,7 +35,7 @@ describe("browser message projection", () => {
     expect(normalizeMessage(projected)).toEqual(normalizeMessage(message));
   });
 
-  it("never sends image base64 to browser history when a local media reference is available", () => {
+  it("keeps session-scoped image projection even when legacy CAS details are present", () => {
     const sha256 = "a".repeat(64);
     const message = {
       role: "toolResult",
@@ -42,14 +43,19 @@ describe("browser message projection", () => {
       details: { media: [{ kind: "image", ref: `sha256:${sha256}`, name: "photo.png", mimeType: "image/png", size: 3 }] },
     };
 
-    const projected = projectBrowserMessage(message);
+    const index = new SessionMediaIndex();
+    const images = (block: Record<string, unknown>) => index.reference({ id: "s1", cwd: "/workspace" }, block);
+    const projected = projectBrowserMessage(message, images);
+    const reference = images({ type: "image", mimeType: "image/png", data: "QUJD" });
 
+    expect(reference).toMatchObject({ type: "image", mimeType: "image/png", byteSize: 3 });
+    expect(reference?.mediaId).toMatch(/^[0-9a-f]{64}$/u);
     expect(JSON.stringify(projected)).not.toContain("QUJD");
     expect(projected).toEqual({
       ...message,
       content: [
         { type: "text", text: "Read image" },
-        { type: "text", text: `![PI WEB image: photo.png](pi-web-media:sha256:${sha256} "image/png 3")` },
+        reference,
       ],
     });
     expect(message.content[1]).toHaveProperty("data", "QUJD");
@@ -67,7 +73,7 @@ describe("browser message projection", () => {
     expect(page.messages[0]).toBe(message);
   });
 
-  it("projects finalized and optimistic message events but leaves their source messages untouched", () => {
+  it("projects message events but leaves unrelated event shapes untouched", () => {
     const message = signedAssistantMessage();
     const finalEvent = { type: "message.end" as const, message };
     const appendEvent = { type: "message.append" as const, message };
@@ -76,11 +82,35 @@ describe("browser message projection", () => {
       type: "message.end",
       message: { ...message, content: [{ type: "thinking", thinking: "private chain", redacted: true }, ...message.content.slice(1)] },
     });
-    expect(projectBrowserSessionEvent(appendEvent)).toEqual({
-      type: "message.append",
-      message: { ...message, content: [{ type: "thinking", thinking: "private chain", redacted: true }, ...message.content.slice(1)] },
-    });
+    expect(projectBrowserSessionEvent(appendEvent)).toEqual({ ...appendEvent, message: projectBrowserMessage(message) });
     expect(finalEvent.message).toBe(message);
     expect(appendEvent.message).toBe(message);
+  });
+
+  it("projects images in pages, snapshot partials, and every image-carrying event without URLs or mutation", () => {
+    const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=";
+    const image = Object.freeze({ type: "image", data, mimeType: "image/png" });
+    const message = { role: "assistant", streamId: "stream-1", content: [...signedAssistantMessage().content, image] };
+    const original = structuredClone(message);
+    const index = new SessionMediaIndex();
+    const images = (block: Record<string, unknown>) => index.reference({ id: "s1", cwd: "/workspace" }, block);
+    const reference = images(image);
+    const projectedMessage = { ...message, content: [{ type: "thinking", thinking: "private chain", redacted: true }, ...message.content.slice(1, -1), reference] };
+    const page = { messages: [message], start: 0, total: 1 };
+    expect(projectBrowserMessageResponse(page, images)).toEqual({ ...page, messages: [projectedMessage] });
+    for (const type of ["assistant.start", "message.append", "message.end"] as const) {
+      expect(projectBrowserSessionEvent({ type, message }, images)).toEqual({ type, message: projectedMessage });
+    }
+    for (const type of ["tool.update", "tool.end"] as const) {
+      const fields = { toolName: "read", toolCallId: "call", text: "[image]", content: [image] };
+      const event = type === "tool.end" ? { ...fields, type, isError: false } : { ...fields, type };
+      expect(projectBrowserSessionEvent(event, images)).toEqual({ ...event, content: [reference] });
+      expect(projectBrowserSessionEvent(event)).toBe(event);
+    }
+    const snapshot = { seq: 5, page, partial: message, status: { sessionId: "s1", isStreaming: true, isCompacting: false, isBashRunning: false, pendingMessageCount: 0, queuedMessages: [], tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 } };
+    expect(projectBrowserTranscriptSnapshot(snapshot, images)).toEqual({ ...snapshot, page: { ...page, messages: [projectedMessage] }, partial: projectedMessage });
+    expect(message).toEqual(original);
+    expect(reference).toMatchObject({ type: "image", mimeType: "image/png", byteSize: Buffer.from(data, "base64").byteLength, width: 1, height: 1 });
+    expect(reference?.mediaId).toMatch(/^[0-9a-f]{64}$/u);
   });
 });

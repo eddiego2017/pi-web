@@ -1,13 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { resizeImage } from "@earendil-works/pi-coding-agent";
+import { resizeImage } from "../../piSdk.js";
 import type { ProviderImageMediaStore, StoredImage } from "./mediaStore.js";
 import { createHydratedImageCache, type HydratedImageCache } from "./hydratedImageCache.js";
 import { createHydratedImageCoordinator, type HydratedImageCoordinator } from "./hydratedImageCoordinator.js";
 import { createMediaReferenceExtension } from "./mediaReferenceExtension.js";
 
-vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
-  const original = await importOriginal<typeof import("@earendil-works/pi-coding-agent")>();
+vi.mock("../../piSdk.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../../piSdk.js")>();
   return { ...original, resizeImage: vi.fn() };
 });
 
@@ -116,6 +116,32 @@ describe("PI WEB media reference extension", () => {
 
     expect(result).toEqual(expect.objectContaining({ isError: true, content: [{ type: "text", text: "[PI WEB image was not persisted: disk unavailable]" }] }));
     expect(JSON.stringify(result)).not.toContain("QUJD");
+  });
+
+  it.each([
+    { role: "user", timestamp: 1 },
+    { role: "custom", timestamp: 2, customType: "media", display: true, details: { source: "extension" } },
+    { role: "toolResult", timestamp: 3, toolCallId: "read-1", toolName: "read", isError: false, durationMs: 4,
+      details: { source: "tool", media: [{ kind: "audio", ref: `sha256:${"b".repeat(64)}` }] },
+      nestedCalls: { calls: [{ id: "read-1/1", name: "read", status: "ok" }], complete: true } },
+  ])("externalizes finalized $role images without dropping other fields or content", async (message) => {
+    const store: ProviderImageMediaStore = { putImage: vi.fn(() => Promise.resolve(storedImage())), fetchImage: vi.fn() };
+    const handlers = registeredExtension(store);
+    const text = Object.freeze({ type: "text", text: "caption", textSignature: "provider-metadata" });
+    const opaque = Object.freeze({ type: "extension-block", value: { retained: true } });
+    const image = Object.freeze({ type: "image", data: "QUJD", mimeType: "image/png" });
+    const original = { ...message, content: [text, opaque, image] };
+    const result = await invoke(handlers, "message_end", { message: original });
+
+    expect(result).toEqual({ message: {
+      ...original,
+      content: [text, opaque, { type: "text", text: referenceMarkdown(sha256) }],
+      ...(message.role !== "toolResult" ? {} : { details: {
+        ...message.details, media: [{ kind: "audio", ref: `sha256:${"b".repeat(64)}` }, { kind: "image", ...storedImage() }],
+      } }),
+    } });
+    expect(JSON.stringify(result)).not.toContain("QUJD");
+    expect(original.content).toEqual([text, opaque, image]);
   });
 
   it("hydrates references only in the provider context copy", async () => {

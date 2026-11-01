@@ -1,9 +1,9 @@
 import { readFile, stat } from "node:fs/promises";
-import { Type } from "typebox";
-import { defineTool } from "@earendil-works/pi-coding-agent";
+import { Type } from "pi-web-typebox";
+import { defineTool } from "../../piSdk.js";
 import { CHAT_MEDIA_TOOL_NAME, MAX_CHAT_MEDIA_ITEMS_PER_CALL, mediaPreviewTypeForPath, type ChatMediaItem, type ChatMediaToolDetails } from "../../shared/chatMedia.js";
 import type { MediaStore } from "../media/mediaStore.js";
-import { MAX_AUDIO_PREVIEW_BYTES, MAX_AUDIO_PREVIEW_LABEL, MAX_IMAGE_PREVIEW_BYTES, MAX_IMAGE_PREVIEW_LABEL } from "../../shared/workspaceFiles.js";
+import { DEFAULT_MAX_AUDIO_BYTES, DEFAULT_MAX_IMAGE_BYTES } from "../media/localCasMediaStore.js";
 import { resolveInsideWorkspace } from "../workspaces/pathSafety.js";
 
 const SendMediaParams = Type.Object({
@@ -14,8 +14,8 @@ const SendMediaParams = Type.Object({
 });
 
 const MEDIA_LIMITS = {
-  image: { maxBytes: MAX_IMAGE_PREVIEW_BYTES, label: MAX_IMAGE_PREVIEW_LABEL },
-  audio: { maxBytes: MAX_AUDIO_PREVIEW_BYTES, label: MAX_AUDIO_PREVIEW_LABEL },
+  image: { maxBytes: DEFAULT_MAX_IMAGE_BYTES, label: "10 MiB" },
+  audio: { maxBytes: DEFAULT_MAX_AUDIO_BYTES, label: "50 MiB" },
 } as const;
 
 /**

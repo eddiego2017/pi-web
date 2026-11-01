@@ -1,93 +1,27 @@
+import { argumentSummaryPresentation, summarizeArgs } from "./chatPresentation";
 import { ASK_USER_ANSWERS_CUSTOM_TYPE } from "../../shared/apiTypes";
 import { chatMediaFromToolDetails } from "../../shared/chatMedia";
 import { parseImageMediaReferences } from "../../shared/mediaReferences";
-import { parseAskUserOutcome } from "./api/parsers";
-import type { ChatLine, ChatPart, ToolExecutionPart, ToolPreview } from "./components/shared";
+import { parseAskUserOutcome, parseAskUserRequest } from "./api/parsers";
+import { isSessionMediaId, validImageDimensions } from "../../shared/sessionMedia";
+import type { ChatLine, ChatPart, ToolExecutionPart, ToolPreview } from "./chatTypes";
+
+export { summarizeArgs } from "./chatPresentation";
 
 export function normalizeMessages(messages: unknown[]): ChatLine[] {
-  const normalized = coalesceToolExecutions(messages.flatMap(normalizeMessage)).filter((message) => message.parts.length > 0);
-  return coalesceAssistantMediaTurns(normalized);
-}
-
-/**
- * A tool round-trip creates separate raw assistant/tool-result entries, but
- * users perceive the whole response to one prompt as one assistant turn. When
- * that turn contains agent-sent media, collect its readable assistant parts
- * into one line so text and media render in one ordered message bubble. Keep
- * technical lines separate for the event disclosure.
- */
-export function coalesceAssistantMediaTurns(messages: ChatLine[]): ChatLine[] {
-  if (!messages.some(hasAssistantMedia)) return messages;
-
-  const result: ChatLine[] = [];
-  let turn: ChatLine[] = [];
-  const flushTurn = () => {
-    result.push(...coalesceAssistantMediaTurn(turn));
-    turn = [];
-  };
-
+  const lines: ChatLine[] = [];
   for (const message of messages) {
-    if (message.role === "user") {
-      flushTurn();
-      result.push(message);
-      continue;
+    const normalized = normalizeMessage(message);
+    if (normalized.every((line) => line.parts.length === 0) && getString(message, "role") !== undefined
+      && lines.at(-1)?.parts.at(-1)?.type === "askUserQuestion") {
+      // Even a non-visible conversation entry closes the preceding question.
+      const emptyLine = normalized[0] ?? withMessageMeta({ role: normalizeRole(getString(message, "role")), parts: [] }, message);
+      lines.push({ ...emptyLine, parts: [{ type: "empty" }] });
+    } else {
+      lines.push(...normalized);
     }
-    turn.push(message);
   }
-  flushTurn();
-  return result;
-}
-
-function coalesceAssistantMediaTurn(messages: ChatLine[]): ChatLine[] {
-  if (!messages.some(hasAssistantMedia)) return messages;
-
-  const readableLines = messages.filter(hasReadableAssistantParts);
-  const parts = readableLines.flatMap((message) => message.parts.filter(isAssistantMediaBubblePart));
-  const meta = lastDefined(readableLines, (message) => message.meta);
-  const mediaToolCallIds = readableLines.flatMap((message) => message.mediaToolCallIds ?? []);
-  const technicalLines = messages.flatMap((message): ChatLine[] => {
-    if (message.role !== "assistant") return [message];
-    const technicalParts = message.parts.filter((part) => !isAssistantMediaBubblePart(part));
-    if (technicalParts.length === 0) return [];
-    return [{
-      role: message.role,
-      parts: technicalParts,
-      ...(message.source === undefined ? {} : { source: message.source }),
-      ...(message.meta === undefined ? {} : { meta: message.meta }),
-    }];
-  });
-
-  return [
-    ...technicalLines,
-    {
-      role: "assistant",
-      parts,
-      ...(mediaToolCallIds.length === 0 ? {} : { mediaToolCallIds }),
-      ...(meta === undefined ? {} : { meta }),
-    },
-  ];
-}
-
-function lastDefined<T, V>(items: T[], select: (item: T) => V | undefined): V | undefined {
-  for (let index = items.length - 1; index >= 0; index -= 1) {
-    const item = items[index];
-    if (item === undefined) continue;
-    const value = select(item);
-    if (value !== undefined) return value;
-  }
-  return undefined;
-}
-
-function hasAssistantMedia(message: ChatLine): boolean {
-  return message.role === "assistant" && message.parts.some((part) => part.type === "media");
-}
-
-function hasReadableAssistantParts(message: ChatLine): boolean {
-  return message.role === "assistant" && message.parts.some(isAssistantMediaBubblePart);
-}
-
-function isAssistantMediaBubblePart(part: ChatPart): boolean {
-  return part.type === "text" || part.type === "media";
+  return coalesceToolExecutions(lines).filter((message) => message.parts.length > 0);
 }
 
 export function textMessage(role: ChatLine["role"], text: string): ChatLine {
@@ -96,7 +30,15 @@ export function textMessage(role: ChatLine["role"], text: string): ChatLine {
 
 export function withMessageMeta(line: ChatLine, rawMessage: unknown): ChatLine {
   const meta = normalizeMeta(rawMessage);
-  return meta === undefined ? line : { ...line, meta };
+  const entryId = getString(rawMessage, "entryId");
+  const streamId = getString(rawMessage, "streamId");
+  if (meta === undefined && entryId === undefined && streamId === undefined) return line;
+  return {
+    ...line,
+    ...(streamId === undefined ? {} : { streamId }),
+    ...(meta === undefined ? {} : { meta }),
+    ...(entryId === undefined || entryId === "" ? {} : { entryId }),
+  };
 }
 
 export function appendText(messages: ChatLine[], role: ChatLine["role"], text: string): ChatLine[] {
@@ -106,7 +48,7 @@ export function appendText(messages: ChatLine[], role: ChatLine["role"], text: s
   if (last?.role === role && lastPart?.type === "text") {
     return [
       ...messages.slice(0, -1),
-      { ...last, parts: [...last.parts.slice(0, -1), { ...lastPart, text: lastPart.text + text }] },
+      { ...last, parts: [...last.parts.slice(0, -1), { type: "text", text: lastPart.text + text }] },
     ];
   }
   if (last?.role === role) return [...messages.slice(0, -1), { ...last, parts: [...last.parts, { type: "text", text }] }];
@@ -120,7 +62,7 @@ export function appendThinking(messages: ChatLine[], text: string): ChatLine[] {
   if (last?.role === "assistant" && lastPart?.type === "thinking") {
     return [
       ...messages.slice(0, -1),
-      { ...last, parts: [...last.parts.slice(0, -1), { ...lastPart, text: lastPart.text + text }] },
+      { ...last, parts: [...last.parts.slice(0, -1), { type: "thinking", text: lastPart.text + text }] },
     ];
   }
   if (last?.role === "assistant") return [...messages.slice(0, -1), { ...last, parts: [...last.parts, { type: "thinking", text }] }];
@@ -128,7 +70,10 @@ export function appendThinking(messages: ChatLine[], text: string): ChatLine[] {
 }
 
 export function normalizeMessage(message: unknown): ChatLine[] {
-  if (isChatLine(message)) return [message];
+  if (isChatLine(message)) {
+    if (!message.parts.some((part) => getString(part, "type") === "image")) return [message];
+    return [{ ...message, parts: message.parts.flatMap((part) => getString(part, "type") === "image" ? normalizeImage(part) : [part]) }];
+  }
   if (getString(message, "role") === "bashExecution") return [withMessageMeta(normalizeBashExecution(message), message)];
   const rawRole = getString(message, "role");
   const role = normalizeRole(rawRole);
@@ -136,11 +81,26 @@ export function normalizeMessage(message: unknown): ChatLine[] {
   const supersededRecord = rawRole === "toolResult"
     ? askUserRecordFromToolDetails(getString(message, "toolName") ?? "", getProperty(message, "details"))
     : undefined;
-  const parts = supersededRecord === undefined ? contentParts : [...contentParts, supersededRecord];
+  const question = rawRole === "toolResult"
+    ? askUserQuestionFromToolDetails(getString(message, "toolName") ?? "", getProperty(message, "details"), getBoolean(message, "isError") === true)
+    : undefined;
+  // Every tool result needs a result part, even when its output is empty or
+  // image-only, so coalescing can finish the call without losing chronology.
+  const resultParts = rawRole === "toolResult" && !contentParts.some((part) => part.type === "toolResult")
+    ? [toolResultPartFromText(contentParts.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n"), message), ...contentParts.filter((part) => part.type === "image" || part.type === "media")]
+    : contentParts;
+  const parts = [...resultParts, ...(supersededRecord === undefined ? [] : [supersededRecord]), ...(question === undefined ? [] : [question])];
   const skillLines = role === "user" ? normalizeSkillInvocation(parts) : undefined;
   if (skillLines !== undefined) return skillLines.map((line) => withMessageMeta(line, message));
   const source = normalizeSource(message);
-  if (role === "tool") return [withMessageMeta({ role, parts, ...(source === undefined ? {} : { source }) }, message)];
+  if (role === "tool") {
+    const mediaLine = chatMediaLineFromToolResult(getString(message, "toolName") ?? "", getProperty(message, "details"), getBoolean(message, "isError") === true);
+    const toolCallId = getString(message, "toolCallId");
+    return [
+      withMessageMeta({ role, parts, ...(source === undefined ? {} : { source }) }, message),
+      ...(mediaLine === undefined ? [] : [withMessageMeta({ ...mediaLine, ...(toolCallId === undefined ? {} : { mediaToolCallIds: [toolCallId] }) }, message)]),
+    ];
+  }
 
   const visible = parts.filter((part) => part.type !== "empty");
   const displayRole = role === "assistant" && visible.length > 0 && visible.every((part) => part.type === "skillRead") ? "skill" : role;
@@ -153,7 +113,7 @@ function assistantErrorLine(message: unknown): ChatLine | undefined {
   if (getString(message, "role") !== "assistant" || getString(message, "stopReason") !== "error") return undefined;
   const errorMessage = getString(message, "errorMessage")?.trim();
   const detail = errorMessage === undefined || errorMessage === "" ? "The model returned an error." : errorMessage;
-  return textMessage("system", `Model response failed: ${detail}`);
+  return { role: "system", parts: [{ type: "text", text: `Model response failed: ${detail}`, presentation: { kind: "modelError", detail: errorMessage ?? "" } }] };
 }
 
 function isChatLine(message: unknown): message is ChatLine {
@@ -233,7 +193,13 @@ function normalizeBashExecution(message: unknown): ChatLine {
   if (getBoolean(message, "truncated") === true) lines.push("", "output truncated");
   const fullOutputPath = getString(message, "fullOutputPath");
   if (fullOutputPath !== undefined && fullOutputPath !== "") lines.push("", `full output: ${fullOutputPath}`);
-  return { role: "bash", parts: [{ type: "text", text: lines.join("\n") }] };
+  return { role: "bash", parts: [{ type: "text", text: lines.join("\n"), presentation: {
+    kind: "bash", command, excluded: getBoolean(message, "excludeFromContext") === true,
+    cancelled: getBoolean(message, "cancelled") === true, truncated: getBoolean(message, "truncated") === true,
+    ...(output == null ? {} : { output: stringifyPrimitive(output) }),
+    ...(exitCode == null ? {} : { exitCode: stringifyPrimitive(exitCode) }),
+    ...(fullOutputPath === undefined || fullOutputPath === "" ? {} : { fullOutputPath }),
+  } }] };
 }
 
 function normalizeRole(role: unknown): ChatLine["role"] {
@@ -246,19 +212,21 @@ function normalizeRole(role: unknown): ChatLine["role"] {
 function normalizeContent(content: unknown, message: unknown): ChatPart[] {
   const askUserRecord = askUserRecordPart(message);
   if (askUserRecord !== undefined) return [askUserRecord];
-  if (typeof content === "string") return content !== "" ? [{ type: "text", text: content }] : [];
+  if (typeof content === "string") {
+    const displayText = getString(message, "displayText");
+    return content === "" ? [] : referenceTextParts(content, displayText);
+  }
   if (!Array.isArray(content)) return objectFallback(content);
 
   return content.flatMap((part): ChatPart[] => {
     const type = getString(part, "type");
     const text = getString(part, "text");
-    if (type === "text") {
-      if (text === undefined || text === "") return [];
-      return getString(message, "role") === "user" ? userTextParts(text) : [{ type: "text", text }];
-    }
+    const displayText = getString(part, "displayText");
+    const display = displayText === undefined ? {} : { displayText };
+    if (type === "text") return text !== undefined && text !== "" ? referenceTextParts(text, displayText) : [];
     if (type === "thinking") {
       const thinking = getString(part, "thinking") ?? text;
-      return thinking !== undefined && thinking !== "" ? [{ type: "thinking", text: thinking }] : [];
+      return thinking !== undefined && thinking !== "" ? [{ type: "thinking", text: thinking, ...display }] : [];
     }
     if (type === "toolCall") {
       const toolName = getString(part, "name") ?? "tool";
@@ -266,23 +234,47 @@ function normalizeContent(content: unknown, message: unknown): ChatPart[] {
       const toolCallId = getString(part, "id");
       const skillRead = toolName === "read" ? parseSkillReadPath(getString(args, "path")) : undefined;
       if (skillRead !== undefined) return [{ type: "skillRead", ...skillRead, ...(toolCallId === undefined ? {} : { toolCallId }) }];
-      return [{ type: "toolCall", ...(toolCallId === undefined ? {} : { toolCallId }), toolName, summary: summarizeArgs(args), ...(args === undefined ? {} : { args }) }];
+      return [{ type: "toolCall", ...(toolCallId === undefined ? {} : { toolCallId }), toolName, summary: summarizeArgs(args), ...argumentSummaryPresentation(args), ...(args === undefined ? {} : { args }) }];
     }
-    if (type === "image") {
-      const data = getString(part, "data");
-      const mimeType = getString(part, "mimeType");
-      if (data !== undefined && data !== "" && mimeType !== undefined && mimeType !== "") return [{ type: "image", mimeType, data }];
-      return [{ type: "text", text: "[image]" }];
-    }
+    if (type === "image") return normalizeImage(part);
     return objectFallback(part);
   }).map((part) => part.type === "text" && getString(message, "role") === "toolResult"
     ? toolResultPartFromText(part.text, message)
     : part);
 }
 
+function normalizeImage(part: unknown): ChatPart[] {
+  const mimeType = getString(part, "mimeType");
+  const mediaId = getProperty(part, "mediaId");
+  const dimensions = validImageDimensions(getProperty(part, "width"), getProperty(part, "height"));
+  if (mediaId !== undefined) {
+    const byteSize = getNumber(part, "byteSize");
+    if (isSessionMediaId(mediaId)
+      && mimeType !== undefined && /^image\/[a-z0-9][a-z0-9.+-]*$/iu.test(mimeType)
+      && byteSize !== undefined && Number.isSafeInteger(byteSize) && byteSize >= 0) {
+      return [{ type: "image", mediaId, mimeType, byteSize, ...dimensions }];
+    }
+  } else {
+    const data = getString(part, "data");
+    if (data !== undefined && data !== "" && mimeType !== undefined && mimeType !== "") return [{ type: "image", mimeType, data, ...dimensions }];
+  }
+  return [{ type: "text", text: "[image]", presentation: { kind: "imagePlaceholder" } }];
+}
+
 function askUserRecordPart(message: unknown): Extract<ChatPart, { type: "askUserRecord" }> | undefined {
   if (getString(message, "role") !== "custom" || getString(message, "customType") !== ASK_USER_ANSWERS_CUSTOM_TYPE) return undefined;
   return parsedAskUserRecord(getProperty(message, "details"));
+}
+
+/** Only validated successful results, never tool-call arguments, offer questions. */
+export function askUserQuestionFromToolDetails(toolName: string, details: unknown, isError: boolean): Extract<ChatPart, { type: "askUserQuestion" }> | undefined {
+  if (toolName !== "ask_user" || isError) return undefined;
+  try {
+    return { type: "askUserQuestion", ask: parseAskUserRequest(getProperty(details, "ask")) };
+  } catch {
+    // Invalid persisted results retain their ordinary tool-output presentation.
+    return undefined;
+  }
 }
 
 /** Project the superseded ask carried by an `ask_user` tool result, if any. */
@@ -301,9 +293,9 @@ function parsedAskUserRecord(value: unknown): Extract<ChatPart, { type: "askUser
   }
 }
 
-function userTextParts(text: string): ChatPart[] {
+function referenceTextParts(text: string, displayText?: string): ChatPart[] {
   const references = parseImageMediaReferences(text);
-  if (references.length === 0) return [{ type: "text", text }];
+  if (references.length === 0) return [{ type: "text", text, ...(displayText === undefined ? {} : { displayText }) }];
   const parts: ChatPart[] = [];
   let cursor = 0;
   for (const reference of references) {
@@ -347,7 +339,13 @@ function coalesceToolExecutions(lines: ChatLine[]): ChatLine[] {
 
   for (const line of lines) {
     let passthroughParts: ChatPart[] = [];
-    const metadata = { ...(line.source === undefined ? {} : { source: line.source }), ...(line.meta === undefined ? {} : { meta: line.meta }) };
+    const metadata = {
+      ...(line.streamId === undefined ? {} : { streamId: line.streamId }),
+      ...(line.mediaToolCallIds === undefined ? {} : { mediaToolCallIds: line.mediaToolCallIds }),
+      ...(line.entryId === undefined ? {} : { entryId: line.entryId }),
+      ...(line.source === undefined ? {} : { source: line.source }),
+      ...(line.meta === undefined ? {} : { meta: line.meta }),
+    };
     const flushPassthrough = () => {
       if (passthroughParts.length === 0) return;
       result.push({ role: line.role, parts: passthroughParts, ...metadata });
@@ -366,15 +364,24 @@ function coalesceToolExecutions(lines: ChatLine[]): ChatLine[] {
 
       if (part.type === "toolResult") {
         const target = part.toolCallId === undefined ? undefined : pendingTools.get(part.toolCallId);
-        if (target !== undefined && mergeToolResultInto(result, target, part)) {
+        if (target !== undefined && mergeToolResultInto(result, target, part, line.meta)) {
           pendingTools.delete(part.toolCallId ?? "");
-          const mediaLine = chatMediaLineFromToolResult(part.toolName, part.details, part.isError);
-          if (mediaLine !== undefined) result.push(mediaLine);
+          // Coalescing must not erase a later conversation entry and reopen an
+          // earlier question. The question itself always stays at result position.
+          if (result.at(-1)?.parts.at(-1)?.type === "askUserQuestion"
+            && !line.parts.some((item) => item.type === "askUserQuestion" || item.type === "askUserRecord")) {
+            passthroughParts.push({ type: "toolResultBoundary", ...(part.toolCallId === undefined ? {} : { toolCallId: part.toolCallId }) });
+          }
           continue;
         }
       }
 
-      passthroughParts.push(part);
+      if (part.type === "askUserQuestion" || part.type === "askUserRecord") {
+        flushPassthrough();
+        result.push({ role: line.role, parts: [part], ...metadata });
+      } else {
+        passthroughParts.push(part);
+      }
     }
 
     flushPassthrough();
@@ -389,12 +396,13 @@ function toolExecutionFromCall(part: Extract<ChatPart, { type: "toolCall" }>): T
     ...(part.toolCallId === undefined ? {} : { toolCallId: part.toolCallId }),
     toolName: part.toolName,
     summary: part.summary,
+    ...(part.summaryPresentation === undefined ? {} : { summaryPresentation: part.summaryPresentation }),
     ...(part.args === undefined ? {} : { args: part.args }),
     status: "pending",
   };
 }
 
-function mergeToolResultInto(lines: ChatLine[], target: { lineIndex: number; partIndex: number }, result: Extract<ChatPart, { type: "toolResult" }>): boolean {
+function mergeToolResultInto(lines: ChatLine[], target: { lineIndex: number; partIndex: number }, result: Extract<ChatPart, { type: "toolResult" }>, meta: ChatLine["meta"]): boolean {
   const line = lines[target.lineIndex];
   const current = line?.parts[target.partIndex];
   if (line === undefined || current?.type !== "toolExecution") return false;
@@ -407,7 +415,7 @@ function mergeToolResultInto(lines: ChatLine[], target: { lineIndex: number; par
     ...(result.details === undefined ? {} : { details: result.details }),
     ...(preview === undefined ? {} : { preview }),
   };
-  lines[target.lineIndex] = { ...line, parts: [...line.parts.slice(0, target.partIndex), next, ...line.parts.slice(target.partIndex + 1)] };
+  lines[target.lineIndex] = { ...line, parts: [...line.parts.slice(0, target.partIndex), next, ...line.parts.slice(target.partIndex + 1)], ...(meta === undefined ? {} : { meta }) };
   return true;
 }
 
@@ -445,29 +453,8 @@ export function previewFromDetails(details: unknown): ToolPreview | undefined {
 
 function objectFallback(value: unknown): ChatPart[] {
   if (value == null) return [];
-  if (typeof value === "object") return [{ type: "text", text: summarizeArgs(value) }];
+  if (typeof value === "object") return [{ type: "text", text: summarizeArgs(value), presentation: { kind: "arguments", args: value } }];
   return [{ type: "text", text: stringifyPrimitive(value) }];
-}
-
-export function summarizeArgs(args: unknown): string {
-  if (!isRecord(args)) return stringifyPrimitive(args);
-  const command = getString(args, "command");
-  if (command !== undefined) return command;
-  const path = getString(args, "path");
-  if (path !== undefined) return path;
-  if (typeof args["oldText"] === "string" && typeof args["newText"] === "string") return "edit text replacement";
-  const edits = args["edits"];
-  if (Array.isArray(edits)) return `${String(edits.length)} edit${edits.length === 1 ? "" : "s"}`;
-  const entries = Object.entries(args).filter(([, value]) => value != null).slice(0, 3);
-  return entries.map(([key, value]) => `${key}: ${shortValue(value)}`).join(" · ");
-}
-
-function shortValue(value: unknown): string {
-  if (typeof value === "string") return value.length > 80 ? `${value.slice(0, 77)}…` : value;
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  if (Array.isArray(value)) return `${String(value.length)} item${value.length === 1 ? "" : "s"}`;
-  if (typeof value === "object" && value !== null) return "object";
-  return "";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

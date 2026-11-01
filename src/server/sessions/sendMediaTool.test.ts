@@ -1,15 +1,14 @@
 import { mkdir, mkdtemp, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
-import { MAX_IMAGE_PREVIEW_BYTES } from "../../shared/workspaceFiles.js";
+import { DEFAULT_MAX_IMAGE_BYTES } from "../media/localCasMediaStore.js";
 import { LocalCasMediaStore } from "../media/localCasMediaStore.js";
 import type { MediaStore } from "../media/mediaStore.js";
 import { createSendMediaToolDefinition } from "./sendMediaTool.js";
+import { stubExtensionToolContext } from "./piSessionService.testSupport.js";
 
-// eslint-disable-next-line @typescript-eslint/consistent-type-assertions -- test stub; the tool does not read the context.
-const ctx = {} as ExtensionContext;
+const ctx = stubExtensionToolContext();
 const workspaces: string[] = [];
 
 async function tempWorkspace(): Promise<string> {
@@ -92,9 +91,9 @@ describe("createSendMediaToolDefinition", () => {
   it("rejects oversized files before reading or storing them", async () => {
     const cwd = await tempWorkspace();
     await writeFile(join(cwd, "huge.png"), "");
-    await truncate(join(cwd, "huge.png"), MAX_IMAGE_PREVIEW_BYTES + 1);
+    await truncate(join(cwd, "huge.png"), DEFAULT_MAX_IMAGE_BYTES + 1);
 
     await expect(executeTool(cwd, ["huge.png"])).rejects.toThrow("too large to send");
-    await expect(readFile(join(cwd, "huge.png"))).resolves.toHaveLength(MAX_IMAGE_PREVIEW_BYTES + 1);
+    await expect(readFile(join(cwd, "huge.png"))).resolves.toHaveLength(DEFAULT_MAX_IMAGE_BYTES + 1);
   });
 });

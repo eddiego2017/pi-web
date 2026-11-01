@@ -1,4 +1,5 @@
-import type { PiWebComponentStatus, PiWebInstallationInfo, PiWebRuntimeComponent, PiWebRuntimeResponse, PiWebVersionResponse } from "./apiTypes.js";
+import type { PiWebComponentStatus, PiWebDeprecatedAgentInput, PiWebInstallationInfo, PiWebRuntimeComponent, PiWebRuntimeResponse, PiWebVersionResponse } from "./apiTypes.js";
+import { parsePiWebRuntimeIdentity } from "./piWebRuntime.js";
 import { parseActiveAgentProfileDescriptor } from "./activeAgentProfile.js";
 import { parseKnownPiWebCapabilities } from "./capabilities.js";
 
@@ -32,10 +33,13 @@ export function parsePiWebRuntimeComponent(value: unknown): PiWebRuntimeComponen
   const component = value["component"];
   const label = value["label"];
   const runtimeVersion = value["runtimeVersion"];
+  const piVersion = value["piVersion"];
   const available = value["available"];
   const capabilities = parseKnownPiWebCapabilities(value["capabilities"]);
   const activeAgentProfileValue = value["activeAgentProfile"];
   const activeAgentProfile = activeAgentProfileValue === undefined ? undefined : parseActiveAgentProfileDescriptor(activeAgentProfileValue);
+  const runtime = parsePiWebRuntimeIdentity(value["runtime"]);
+  const deprecatedAgentInputs = parseDeprecatedAgentInputs(value["deprecatedAgentInputs"]);
   const error = value["error"];
   if (component !== "web" && component !== "sessiond") return undefined;
   if (typeof label !== "string" || label === "" || typeof available !== "boolean" || capabilities === undefined) return undefined;
@@ -44,11 +48,37 @@ export function parsePiWebRuntimeComponent(value: unknown): PiWebRuntimeComponen
     component,
     label,
     ...(typeof runtimeVersion === "string" ? { runtimeVersion } : {}),
+    ...(typeof piVersion === "string" ? { piVersion } : {}),
     available,
+    ...(runtime === undefined ? {} : { runtime }),
     capabilities,
     ...(activeAgentProfile === undefined ? {} : { activeAgentProfile }),
+    ...(deprecatedAgentInputs === undefined ? {} : { deprecatedAgentInputs }),
     ...(typeof error === "string" ? { error } : {}),
   };
+}
+
+/**
+ * Parse deprecated agent-configuration inputs reported by another component or
+ * machine. The payload only feeds an advisory warning banner, so malformed
+ * entries are dropped rather than failing the whole runtime snapshot: a
+ * cross-version peer must never blank a machine's runtime over a warning.
+ * Returns undefined when the field itself is absent or not an array.
+ */
+export function parseDeprecatedAgentInputs(value: unknown): PiWebDeprecatedAgentInput[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const inputs: PiWebDeprecatedAgentInput[] = [];
+  for (const entry of value) {
+    if (!isRecord(entry)) continue;
+    const source = entry["source"];
+    const name = entry["name"];
+    const replacement = entry["replacement"];
+    if (source !== "environment" && source !== "config") continue;
+    if (typeof name !== "string" || name === "") continue;
+    if (replacement !== undefined && (typeof replacement !== "string" || replacement === "")) continue;
+    inputs.push({ source, name, ...(replacement === undefined ? {} : { replacement }) });
+  }
+  return inputs;
 }
 
 export function parsePiWebComponentStatus(value: unknown): PiWebComponentStatus | undefined {
@@ -57,10 +87,12 @@ export function parsePiWebComponentStatus(value: unknown): PiWebComponentStatus 
   const label = value["label"];
   const runtimeVersion = value["runtimeVersion"];
   const installedVersion = value["installedVersion"];
+  const piVersion = value["piVersion"];
   const stale = value["stale"];
   const available = value["available"];
   const error = value["error"];
   const installation = parsePiWebInstallationInfo(value["installation"]);
+  const runtime = parsePiWebRuntimeIdentity(value["runtime"]);
   if (component !== "web" && component !== "sessiond") return undefined;
   if (typeof label !== "string" || label === "" || typeof stale !== "boolean" || typeof available !== "boolean") return undefined;
   return {
@@ -68,8 +100,10 @@ export function parsePiWebComponentStatus(value: unknown): PiWebComponentStatus 
     label,
     ...(typeof runtimeVersion === "string" ? { runtimeVersion } : {}),
     ...(typeof installedVersion === "string" ? { installedVersion } : {}),
+    ...(typeof piVersion === "string" ? { piVersion } : {}),
     stale,
     available,
+    ...(runtime === undefined ? {} : { runtime }),
     ...(installation === undefined ? {} : { installation }),
     ...(typeof error === "string" ? { error } : {}),
   };
