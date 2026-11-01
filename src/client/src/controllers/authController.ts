@@ -1,8 +1,15 @@
-import { api as defaultApi, type AuthProviderOption, type AuthType, type OAuthFlowState, type SessionStatus } from "../api";
+import { api as defaultApi, type AuthProviderOption, type AuthType, type OAuthFlowState, type SessionRef, type SessionStatus } from "../api";
+import { authMessages as messages } from "../authMessages";
 import type { AuthDialogState } from "../appState";
+import { BrowserErrorReporter, machineBrowserErrorScope } from "../browserErrors";
 import { selectedMachineId, type GetState, type SetState } from "./types";
 
 type OAuthDialogState = Extract<AuthDialogState, { step: "oauth" }>;
+
+export interface McpAuthContext {
+  session: SessionRef;
+  machineId: string;
+}
 
 /** The one-shot server request a response is being submitted for. */
 interface OAuthResponseTarget {
@@ -18,7 +25,7 @@ export interface AuthControllerDependencies {
 export class AuthController {
   private readonly api: typeof defaultApi;
   private readonly pollIntervalMs: number;
-  private oauthOperationGeneration = 0;
+  private authOperationGeneration = 0;
   private pollGeneration = 0;
   private pollTimer: number | undefined;
   /**
@@ -28,6 +35,7 @@ export class AuthController {
    * Cancellation deliberately ignores this guard and stays available.
    */
   private inFlightResponse: OAuthResponseTarget | undefined;
+  private readonly browserErrors: BrowserErrorReporter;
 
   constructor(
     private readonly getState: GetState,
@@ -37,11 +45,11 @@ export class AuthController {
   ) {
     this.api = deps.api ?? defaultApi;
     this.pollIntervalMs = deps.pollIntervalMs ?? 1000;
+    this.browserErrors = new BrowserErrorReporter(getState, setState);
   }
 
   dispose(): void {
-    this.oauthOperationGeneration += 1;
-    this.stopPolling();
+    this.advanceAuthOperation();
   }
 
   handleSlashCommand(text: string): boolean {
@@ -53,19 +61,41 @@ export class AuthController {
   }
 
   async openLogin(providerId?: string): Promise<void> {
+    const operationGeneration = this.advanceAuthOperation();
+    const machineId = selectedMachineId(this.getState());
     if (providerId !== undefined && providerId !== "") {
-      await this.openLoginProvider(providerId);
+      await this.openLoginProvider(providerId, machineId, operationGeneration);
       return;
     }
-    this.setState({ authDialog: { step: "method" } });
+    this.setState({ authDialog: { step: "method", machineId } });
+  }
+
+  async openMcpAuth(mode: "login" | "logout", serverName?: string, context?: McpAuthContext): Promise<void> {
+    const state = this.getState();
+    const session = context?.session ?? (state.selectedSession?.archived === true ? undefined : state.selectedSession);
+    const machineId = context?.machineId ?? selectedMachineId(state);
+    if (session === undefined) {
+      this.browserErrors.reportLocalized(machineBrowserErrorScope(machineId), () => messages.t("selectSession"));
+      return;
+    }
+    const operationGeneration = this.advanceAuthOperation();
+    this.setState({ authDialog: { step: "starting", machineId, mode } });
+    await this.startFlow(() => serverName === undefined
+      ? this.api.startMcpAuth(session, mode, machineId)
+      : this.api.startMcpAuth(session, mode, machineId, serverName), machineId, operationGeneration);
   }
 
   async chooseLoginMethod(authType: AuthType): Promise<void> {
+    const dialog = this.getState().authDialog;
+    if (dialog?.step !== "method") return;
+    const operationGeneration = this.authOperationGeneration;
+    const { machineId } = dialog;
     try {
-      const { providers } = await this.api.authProviders({ mode: "login", authType, machineId: selectedMachineId(this.getState()) });
-      this.setState({ authDialog: { step: "providers", mode: "login", authType, providers } });
+      const { providers } = await this.api.authProviders({ mode: "login", authType, machineId });
+      if (!this.isCurrentAuthOperation(operationGeneration) || this.getState().authDialog !== dialog) return;
+      this.setState({ authDialog: { step: "providers", mode: "login", machineId, authType, providers } });
     } catch (error) {
-      this.setState({ error: String(error) });
+      if (this.isCurrentAuthOperation(operationGeneration) && this.getState().authDialog === dialog) this.browserErrors.report(machineBrowserErrorScope(machineId), String(error));
     }
   }
 
@@ -74,35 +104,35 @@ export class AuthController {
     if (dialog?.step !== "providers") return;
     const provider = dialog.providers.find((candidate) => candidate.id === providerId && (authType === undefined || candidate.authType === authType));
     if (provider === undefined) return;
-    if (provider.authType === "oauth" || provider.loginFlow === "interactive") await this.startLoginFlow(provider);
+    if (provider.authType === "oauth" || provider.loginFlow === "interactive") {
+      const operationGeneration = this.advanceAuthOperation();
+      await this.startLoginFlow(provider, dialog.machineId, operationGeneration);
+    }
   }
 
   async openLogout(providerId?: string): Promise<void> {
+    const operationGeneration = this.advanceAuthOperation();
+    const machineId = selectedMachineId(this.getState());
     try {
-      const { providers } = await this.api.authProviders({ mode: "logout", machineId: selectedMachineId(this.getState()) });
+      const { providers } = await this.api.authProviders({ mode: "logout", machineId });
+      if (!this.isCurrentAuthOperation(operationGeneration)) return;
       if (providerId !== undefined && providerId !== "") {
         const provider = providers.find((candidate) => candidate.id === providerId);
-        if (provider !== undefined && !this.rejectRemoteOAuth("logout", provider)) await this.logoutProvider(provider.id);
-        else if (provider === undefined) this.setState({ error: `No stored credentials for ${providerId}` });
+        if (provider !== undefined) await this.logoutProviderOnMachine(provider.id, machineId, operationGeneration);
+        else this.browserErrors.reportLocalized(machineBrowserErrorScope(machineId), () => messages.t("noStoredProvider", { provider: providerId }));
         return;
       }
-      this.setState({ authDialog: { step: "logout", providers } });
+      this.setState({ authDialog: { step: "logout", machineId, providers } });
     } catch (error) {
-      this.setState({ error: String(error) });
+      if (this.isCurrentAuthOperation(operationGeneration)) this.browserErrors.report(machineBrowserErrorScope(machineId), String(error));
     }
   }
 
   async logoutProvider(providerId: string): Promise<void> {
     const dialog = this.getState().authDialog;
-    const provider = dialog?.step === "logout" ? dialog.providers.find((candidate) => candidate.id === providerId) : undefined;
-    if (provider !== undefined && this.rejectRemoteOAuth("logout", provider)) return;
-    try {
-      await this.api.logoutProvider(providerId, selectedMachineId(this.getState()));
-      this.closeDialog();
-      void this.refreshStatus();
-    } catch (error) {
-      this.setState({ error: String(error) });
-    }
+    if (dialog?.step !== "logout") return;
+    const operationGeneration = this.advanceAuthOperation();
+    await this.logoutProviderOnMachine(providerId, dialog.machineId, operationGeneration);
   }
 
   updateOAuthInput(value: string): void {
@@ -118,7 +148,7 @@ export class AuthController {
     if (dialog?.step !== "oauth") return;
     const request = dialog.flow.prompt ?? dialog.flow.select;
     if (request === undefined) return;
-    const operationGeneration = this.oauthOperationGeneration;
+    const operationGeneration = this.authOperationGeneration;
     const flowId = dialog.flow.flowId;
     const requestId = request.requestId;
     const target: OAuthResponseTarget = { flowId, requestId };
@@ -129,7 +159,8 @@ export class AuthController {
     this.inFlightResponse = target;
     this.setState({ authDialog: { ...clean, responding: true } });
     try {
-      const flow = await this.api.respondOAuthFlow(flowId, requestId, responseValue, dialog.machineId);
+      const respond = dialog.flow.target === "mcp" ? this.api.respondMcpAuthFlow : this.api.respondOAuthFlow;
+      const flow = await respond(flowId, requestId, responseValue, dialog.machineId);
       const current = this.currentOAuthDialog(operationGeneration, flowId);
       if (flow.flowId !== flowId || current === undefined || oauthRequestId(current.flow) !== requestId) return;
       this.updateOAuthFlow(flow, current.machineId);
@@ -151,6 +182,31 @@ export class AuthController {
     }
     const flowId = dialog.flow.flowId;
     const machineId = dialog.machineId;
+    if (dialog.flow.target === "mcp") {
+      if (dialog.flow.status !== "running") {
+        this.closeDialog();
+        return;
+      }
+      if (dialog.flow.cancelRequested === true) return;
+      const operationGeneration = this.advanceAuthOperation();
+      // Cancellation can race token exchange. Keep showing Pi's operation
+      // until it actually ends rather than claiming that no credentials were saved.
+      this.setState({ authDialog: { ...dialog, flow: { ...dialog.flow, cancelRequested: true } } });
+      try {
+        const flow = await this.api.cancelMcpAuthFlow(flowId, machineId);
+        if (this.currentOAuthDialog(operationGeneration, flowId) !== undefined) {
+          this.updateOAuthFlow(flow, machineId);
+          if (flow.status === "running") this.startPolling(flowId, machineId);
+        }
+      } catch (error) {
+        const current = this.currentOAuthDialog(operationGeneration, flowId);
+        if (current !== undefined) {
+          this.setState({ authDialog: { ...current, flow: { ...current.flow, cancelRequested: false }, error: String(error) } });
+          this.startPolling(flowId, machineId);
+        }
+      }
+      return;
+    }
     this.closeDialog();
     try {
       await this.api.cancelOAuthFlow(flowId, machineId);
@@ -160,46 +216,63 @@ export class AuthController {
   }
 
   closeDialog(): void {
-    this.oauthOperationGeneration += 1;
-    this.stopPolling();
+    this.advanceAuthOperation();
     this.setState({ authDialog: undefined });
   }
 
-  private async openLoginProvider(providerId: string): Promise<void> {
+  private async openLoginProvider(providerId: string, machineId: string, operationGeneration: number): Promise<void> {
     try {
-      const { providers } = await this.api.authProviders({ mode: "login", machineId: selectedMachineId(this.getState()) });
+      const { providers } = await this.api.authProviders({ mode: "login", machineId });
+      if (!this.isCurrentAuthOperation(operationGeneration)) return;
       const exact = providers.filter((provider) => provider.id === providerId);
       if (exact.length === 0) {
-        this.setState({ error: `Auth provider not found: ${providerId}` });
+        this.browserErrors.reportLocalized(machineBrowserErrorScope(machineId), () => messages.t("providerNotFound", { provider: providerId }));
         return;
       }
       if (exact.length > 1) {
-        this.setState({ authDialog: { step: "providers", mode: "login", providers: exact } });
+        this.setState({ authDialog: { step: "providers", mode: "login", machineId, providers: exact } });
         return;
       }
       const provider = exact[0];
       if (provider === undefined) return;
-      if (provider.authType === "oauth" || provider.loginFlow === "interactive") await this.startLoginFlow(provider);
+      if (provider.authType === "oauth" || provider.loginFlow === "interactive") await this.startLoginFlow(provider, machineId, operationGeneration);
     } catch (error) {
-      this.setState({ error: String(error) });
+      if (this.isCurrentAuthOperation(operationGeneration)) this.browserErrors.report(machineBrowserErrorScope(machineId), String(error));
     }
   }
 
-  private async startLoginFlow(provider: AuthProviderOption): Promise<void> {
-    if (this.rejectRemoteOAuth("login", provider)) return;
-    const operationGeneration = ++this.oauthOperationGeneration;
-    this.stopPolling();
+  private async logoutProviderOnMachine(providerId: string, machineId: string, operationGeneration: number): Promise<void> {
+    if (!this.isCurrentAuthOperation(operationGeneration)) return;
     try {
-      const machineId = selectedMachineId(this.getState());
-      const flow = provider.authType === "oauth"
-        ? await this.api.startOAuthLogin(provider.id, machineId)
-        : await this.api.startInteractiveApiKeyLogin(provider.id, machineId);
-      if (operationGeneration !== this.oauthOperationGeneration) {
+      await this.api.logoutProvider(providerId, machineId);
+      if (!this.isCurrentAuthOperation(operationGeneration)) return;
+      this.closeDialog();
+      void this.refreshStatus(machineId);
+    } catch (error) {
+      if (this.isCurrentAuthOperation(operationGeneration)) this.browserErrors.report(machineBrowserErrorScope(machineId), String(error));
+    }
+  }
+
+  private async startLoginFlow(provider: AuthProviderOption, machineId: string, operationGeneration: number): Promise<void> {
+    await this.startFlow(
+      () => provider.authType === "oauth"
+        ? this.api.startOAuthLogin(provider.id, machineId)
+        : this.api.startInteractiveApiKeyLogin(provider.id, machineId),
+      machineId,
+      operationGeneration,
+    );
+  }
+
+  private async startFlow(start: () => Promise<OAuthFlowState>, machineId: string, operationGeneration: number): Promise<void> {
+    if (!this.isCurrentAuthOperation(operationGeneration)) return;
+    try {
+      const flow = await start();
+      if (!this.isCurrentAuthOperation(operationGeneration)) {
         // Sessiond has already allocated this flow. Do not orphan its timer,
         // provider polling, or callback listener when the UI operation is stale.
         if (flow.status === "running") {
           try {
-            await this.api.cancelOAuthFlow(flow.flowId, machineId);
+            await this.cancelFlow(flow, machineId);
           } catch {
             // Best-effort cleanup; the obsolete flow must not restore UI state.
           }
@@ -209,28 +282,23 @@ export class AuthController {
       this.updateOAuthFlow(flow, machineId);
       if (flow.status === "running") this.startPolling(flow.flowId, machineId);
     } catch (error) {
-      if (operationGeneration === this.oauthOperationGeneration) this.setState({ error: String(error) });
+      if (!this.isCurrentAuthOperation(operationGeneration)) return;
+      const dialog = this.getState().authDialog;
+      if (dialog?.step === "starting") this.setState({ authDialog: { ...dialog, error: String(error) } });
+      else this.browserErrors.report(machineBrowserErrorScope(machineId), String(error));
     }
   }
 
-  private rejectRemoteOAuth(action: "login" | "logout", provider: AuthProviderOption): boolean {
-    const machine = this.getState().selectedMachine;
-    if (provider.authType !== "oauth" || machine?.kind !== "remote") return false;
-    const where = machine.baseUrl ?? "that remote PI WEB instance";
-    this.setState({ error: `OAuth ${action} for remote machines must be configured directly on ${where}.` });
-    return true;
-  }
-
   private updateOAuthFlow(flow: OAuthFlowState, machineId: string): void {
-    if (flow.status === "complete") {
+    if (flow.status === "complete" && flow.target !== "mcp") {
       this.stopPolling();
       this.closeDialog();
       void this.refreshStatus(machineId);
       return;
     }
-    if (flow.status === "error" || flow.status === "cancelled") {
-      this.oauthOperationGeneration += 1;
-      this.stopPolling();
+    if (flow.status !== "running") {
+      this.advanceAuthOperation();
+      if (flow.target === "mcp") void this.refreshStatus(machineId);
     }
     const existing = this.getState().authDialog;
     const previousInput = existing?.step === "oauth" && existing.flow.flowId === flow.flowId ? existing.inputValue ?? "" : "";
@@ -242,9 +310,13 @@ export class AuthController {
     this.setState({ authDialog: { step: "oauth", flow, machineId, inputValue, responding } });
   }
 
+  private cancelFlow(flow: OAuthFlowState, machineId: string): Promise<OAuthFlowState> {
+    return flow.target === "mcp" ? this.api.cancelMcpAuthFlow(flow.flowId, machineId) : this.api.cancelOAuthFlow(flow.flowId, machineId);
+  }
+
   private startPolling(flowId: string, machineId: string): void {
     this.stopPolling();
-    const operationGeneration = this.oauthOperationGeneration;
+    const operationGeneration = this.authOperationGeneration;
     const pollGeneration = this.pollGeneration;
     this.pollTimer = window.setInterval(() => { void this.poll(flowId, machineId, operationGeneration, pollGeneration); }, this.pollIntervalMs);
   }
@@ -265,7 +337,8 @@ export class AuthController {
     }
     const requestId = oauthRequestId(dialog.flow);
     try {
-      const flow = await this.api.oauthFlow(flowId, machineId);
+      const read = dialog.flow.target === "mcp" ? this.api.mcpAuthFlow : this.api.oauthFlow;
+      const flow = await read(flowId, machineId);
       const current = this.currentOAuthDialog(operationGeneration, flowId);
       if (flow.flowId !== flowId || pollGeneration !== this.pollGeneration || current?.machineId !== machineId || oauthRequestId(current.flow) !== requestId) return;
       this.updateOAuthFlow(flow, machineId);
@@ -277,8 +350,18 @@ export class AuthController {
     }
   }
 
+  private advanceAuthOperation(): number {
+    this.authOperationGeneration += 1;
+    this.stopPolling();
+    return this.authOperationGeneration;
+  }
+
+  private isCurrentAuthOperation(operationGeneration: number): boolean {
+    return operationGeneration === this.authOperationGeneration;
+  }
+
   private currentOAuthDialog(operationGeneration: number, flowId: string): OAuthDialogState | undefined {
-    if (operationGeneration !== this.oauthOperationGeneration) return undefined;
+    if (!this.isCurrentAuthOperation(operationGeneration)) return undefined;
     const dialog = this.getState().authDialog;
     return dialog?.step === "oauth" && dialog.flow.flowId === flowId ? dialog : undefined;
   }
@@ -322,5 +405,3 @@ export function parseAuthSlashCommand(text: string): { command: "login" | "logou
   const providerId = match[2];
   return providerId === undefined || providerId === "" ? { command } : { command, providerId };
 }
-
-export type { AuthDialogState } from "../appState";

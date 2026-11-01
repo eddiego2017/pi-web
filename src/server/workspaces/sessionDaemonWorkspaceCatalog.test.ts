@@ -13,10 +13,11 @@ const providerWorkspace = {
   projectId: "project a",
   path: "/repo linked",
   label: "feature/one",
+  branch: "legacy-top-level",
   isMain: true,
   provider: {
     pluginId: "replacement",
-    capabilities: { request: false, remove: true },
+    capabilities: { remove: true },
     metadata: {
       isGitRepo: true,
       isGitWorktree: true,
@@ -32,7 +33,7 @@ const providerWorkspace = {
 };
 
 describe("SessionDaemonWorkspaceCatalog", () => {
-  it("uses encoded daemon operations and applies browser-v1 compatibility without provider-id branching", async () => {
+  it("uses encoded daemon operations and preserves provider metadata without restoring removed top-level aliases", async () => {
     const request = vi.fn<SessionDaemonRequestClient["request"]>((_method, path) => Promise.resolve(jsonResponse(
       path.endsWith("/w%2F1") ? providerWorkspace : providerResolution([providerWorkspace]),
     )));
@@ -53,30 +54,47 @@ describe("SessionDaemonWorkspaceCatalog", () => {
     });
     expect(listed).toHaveLength(1);
     expect(listed[0]).toMatchObject({
-      branch: "feature/one",
-      provider: { pluginId: "replacement", metadata: { detached: false } },
+      label: "feature/one",
+      provider: { pluginId: "replacement", metadata: { branch: "feature/one", detached: false } },
       removal: { precondition: "v1.confirmed" },
     });
-    expect(resolved).toMatchObject(listed[0] ?? {});
+    expect(listed[0]).not.toHaveProperty("branch");
+    expect(resolved).toEqual(listed[0]);
+    expect(resolved).not.toHaveProperty("branch");
+    expect(Object.isFrozen(resolution)).toBe(true);
+    expect(Object.isFrozen(resolution.workspaces)).toBe(true);
+    expect(Object.isFrozen(listed[0])).toBe(true);
+    expect(Object.isFrozen(listed[0]?.provider)).toBe(true);
+    expect(Object.isFrozen(listed[0]?.provider?.capabilities)).toBe(true);
+    expect(Object.isFrozen(listed[0]?.provider?.metadata)).toBe(true);
+    expect(Object.isFrozen(listed[0]?.removal)).toBe(true);
+    expect(Object.isFrozen(resolved)).toBe(true);
   });
 
   it("parses the immutable provider runtime and startup-health snapshot", async () => {
     const request = vi.fn<SessionDaemonRequestClient["request"]>(() => Promise.resolve(jsonResponse({
-      protocolVersion: 1,
+      protocolVersion: 2,
+      terminalMode: "required",
       safeStart: "bundled-only",
       records: [{
-        pluginId: "git",
-        source: "bundled",
-        scope: "bundled",
+        pluginId: "paired-tools",
+        source: "local",
+        scope: "local",
         moduleRevision: "sha256:abc",
         browserRevision: "sha256:browser",
         settingsRevision: "sha256:settings",
         machineSpecific: true,
+        pairedRequestVersion: 1,
+        pairedChannelVersion: 1,
+        pairedResourceVersion: 1,
         state: "active",
-        name: "Git",
+        name: "Paired tools",
       }],
-      health: [{ pluginId: "git", health: { status: "degraded", message: "Git is old", details: { version: 1, nested: ["ok", { ready: true }] } } }],
-      diagnostics: [{ code: "duplicate-id", source: "local", message: "Duplicate PI WEB plugin id: git", pluginId: "git" }],
+      health: [{ pluginId: "paired-tools", health: { status: "degraded", message: "Paired tools are old", details: { version: 1, nested: ["ok", { ready: true }] } } }],
+      diagnostics: [
+        { code: "duplicate-id", source: "local", message: "Duplicate PI WEB plugin id: paired-tools", pluginId: "paired-tools" },
+        { code: "reserved-id", source: "npm:@acme/tools", message: "Choose a different id", pluginId: "pi-web.tools" },
+      ],
     })));
     const catalog = new SessionDaemonWorkspaceCatalog({ request });
 
@@ -84,11 +102,15 @@ describe("SessionDaemonWorkspaceCatalog", () => {
 
     expect(request).toHaveBeenCalledWith("GET", "/workspace-catalog/provider-runtime");
     expect(snapshot).toEqual({
-      protocolVersion: 1,
+      protocolVersion: 2,
+      terminalMode: "required",
       safeStart: "bundled-only",
-      records: [{ pluginId: "git", source: "bundled", scope: "bundled", moduleRevision: "sha256:abc", browserRevision: "sha256:browser", settingsRevision: "sha256:settings", machineSpecific: true, state: "active", name: "Git" }],
-      health: [{ pluginId: "git", health: { status: "degraded", message: "Git is old", details: { version: 1, nested: ["ok", { ready: true }] } } }],
-      diagnostics: [{ code: "duplicate-id", source: "local", message: "Duplicate PI WEB plugin id: git", pluginId: "git" }],
+      records: [{ pluginId: "paired-tools", source: "local", scope: "local", moduleRevision: "sha256:abc", browserRevision: "sha256:browser", settingsRevision: "sha256:settings", machineSpecific: true, pairedRequestVersion: 1, pairedChannelVersion: 1, pairedResourceVersion: 1, state: "active", name: "Paired tools" }],
+      health: [{ pluginId: "paired-tools", health: { status: "degraded", message: "Paired tools are old", details: { version: 1, nested: ["ok", { ready: true }] } } }],
+      diagnostics: [
+        { code: "duplicate-id", source: "local", message: "Duplicate PI WEB plugin id: paired-tools", pluginId: "paired-tools" },
+        { code: "reserved-id", source: "npm:@acme/tools", message: "Choose a different id", pluginId: "pi-web.tools" },
+      ],
     });
     expect(Object.isFrozen(snapshot)).toBe(true);
     expect(Object.isFrozen(snapshot.records)).toBe(true);

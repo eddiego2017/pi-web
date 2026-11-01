@@ -37,7 +37,6 @@ describe("PiSessionService listing of replaced session files", () => {
     const realGateway = createPiSessionManagerGateway({
       agentDir: TEST_AGENT_DIR,
       env: { PI_CODING_AGENT_SESSION_DIR: sessionDir },
-      sessionDirEnvKeys: ["PI_CODING_AGENT_SESSION_DIR"],
     });
     const replacementRuntime = fakeRuntime("replacement-id", {
       sessionManager: fakeSessionManager(LISTING_CWD, {
@@ -76,7 +75,7 @@ describe("PiSessionService listing of replaced session files", () => {
 
     // The open path must agree with the listing...
     const page = await service.messages(sessionRef("replacement-id", LISTING_CWD));
-    expect(page.messages).toEqual([{ role: "user", content: "replacement transcript" }]);
+    expect(page.messages).toEqual([{ role: "user", content: "replacement transcript", entryId: "r1" }]);
     // ...and the replaced session is really gone.
     await expect(service.messages(sessionRef("original-id", LISTING_CWD))).rejects.toThrow("Session not found");
     await service.dispose();
@@ -98,10 +97,12 @@ describe("PiSessionService.detachParent summary memo", () => {
     const parentPath = join(sessionDir, "parent.jsonl");
     await writeFile(parentPath, `${JSON.stringify({ type: "session", version: 3, id: "parent", timestamp: "2026-01-01T00:00:00.000Z", cwd: LISTING_CWD })}\n`, "utf8");
     const childPath = join(sessionDir, "child.jsonl");
+    await writeFile(parentPath, `${JSON.stringify({ type: "session", version: 3, id: "parent", timestamp: "2026-01-01T00:00:00.000Z", cwd: LISTING_CWD })}\n${JSON.stringify({ type: "custom", customType: "pi-web.subsession.link", data: { spawnedBySessionId: "parent", spawnedSessionId: "child", spawnedSessionFile: childPath } })}\n`, "utf8");
     const message = (id: string, role: string, text: string) =>
       JSON.stringify({ type: "message", id, parentId: "root", timestamp: "2026-01-01T00:01:00.000Z", message: { role, content: [{ type: "text", text }] } });
     await writeFile(childPath, [
       JSON.stringify({ type: "session", version: 3, id: "child", timestamp: "2026-01-01T00:00:00.000Z", cwd: LISTING_CWD, parentSession: parentPath }),
+      JSON.stringify({ type: "custom", customType: "pi-web.subsession.spawned", data: { spawnedBySessionId: "parent", spawnedSessionId: "child" } }),
       message("m1", "user", "hello"),
       message("m2", "assistant", "hi there"),
     ].join("\n") + "\n", "utf8");
@@ -109,7 +110,6 @@ describe("PiSessionService.detachParent summary memo", () => {
     const realGateway = createPiSessionManagerGateway({
       agentDir: TEST_AGENT_DIR,
       env: { PI_CODING_AGENT_SESSION_DIR: sessionDir },
-      sessionDirEnvKeys: ["PI_CODING_AGENT_SESSION_DIR"],
     });
     const child = fakeRuntime("child", { sessionFile: childPath });
     const service = new PiSessionService(new CapturingSessionEventHub(), {
@@ -132,7 +132,7 @@ describe("PiSessionService.detachParent summary memo", () => {
     });
 
     const before = await service.list(LISTING_CWD);
-    expect(before.find((session) => session.id === "child")).toMatchObject({ id: "child", messageCount: 2, parentSessionPath: parentPath });
+    expect(before.find((session) => session.id === "child")).toMatchObject({ id: "child", messageCount: 2, parentSessionPath: parentPath, agentSubsession: true });
 
     await service.detachParent(sessionRef("child", LISTING_CWD));
 
@@ -144,6 +144,7 @@ describe("PiSessionService.detachParent summary memo", () => {
     const detached = after.find((session) => session.id === "child");
     expect(detached).toMatchObject({ id: "child", messageCount: 2 });
     expect(detached).not.toHaveProperty("parentSessionPath");
+    expect(detached).not.toHaveProperty("agentSubsession");
     await service.dispose();
   });
 });

@@ -1,14 +1,15 @@
 import type { PiWebPlugin } from "../types";
 import { createCoreActions } from "./actions";
-import { createCoreWorkspacePanels } from "./panels";
-
+import { createCoreMessageActions } from "./messageActions";
+import { createCoreNoticesPanel } from "./notices";
 export const corePlugin: PiWebPlugin = {
-  apiVersion: 1,
+  apiVersion: 5,
   name: "PI WEB Core",
   activate: () => ({
     contributions: {
       actions: createCoreActions(),
-      workspacePanels: createCoreWorkspacePanels(),
+      messageActions: createCoreMessageActions(),
+      applicationPanels: [createCoreNoticesPanel()],
     },
   }),
 };
