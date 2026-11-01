@@ -18,12 +18,14 @@ export interface ProjectControllerDependencies {
   api?: Pick<typeof defaultApi, "projects" | "addProject" | "closeProject" | "workspaces" | "setWorkspaceTrust">;
   navigateToProject?: (project: Project | undefined, options?: NavigationDestinationOptions) => Promise<boolean>;
   captureNavigation?: () => NavigationSelection;
+  onProjectClosed?: (machineId: string, projectId: string) => void;
 }
 
 export class ProjectController {
   private readonly api: NonNullable<ProjectControllerDependencies["api"]>;
   private readonly navigateToProject: ProjectControllerDependencies["navigateToProject"];
   private readonly captureNavigation: ProjectControllerDependencies["captureNavigation"];
+  private readonly onProjectClosed: NonNullable<ProjectControllerDependencies["onProjectClosed"]>;
   private readonly browserErrors: BrowserErrorReporter;
 
   constructor(
@@ -36,6 +38,7 @@ export class ProjectController {
     this.navigateToProject = deps.navigateToProject;
     this.captureNavigation = deps.captureNavigation;
     this.browserErrors = new BrowserErrorReporter(getState, setState);
+    this.onProjectClosed = deps.onProjectClosed ?? (() => undefined);
   }
 
   readonly loadErrors = new Map<string, string>();
@@ -103,6 +106,7 @@ export class ProjectController {
     const machineId = selectedMachineId(this.getState());
     try {
       await this.api.closeProject(projectId, machineId);
+      this.onProjectClosed(machineId, projectId);
       if (selectedMachineId(this.getState()) !== machineId) return;
       this.workspaces.forgetProject(projectId);
       const state = this.getState();

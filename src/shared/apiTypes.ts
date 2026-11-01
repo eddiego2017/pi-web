@@ -630,6 +630,74 @@ export interface SessionUnreadEvent {
   unread: SessionUnreadSummary | null;
 }
 
+export const APP_TABS_LIMIT = 100;
+export const APP_TAB_ID_MAX_LENGTH = 128;
+export const APP_TAB_STRING_MAX_LENGTH = 32 * 1024;
+
+export interface AppTabSurfaceDto {
+  contributionQuery?: Record<string, string | string[]> | undefined;
+}
+
+export interface AppTabNavigationDto {
+  machineId: string;
+  projectId?: string | undefined;
+  workspaceId?: string | undefined;
+  sessionId?: string | undefined;
+  tool?: string | undefined;
+  view?: string | undefined;
+  surface: AppTabSurfaceDto;
+}
+
+/**
+ * One shared app tab. Location identity plus display fields captured at tab
+ * creation; display fields exist so other devices can label tabs whose
+ * workspace they have not loaded.
+ */
+export interface AppTabDto {
+  id: string;
+  machineId: string;
+  machineName: string;
+  projectId?: string | undefined;
+  projectName?: string | undefined;
+  workspaceId?: string | undefined;
+  workspaceLabel?: string | undefined;
+  workspacePath?: string | undefined;
+  sessionId?: string | undefined;
+  sessionPath?: string | undefined;
+  sessionName?: string | undefined;
+  firstMessage?: string | undefined;
+  archived?: boolean | undefined;
+  unavailable?: boolean | undefined;
+  navigation: AppTabNavigationDto;
+}
+
+/** Daemon-owned shared tab list; revision is monotonic per daemon lifetime. */
+export interface AppTabsSnapshot {
+  revision: number;
+  tabs: AppTabDto[];
+}
+
+/** Compare-and-set replacement of the whole tab list. */
+export interface AppTabsReplaceRequest {
+  baseRevision: number;
+  tabs: AppTabDto[];
+}
+
+/**
+ * Notification that the shared tab list changed; carries only the revision so
+ * clients re-fetch the authoritative snapshot instead of trusting event
+ * payloads.
+ */
+export interface AppTabsUpdatedEvent {
+  type: "tabs.updated";
+  revision: number;
+}
+
+export interface AppTabsReplaceResponse extends AppTabsSnapshot {
+  /** False when `baseRevision` lost the compare-and-set race. */
+  accepted: boolean;
+}
+
 export const SESSION_NOTIFICATION_LIMIT = 100;
 export const SESSION_NOTIFICATION_MESSAGE_BYTES = 8 * 1024;
 
@@ -1637,6 +1705,7 @@ export type GlobalSessionEvent =
   | SessionNotificationSummaryEvent
   | SessionUnreadEvent
   | SessionStartupProgressEvent
+  | AppTabsUpdatedEvent
   | ModelScopeChangedEvent
   | WorkspaceChangedEvent
   | SessionPinsChangedEvent

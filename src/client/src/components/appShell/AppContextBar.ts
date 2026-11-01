@@ -26,6 +26,7 @@ export class AppContextBar extends LitElement {
   @property({ attribute: false }) session?: SessionInfo;
   @property({ attribute: false }) refreshControl: unknown;
   @property({ attribute: false }) onOpenSection?: (section: NavigationSection) => void;
+  @property({ attribute: false }) onShowSessions?: () => void;
   @property({ attribute: false }) onShowActions?: () => void;
   @property({ attribute: false }) onShowNavigation?: () => void;
   @property({ type: Boolean }) hiddenActiveDestination = false;
@@ -94,8 +95,20 @@ export class AppContextBar extends LitElement {
             </button>
           </li>
         </ol>
-        ${this.hasContextActions() ? html`<div class="context-actions">${this.onShowNavigation === undefined ? null : html`<button type="button" class=${`context-action-button${this.hiddenActiveDestination ? " selected" : ""}`} data-navigation-trigger title=${m.t("navigation")} aria-label=${m.t("navigation")} aria-haspopup="dialog" @click=${this.onShowNavigation}>${renderNavigationMenuIcon()}</button>`}${this.refreshControl}${this.renderActionsButton()}</div>` : null}
+        ${this.hasContextActions() ? html`<div class="context-actions">${this.onShowNavigation === undefined ? null : html`<button type="button" class=${`context-action-button${this.hiddenActiveDestination ? " selected" : ""}`} data-navigation-trigger title=${m.t("navigation")} aria-label=${m.t("navigation")} aria-haspopup="dialog" @click=${this.onShowNavigation}>${renderNavigationMenuIcon()}</button>`}${this.renderSessionSwitchButton()}${this.refreshControl}${this.renderActionsButton()}</div>` : null}
       </nav>
+    `;
+  }
+
+  private renderSessionSwitchButton() {
+    if (this.onShowSessions === undefined) return null;
+    return html`
+      <button type="button" class="context-action-button session-switch-button" aria-haspopup="dialog" title="Switch tabs" aria-label="Switch tabs" @click=${(event: MouseEvent) => { event.stopPropagation(); this.onShowSessions?.(); }}>
+        <svg class="context-action-icon session-switch-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+          <rect x="7" y="4" width="13" height="13" rx="2"></rect>
+          <rect x="4" y="7" width="13" height="13" rx="2"></rect>
+        </svg>
+      </button>
     `;
   }
 
@@ -131,7 +144,7 @@ export class AppContextBar extends LitElement {
   }
 
   private hasContextActions(): boolean {
-    return this.refreshControl !== undefined || this.onShowActions !== undefined || this.onShowNavigation !== undefined;
+    return this.refreshControl !== undefined || this.onShowActions !== undefined || this.onShowNavigation !== undefined || this.onShowSessions !== undefined;
   }
 
   private observeContextItems(): void {
@@ -185,6 +198,7 @@ export class AppContextBar extends LitElement {
     .context-action-button:hover { background: var(--pi-surface-hover); }
     .context-action-button:focus-visible, button.context-chip:focus-visible { outline: 2px solid var(--pi-accent); outline-offset: -2px; }
     .context-action-icon { width: 18px; height: 18px; fill: currentColor; pointer-events: none; }
+    .session-switch-icon { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
     .context-chip { box-sizing: border-box; flex: 0 0 auto; min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; gap: 5px; border: 0; border-radius: 0; background: transparent; color: var(--pi-text); padding: 0 12px; font: inherit; text-align: start; }
     .context-chip-icon { flex: 0 0 auto; width: 14px; height: 14px; }
     button.context-chip:hover { background: var(--pi-surface-hover); }

@@ -82,6 +82,7 @@ export class AppNavigationPanel extends LitElement {
   @property({ attribute: false }) onDeleteWorkspace?: (workspace: Workspace) => void | Promise<void>;
   @property({ attribute: false }) onStartSession?: () => void | Promise<void>;
   @property({ attribute: false }) onSelectSession?: (session: SessionInfo) => void | Promise<void>;
+  @property({ attribute: false }) onOpenSessionInNewTab?: (session: SessionInfo) => void | Promise<void>;
   @property({ attribute: false }) onArchiveSession?: (session: SessionInfo) => void | Promise<void>;
   @property({ attribute: false }) onArchiveSessionWithDescendants?: (session: SessionInfo) => void | Promise<void>;
   @property({ attribute: false }) onArchiveSessions?: (sessions: SessionInfo[]) => void | Promise<void>;
@@ -180,6 +181,7 @@ export class AppNavigationPanel extends LitElement {
     archivedCollapsed: () => this.onArchivedCollapsed?.(),
     startSession: () => this.onStartSession?.(),
     selectSession: (session: SessionInfo) => this.onSelectSession?.(session),
+    openSessionInNewTab: (session: SessionInfo) => this.onOpenSessionInNewTab?.(session),
     archiveSession: (session: SessionInfo) => this.onArchiveSession?.(session),
     archiveSessionWithDescendants: (session: SessionInfo) => this.onArchiveSessionWithDescendants?.(session),
     archiveSessions: (sessions: SessionInfo[]) => this.onArchiveSessions?.(sessions),
@@ -305,6 +307,7 @@ export class AppNavigationPanel extends LitElement {
         .onToggleCollapsed=${this.childCallbacks.toggleSessions}
         .onArchivedCollapsed=${this.childCallbacks.archivedCollapsed}
         .onStart=${this.childCallbacks.startSession}
+        .onOpenInNewTab=${this.childCallbacks.openSessionInNewTab}
         .onSelect=${this.childCallbacks.selectSession}
         .onArchive=${this.childCallbacks.archiveSession}
         .onArchiveWithDescendants=${this.childCallbacks.archiveSessionWithDescendants}

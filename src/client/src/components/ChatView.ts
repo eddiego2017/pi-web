@@ -116,6 +116,10 @@ export class ChatView extends LitElement {
 
   @property({ attribute: false }) messages: ChatLine[] = [];
   @property() sessionId = "";
+  @property() scrollKey = "";
+  @property() sessionLabel = "";
+  @property() sessionLoadError = "";
+  @property({ attribute: false }) onRetrySessionLoad?: () => void;
   @property({ attribute: false }) onNavigationChange?: (controls: TemplateResult) => void;
   @property() sessionCwd = "";
   @property({ attribute: false }) workspaceContext: MarkdownWorkspaceContext | undefined;
@@ -182,7 +186,7 @@ export class ChatView extends LitElement {
     getScroller: () => this.chat ?? undefined,
     onFollowingChange: (following) => { this.followingLive = following; },
     getAnchors: () => this.scrollAnchorElements(),
-    getSessionId: () => this.sessionId,
+    getSessionId: () => this.scrollKey || machineSessionKey(this.machineId, this.sessionId),
     getBehaviors: () => this.behaviors,
     hasMore: () => this.hasMore,
     isHistoryReady: () => this.historyReady,
@@ -274,6 +278,9 @@ export class ChatView extends LitElement {
 
   private prepareSessionUiState(): void {
     if (this.behaviors.rememberDisclosures) this.disclosures.syncSession(this.sessionId);
+    this.currentMessageKey = undefined;
+    this.highlightedMessageKey = undefined;
+    clearTimeout(this.highlightTimer);
     this.loadMoreRequested = false;
   }
 
@@ -292,16 +299,13 @@ export class ChatView extends LitElement {
     if (changed.has("sessionId") || changed.has("machineId") || (changed.has("behaviors") && !this.behaviors.loadImages)) this.imageGalleryDialog?.close();
     if (changed.has("sessionId") || changed.has("machineId")) {
       this.transientDisclosures.clear();
-      this.currentMessageKey = undefined;
-      this.highlightedMessageKey = undefined;
-      clearTimeout(this.highlightTimer);
       this.lastOpenQuestionId = undefined;
       this.queuedCopyFailed = false;
     }
     if (changed.has("sessionId") || changed.has("machineId")) {
       this.messageActionController.reset();
     }
-    if (changed.has("sessionId")) {
+    if (changed.has("sessionId") || changed.has("machineId") || changed.has("scrollKey")) {
       this.prepareSessionUiState();
     }
     if (changed.has("behaviors")) {
@@ -312,9 +316,16 @@ export class ChatView extends LitElement {
 
   protected override update(changed: Map<string, unknown>): void {
     const previousStart = changed.get("messageStart");
+    const previousScrollKey = changed.has("scrollKey") ? changed.get("scrollKey") : this.scrollKey;
+    const previousMachineId = changed.has("machineId") ? changed.get("machineId") : this.machineId;
+    const previousSessionId = changed.has("sessionId") ? changed.get("sessionId") : this.sessionId;
     this.scrollFlows.beforeRender({
-      sessionChanged: changed.has("sessionId") || changed.has("machineId"),
-      previousSessionId: changed.get("sessionId"),
+      sessionChanged: changed.has("sessionId") || changed.has("machineId") || changed.has("scrollKey"),
+      previousSessionId: typeof previousScrollKey === "string" && previousScrollKey !== "" ? previousScrollKey
+        : machineSessionKey(
+          typeof previousMachineId === "string" ? previousMachineId : "local",
+          typeof previousSessionId === "string" ? previousSessionId : "",
+        ),
       prepend: typeof previousStart === "number" && this.messageStart < previousStart,
     });
     super.update(changed);
@@ -325,7 +336,7 @@ export class ChatView extends LitElement {
     if (changed.has("hasMore") && !this.hasMore) this.loadMoreRequested = false;
     const openQuestionId = this.openQuestion()?.askId;
     this.scrollFlows.afterRender({
-      sessionChanged: changed.has("sessionId") || changed.has("machineId"),
+      sessionChanged: changed.has("sessionId") || changed.has("machineId") || changed.has("scrollKey"),
       contentChanged: this.scrollContentChanged(changed),
       historyChanged: changed.has("messages") || changed.has("messageStart") || changed.has("hasMore") || changed.has("loadingMore") || changed.has("historyReady"),
       openedForm: changed.has("pendingDialogs") && this.isNewOpenDialog(changed.get("pendingDialogs")) ? "dialog"
@@ -391,8 +402,22 @@ export class ChatView extends LitElement {
           ${this.renderExtensionDialogs()}
         </div>
         ${this.onNavigationChange === undefined ? this.renderNavigation() : nothing}
+        ${this.renderSessionLoadError()}
       </div>
       <pi-web-image-gallery-dialog></pi-web-image-gallery-dialog>
+    `;
+  }
+
+  private renderSessionLoadError() {
+    if (this.sessionLoadError === "") return null;
+    return html`
+      <section class="session-load-error" role="alert" aria-label="Session loading failed">
+        <div>
+          <strong>Couldn’t refresh ${this.sessionLabel.trim() || "conversation"}</strong>
+          <span>${this.sessionLoadError}</span>
+        </div>
+        <button type="button" class="ui-button ui-button--compact" @click=${() => { this.onRetrySessionLoad?.(); }}>Retry</button>
+      </section>
     `;
   }
 
@@ -729,7 +754,7 @@ export class ChatView extends LitElement {
     this.scrollFlows.restorePosition();
   }
 
-  saveScrollPosition(sessionId = this.sessionId): void {
+  saveScrollPosition(sessionId = this.scrollKey || machineSessionKey(this.machineId, this.sessionId)): void {
     this.scrollFlows.savePosition(sessionId);
   }
 

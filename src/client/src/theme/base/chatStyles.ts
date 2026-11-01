@@ -10,6 +10,9 @@ export const chatStyles = css`
   ${chatNavigationStyles}
   @layer pi-web-base {
   :host { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: visible; color: var(--pi-text); font: 14px var(--pi-font, system-ui, sans-serif); }
+  .session-load-error { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 12px; padding: 12px; border-block-start: 1px solid var(--pi-danger); background: var(--pi-bg-overlay); color: var(--pi-danger); }
+  .session-load-error div { min-width: 0; display: grid; gap: 4px; }
+  .session-load-error span { overflow-wrap: anywhere; }
   .chat-wrap { --pi-chat-jump-size: 28px; position: relative; flex: 1 1 auto; min-width: 0; min-height: 0; overflow: visible; display: flex; flex-direction: column; }
   .top-notices { box-sizing: border-box; flex: 0 0 auto; max-height: 40%; min-height: 0; display: flex; flex-direction: column; overflow: hidden; border-bottom: 1px solid var(--pi-border); background: var(--pi-bg-overlay); }
   /* Empty notification hosts retain live regions without leaving a visible stack boundary. */

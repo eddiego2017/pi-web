@@ -138,9 +138,15 @@ describe("SessionController deferred chat loading", () => {
     await test.controller.refreshSelectedSession();
     expect(test.api.messages).not.toHaveBeenCalled();
     await test.controller.loadSelectedSession();
-    expect(test.api.messages).toHaveBeenCalledWith(archived, { limit: 100 }, "local");
+    const signalMatcher: unknown = expect.any(AbortSignal);
+    expect(test.api.messages).toHaveBeenCalledExactlyOnceWith(archived, { limit: 100 }, "local", { signal: signalMatcher });
+    const signal = vi.mocked(test.api.messages).mock.calls[0]?.[3]?.signal;
+    expect(signal?.aborted).toBe(false);
+    expect(test.api.transcriptSnapshot).not.toHaveBeenCalled();
     expect(test.socket.connectedSessionIds).toEqual([]);
     expect(test.ready).toHaveBeenCalledWith({ machineId: "local", session: archived });
+    test.controller.dispose();
+    expect(signal?.aborted).toBe(true);
   });
 
   it("binds a deferred join to the current machine even when its session id matches the old machine", async () => {

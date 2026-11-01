@@ -53,6 +53,23 @@ describe("sessionRowActivityKind", () => {
   });
 });
 
+describe("session actions", () => {
+  it("offers Open in new tab for a session and forwards the session", async () => {
+    const candidate = session("session");
+    const list = new SessionList();
+    const onOpenInNewTab = vi.fn();
+    list.sessions = [candidate];
+    list.onOpenInNewTab = onOpenInNewTab;
+    await openSessionMenu(list, candidate.id);
+    const action = list.shadowRoot?.querySelector<HTMLButtonElement>('button[title="Open session in a new tab"]');
+    if (action === undefined || action === null) throw new Error("Missing open-in-new-tab action");
+    action.click();
+
+    expect(onOpenInNewTab).toHaveBeenCalledWith(candidate);
+    expect(componentState(list, "openMenuSessionId")).toBeUndefined();
+  });
+});
+
 describe("sessionRowUnread", () => {
   it("flags tracked current sessions regardless of activity state", () => {
     expect(sessionRowUnread(session("s"), new Set(["s"]))).toBe(true);

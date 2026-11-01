@@ -16,8 +16,8 @@ import { machineSessionKey } from "../machineKeys";
 import type { StagedPromptChip } from "../promptChips";
 import { detectPromptCompletionTrigger, fileCompletionInsertText, modelCompletionChoices, type PromptCompletionTrigger } from "../promptCompletions";
 import { promptArgumentHintExtension, setPromptArgumentHint } from "../promptArgumentHint";
-import { clearDraft, loadDraft, saveDraft } from "../promptDraftStorage";
-import { clearStagedAttachments, loadStagedAttachments, saveStagedAttachments, type PendingAttachment } from "../promptAttachmentStaging";
+import { clearDraft, loadDraft, moveDraft, saveDraft } from "../promptDraftStorage";
+import { clearStagedAttachments, loadStagedAttachments, moveStagedAttachments, saveStagedAttachments, type PendingAttachment } from "../promptAttachmentStaging";
 import { loadAttachmentDelivery, saveAttachmentDelivery } from "../attachmentPreferences";
 import { MOBILE_PROMPT_ENTER_MEDIA_QUERY, shouldUsePromptEnterShiftShortcut } from "../promptEnterBehavior";
 import { composerSendShortcut, matchesComposerSend } from "../composerShortcuts";
@@ -61,6 +61,7 @@ export class PromptEditor extends LitElement {
   @property({ attribute: false }) shortcuts: ShortcutPreferenceConfig = {};
   @property() defaultStreamingBehavior: "steer" | "followUp" = "steer";
   @property() sessionId?: string;
+  @property() draftKey?: string;
   @property() cwd?: string;
   @property() machineId = "local";
   @property() projectId?: string;
@@ -128,16 +129,23 @@ export class PromptEditor extends LitElement {
   private explicitShiftKeyActive = false;
 
   protected override willUpdate(changed: PropertyValues<this>) {
-    if (this.busy || changed.has("sessionId") || changed.has("machineId")) this.attachSourceOpen = false;
-    if (!changed.has("sessionId") && !changed.has("machineId")) return;
+    if (this.busy || changed.has("sessionId") || changed.has("machineId") || changed.has("draftKey")) this.attachSourceOpen = false;
+    if (!changed.has("sessionId") && !changed.has("machineId") && !changed.has("draftKey")) return;
     const previousSessionId = changed.has("sessionId") ? changed.get("sessionId") : this.sessionId;
     const previousMachineId = changed.has("machineId") ? changed.get("machineId") : this.machineId;
-    const previousKey = draftStorageKey(previousMachineId, previousSessionId);
+    const previousDraftKey = changed.has("draftKey") ? changed.get("draftKey") : this.draftKey;
+    const previousKey = draftStorageKey(previousMachineId, previousSessionId, previousDraftKey);
     if (previousKey !== undefined) {
       saveDraft(previousKey, this.draft);
       saveStagedAttachments(previousKey, this.attachments);
     }
-    const currentKey = draftStorageKey(this.machineId, this.sessionId);
+    const currentKey = draftStorageKey(this.machineId, this.sessionId, this.draftKey);
+    const sessionKey = draftStorageKey(this.machineId, this.sessionId);
+    // Session commands and older clients stage drafts before a tab is selected.
+    if (currentKey !== undefined && sessionKey !== undefined && currentKey !== sessionKey) {
+      if (loadDraft(currentKey) === "") moveDraft(sessionKey, currentKey);
+      if (loadStagedAttachments(currentKey).length === 0) moveStagedAttachments(sessionKey, currentKey);
+    }
     this.draft = currentKey !== undefined ? loadDraft(currentKey) : "";
     this.attachments = currentKey !== undefined ? loadStagedAttachments(currentKey) : [];
     this.attachmentError = undefined;
@@ -182,7 +190,7 @@ export class PromptEditor extends LitElement {
       this.editor?.dispatch({ effects: this.editorLabelsCompartment.reconfigure(this.editorLabels()) });
     }
     if (changed.has("disabled")) this.updateEditorDisabledState();
-    if (changed.has("sessionId") || changed.has("machineId")) this.syncEditorDoc();
+    if (changed.has("sessionId") || changed.has("machineId") || changed.has("draftKey")) this.syncEditorDoc();
   }
 
   override disconnectedCallback(): void {
@@ -242,9 +250,16 @@ export class PromptEditor extends LitElement {
     this.editor?.focus();
   }
 
+  saveDraftState(): void {
+    const key = draftStorageKey(this.machineId, this.sessionId, this.draftKey);
+    if (key === undefined) return;
+    saveDraft(key, this.draft);
+    saveStagedAttachments(key, this.attachments);
+  }
+
   replaceText(text: string): void {
     this.draft = text;
-    const key = draftStorageKey(this.machineId, this.sessionId);
+    const key = draftStorageKey(this.machineId, this.sessionId, this.draftKey);
     if (key !== undefined) saveDraft(key, text);
 
     const editor = this.editor;
@@ -479,7 +494,7 @@ export class PromptEditor extends LitElement {
 
   private updateDraft(value: string) {
     this.draft = value;
-    const key = draftStorageKey(this.machineId, this.sessionId);
+    const key = draftStorageKey(this.machineId, this.sessionId, this.draftKey);
     if (key !== undefined) saveDraft(key, this.draft);
     const nextInputMode = inputModeForDraft(this.draft);
     if (!inputModesEqual(nextInputMode, this.currentInputMode)) this.currentInputMode = nextInputMode;
@@ -665,7 +680,8 @@ export class PromptEditor extends LitElement {
   }
 
   private composerKey(): string {
-    return machineSessionKey(this.machineId, this.sessionId ?? "");
+    return this.draftKey !== undefined && this.draftKey !== ""
+      ? this.draftKey : machineSessionKey(this.machineId, this.sessionId ?? "");
   }
 
   private async sendWithChips(text: string, behavior: "steer" | "followUp" | undefined, attachments: PromptAttachment[] | undefined, delivery: PromptAttachmentDelivery | undefined, folder: string | undefined, chips: readonly StagedPromptChip[]): Promise<void> {
@@ -693,7 +709,7 @@ export class PromptEditor extends LitElement {
   private resetComposer() {
     this.draft = "";
     this.currentInputMode = { kind: "normal" };
-    const key = draftStorageKey(this.machineId, this.sessionId);
+    const key = draftStorageKey(this.machineId, this.sessionId, this.draftKey);
     if (key !== undefined) {
       clearDraft(key);
       clearStagedAttachments(key);
@@ -722,9 +738,10 @@ function sessionStatusRenderEqual(a: SessionStatus | undefined, b: SessionStatus
     && a.thinkingLevel === b.thinkingLevel;
 }
 
-function draftStorageKey(machineId: unknown, sessionId: unknown): string | undefined {
+function draftStorageKey(machineId: unknown, sessionId: unknown, tabId?: unknown): string | undefined {
   if (typeof machineId !== "string" || machineId === "") return undefined;
   if (typeof sessionId !== "string" || sessionId === "") return undefined;
+  if (typeof tabId === "string" && tabId !== "") return tabId;
   return machineSessionKey(machineId, sessionId);
 }
 

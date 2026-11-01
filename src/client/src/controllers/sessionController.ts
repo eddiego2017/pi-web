@@ -75,6 +75,9 @@ export interface SessionControllerDependencies {
   automaticSessionCandidates?: (sessions: SessionInfo[]) => SessionInfo[];
   replacePromptEditorText?: (replacement: PromptEditorTextReplacement) => void | Promise<void>;
   onSelectedSessionReady?: (selection: SelectedSessionReady) => void;
+  onSessionsDeleted?: (machineId: string, sessionIds: readonly string[]) => void;
+  onSessionReplaced?: (machineId: string, previousSessionId: string, session: SessionInfo) => void;
+  onWorkspaceSessionsLoaded?: (machineId: string, workspaceId: string, sessions: readonly SessionInfo[]) => void;
   /** Capture before reading; publish only an accepted authoritative runtime snapshot. */
   observeSessionSnapshot?: (machineId: string, sessionId: string) => (status: SessionStatus) => void;
   /** Selection can be restored without joining a transcript hidden by the shell. */
@@ -156,6 +159,9 @@ export class SessionController {
   private readonly automaticSessionCandidates: (sessions: SessionInfo[]) => SessionInfo[];
   private readonly replacePromptEditorText: SessionControllerDependencies["replacePromptEditorText"];
   private readonly onSelectedSessionReady: SessionControllerDependencies["onSelectedSessionReady"];
+  private readonly onSessionsDeleted: NonNullable<SessionControllerDependencies["onSessionsDeleted"]>;
+  private readonly onSessionReplaced: NonNullable<SessionControllerDependencies["onSessionReplaced"]>;
+  private readonly onWorkspaceSessionsLoaded: NonNullable<SessionControllerDependencies["onWorkspaceSessionsLoaded"]>;
   private readonly observeSessionSnapshot: SessionControllerDependencies["observeSessionSnapshot"];
   private readonly isChatVisible: () => boolean;
   private selectedSessionLoadDeferred = false;
@@ -211,6 +217,9 @@ export class SessionController {
     this.automaticSessionCandidates = deps.automaticSessionCandidates ?? ((sessions) => sessions);
     this.replacePromptEditorText = deps.replacePromptEditorText;
     this.onSelectedSessionReady = deps.onSelectedSessionReady;
+    this.onSessionsDeleted = deps.onSessionsDeleted ?? (() => undefined);
+    this.onSessionReplaced = deps.onSessionReplaced ?? (() => undefined);
+    this.onWorkspaceSessionsLoaded = deps.onWorkspaceSessionsLoaded ?? (() => undefined);
     this.observeSessionSnapshot = deps.observeSessionSnapshot;
     this.isChatVisible = deps.isChatVisible ?? (() => true);
     this.onModelScopeChanged = deps.onModelScopeChanged;
@@ -253,7 +262,7 @@ export class SessionController {
     // that is still sending; the per-session entry is cleared by send()'s
     // finally block when the request settles.
     this.sessionConnectionOpen = false;
-    this.setState({ selectedSession: undefined, conversationSync: undefined, conversationRefreshedAt: undefined, messages: [], messagePageStart: 0, messagePageEnd: 0, messagePageTotal: 0, isLoadingEarlierMessages: false, status: undefined, activity: undefined, pendingDialogs: [], closedDialogs: [], availableThinkingLevels: [], treeDialog: undefined });
+    this.setState({ selectedSession: undefined, sessionLoadError: undefined, conversationSync: undefined, conversationRefreshedAt: undefined, messages: [], messagePageStart: 0, messagePageEnd: 0, messagePageTotal: 0, isLoadingEarlierMessages: false, status: undefined, activity: undefined, pendingDialogs: [], closedDialogs: [], availableThinkingLevels: [], treeDialog: undefined });
   }
 
   deselectSession(options?: { forgetRememberedSelection?: boolean | undefined; updateUrl?: boolean | undefined }) {
@@ -386,6 +395,7 @@ export class SessionController {
       conversationSync: session.archived === true ? undefined : "catching-up",
       conversationRefreshedAt: undefined,
       ...cached,
+      sessionLoadError: undefined,
       isLoadingEarlierMessages: false,
       ...(options?.preserveTreeDialog === true ? {} : { treeDialog: undefined }),
       status: session.archived === true ? undefined : this.getState().sessionStatuses[session.id],
@@ -405,7 +415,7 @@ export class SessionController {
     try {
       if (session.archived === true) {
         const recoveryError = this.browserErrors.captureRecovery(sessionBrowserErrorScope(machineId, session.id, errorOwner), "session-refresh");
-        const page = await this.api.messages(session, { limit: MESSAGE_PAGE_SIZE }, machineId);
+        const page = await this.api.messages(session, { limit: MESSAGE_PAGE_SIZE }, machineId, { signal: this.selectedSessionReadAbort.signal });
         if (seq !== this.selectionSeq || this.getState().selectedSession?.id !== session.id || !navigationIsCurrent(options?.navigation)) return;
         this.browserErrors.clearRecovered(recoveryError);
         const history = this.transcripts.mergeHistory(transcriptKey, page);
@@ -458,6 +468,7 @@ export class SessionController {
         await this.recreateCachedNewSession(session, options, seq, errorOwner);
         return;
       }
+      this.setState({ sessionLoadError: String(error) });
       this.reportSessionError(session, machineId, error, errorOwner);
       if (options?.propagateRefreshError === true) throw error;
     } finally {
@@ -1010,6 +1021,7 @@ export class SessionController {
     try {
       const { succeededIds: deletedIds, failures } = await this.deleteArchivedSessionBatch(candidates, machineId);
       if (deletedIds.length > 0) {
+        this.onSessionsDeleted(machineId, deletedIds);
         const deletedIdSet = new Set(deletedIds);
         const state = this.getState();
         const nextSessions = state.sessions.filter((session) => !deletedIdSet.has(session.id));
@@ -1042,6 +1054,7 @@ export class SessionController {
     const archivedIds = result.archivedSessionIds;
     const deletedIds = result.deletedSessionIds;
     if (archivedIds.length > 0 || deletedIds.length > 0) {
+      if (deletedIds.length > 0) this.onSessionsDeleted(machineId, deletedIds);
       const state = this.getState();
       const deletedIdSet = new Set(deletedIds);
       const affectedIds = [...archivedIds, ...deletedIds];
@@ -1090,6 +1103,7 @@ export class SessionController {
         const listedSessions = mergeCachedNewSessions(workspace.path, loaded, machineId)
           .filter((session) => !this.isSuppressedCreatedSession(session, machineId));
         const sessions = this.mergePendingStartSessions(workspace.path, listedSessions, machineId);
+        this.onWorkspaceSessionsLoaded(machineId, workspace.id, sessions);
         const selectedSession = this.getState().selectedSession;
         this.setState({ sessions });
         const expected = this.navigationSelection();
@@ -1132,7 +1146,9 @@ export class SessionController {
         // Best-effort cleanup for transient sessions that may not exist server-side anymore.
       });
     }
-    forgetCachedNewSession(session.id, selectedMachineId(this.getState()));
+    const machineId = selectedMachineId(this.getState());
+    forgetCachedNewSession(session.id, machineId);
+    this.onSessionsDeleted(machineId, [session.id]);
     clearDraft(this.sessionCacheKey(session.id));
     clearStagedAttachments(this.sessionCacheKey(session.id));
     const state = this.getState();
@@ -1721,7 +1737,7 @@ export class SessionController {
     // Replay may invalidate the just-read branch and enqueue its replacement.
     // Only a coherent snapshot surviving that replay can complete the join.
     if (this.transcripts.historyRevision(key) === appliedHistoryRevision && this.isCurrentRefreshTarget(target)) {
-      this.setState({ conversationSync: this.sessionConnectionOpen ? "checked" : "stale", conversationRefreshedAt: Date.now() });
+      this.setState({ sessionLoadError: undefined, conversationSync: this.sessionConnectionOpen ? "checked" : "stale", conversationRefreshedAt: Date.now() });
       // Observers include rendered-completion acknowledgement. A snapshot
       // invalidated by buffered branch changes must never certify unseen output.
       observeRuntime?.(appliedStatus);
@@ -1986,6 +2002,7 @@ export class SessionController {
     moveDraft(machineSessionKey(pending.machineId, tempId), machineSessionKey(pending.machineId, session.id));
     moveStagedAttachments(machineSessionKey(pending.machineId, tempId), machineSessionKey(pending.machineId, session.id));
     const cachedSession = markCachedNewSessionInfo(session, pending.machineId);
+    this.onSessionReplaced(pending.machineId, tempId, cachedSession);
     const errorOwner = this.captureSessionErrorOwner(session, pending.originWorkspace);
     if (!this.isCurrentPendingStart(pending)) {
       this.setState({ clientQueuedSessionMessages: omitKey(this.getState().clientQueuedSessionMessages, tempId) });
@@ -2194,6 +2211,7 @@ export class SessionController {
       moveStagedAttachments(this.sessionCacheKey(session.id), this.sessionCacheKey(replacement.id));
       forgetCachedNewSession(session.id, machineId);
       const cachedReplacement = markCachedNewSessionInfo(replacement, machineId);
+      this.onSessionReplaced(machineId, session.id, cachedReplacement);
       const wasSelected = this.getState().selectedSession?.id === session.id;
       // A session.created broadcast can insert the replacement before HTTP resolves.
       this.setState({

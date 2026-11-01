@@ -125,6 +125,7 @@ describe("machineNavigationSnapshotFromState", () => {
       projectId: "project",
       workspaceId: "workspace",
       sessionId: "session",
+      sessionSpecified: true,
       tool: "core:workspace.files",
       view: "workspace",
       surface: {
@@ -193,13 +194,17 @@ describe("routeFromMachineNavigationSnapshot", () => {
       projectId: "project",
       workspaceId: "workspace",
       sessionId: "session",
+      sessionSpecified: undefined,
       tool: "git:workspace.git",
       view: "navigation",
     });
   });
 
-  it("creates an empty machine-only snapshot", () => {
-    expect(emptyMachineNavigationSnapshot("remote")).toEqual({ machineId: "remote", surface: {} });
+  it("keeps machine-only defaults distinct from an explicitly blank session", () => {
+    const empty = emptyMachineNavigationSnapshot("remote");
+    expect(empty).toEqual({ machineId: "remote", surface: {} });
+    expect(routeFromMachineNavigationSnapshot(empty).sessionSpecified).toBeUndefined();
+    expect(routeFromMachineNavigationSnapshot({ ...empty, sessionSpecified: true }).sessionSpecified).toBe(true);
   });
 });
 

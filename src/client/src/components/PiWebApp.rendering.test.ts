@@ -934,6 +934,37 @@ describe("application rendering boundaries", () => {
     expect(chat.messages[0]?.parts[0]).toEqual({ type: "text", text: "new transcript" });
   });
 
+  it("retries the current session through a stable callback without reviving a cleared selection", async () => {
+    const app = await mountApp({ selectedSession: session, sessions: [session], sessionLoadError: "Transcript unavailable" });
+    await settle(app);
+    const controller: unknown = Reflect.get(app, "sessions");
+    const chat = app.shadowRoot?.querySelector("chat-view");
+    if (!(controller instanceof SessionController) || !(chat instanceof ChatView)) throw new Error("Expected selected conversation owners");
+    const select = vi.spyOn(controller, "selectSession").mockResolvedValue(undefined);
+    const retry = chat.onRetrySessionLoad;
+    const clickRetry = () => {
+      const button = chat.shadowRoot?.querySelector<HTMLButtonElement>('[role="alert"] button');
+      if (button === undefined || button === null) throw new Error("Expected session retry action");
+      button.click();
+    };
+    clickRetry();
+    expect(select).toHaveBeenCalledExactlyOnceWith(session, { updateUrl: false });
+
+    const replacement = { ...session, id: "replacement" };
+    patchState(app, { selectedSession: replacement, sessions: [replacement] });
+    await settle(app);
+    expect(app.shadowRoot?.querySelector("chat-view")).toBe(chat);
+    expect(chat.onRetrySessionLoad).toBe(retry);
+    clickRetry();
+    expect(select).toHaveBeenCalledTimes(2);
+    expect(select).toHaveBeenLastCalledWith(replacement, { updateUrl: false });
+
+    patchState(app, { selectedSession: undefined });
+    await settle(app);
+    retry?.();
+    expect(select).toHaveBeenCalledTimes(2);
+  });
+
   it.each(["before", "after"] as const)("updates diagram controls when plugins load %s the transcript without remounting or auto-preview", async (order) => {
     const diagramSession = { ...session, id: `diagram-${order}` };
     const app = await mountApp({ selectedWorkspace: workspace, workspaces: [workspace], mainView: "chat" });
@@ -1099,8 +1130,15 @@ describe("application rendering boundaries", () => {
     if (chat === undefined || chat === null) throw new Error("Expected Chat tab");
     chat.click();
     await settle(app);
-    expect(window.location.href).toBe(url);
+    const canonicalUrl = window.location.href;
+    const canonicalRoute = new URL(canonicalUrl);
+    expect(canonicalRoute.searchParams.get("session")).toBe("");
+    // Only the blank-session marker may change; the route and plugin surface stay put.
+    canonicalRoute.searchParams.delete("session");
+    expect(canonicalRoute.href).toBe(url);
+    expect(Reflect.get(app, "state")).toMatchObject({ selectedSession: undefined, workspaceTool: "render-test:panel", mainView: "chat" });
     expect(previousContext?.navigation?.set("folder", "stale")).toBe(false);
+    expect(window.location.href).toBe(canonicalUrl);
 
     const folder = app.shadowRoot?.querySelector("workspace-panel")?.shadowRoot?.querySelector('button[aria-label="Open folder"]');
     if (!(folder instanceof HTMLButtonElement)) throw new Error("Expected folder action");

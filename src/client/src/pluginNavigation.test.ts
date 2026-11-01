@@ -54,7 +54,7 @@ describe("resolvePluginNavigation", () => {
       undefined, current, currentQuery, defaultMachineId,
     ]);
     expect(plan).toEqual({
-      route: { machineId: "local", projectId: undefined, workspaceId: undefined, sessionId: undefined, tool: undefined, view: undefined },
+      route: { machineId: "local", projectId: undefined, workspaceId: undefined, sessionId: undefined, sessionSpecified: true, tool: undefined, view: undefined },
       contributionQuery: {},
     });
   });
@@ -154,7 +154,7 @@ describe("resolvePluginNavigation", () => {
     { field: "machineId", values: [null, ""], changes: { machineId: "local", projectId: undefined, workspaceId: undefined, sessionId: undefined, tool: undefined }, clearsQuery: true },
     { field: "projectId", values: [null, ""], changes: { projectId: undefined, workspaceId: undefined, sessionId: undefined }, clearsQuery: true },
     { field: "workspaceId", values: [null, ""], changes: { workspaceId: undefined, sessionId: undefined }, clearsQuery: true },
-    { field: "sessionId", values: [null, ""], changes: { sessionId: undefined }, clearsQuery: false },
+    { field: "sessionId", values: [null, ""], changes: { sessionId: undefined, sessionSpecified: true }, clearsQuery: false },
     { field: "tool", values: [null, ""], changes: { tool: undefined }, clearsQuery: false },
     { field: "view", values: [null], changes: { view: undefined }, clearsQuery: false },
   ])("clears patch $field using null or supported empty strings", ({ field, values, changes, clearsQuery }) => {
@@ -174,6 +174,15 @@ describe("resolvePluginNavigation", () => {
     expect(resolvePluginNavigation(destination, { mode: "patch" }, current, currentQuery, defaultMachineId)).toEqual({
       route: { ...current, ...destination }, contributionQuery: currentQuery,
     });
+  });
+
+  it("retains an explicitly blank session for a surface patch but restores defaults after a scope change", () => {
+    const blank = { ...current, sessionId: undefined, sessionSpecified: true };
+    expect(resolvePluginNavigation({ view: "chat" }, { mode: "patch" }, blank, currentQuery, defaultMachineId).route)
+      .toEqual({ ...blank, view: "chat" });
+    const changed = resolvePluginNavigation({ workspaceId: "next-workspace" }, { mode: "patch" }, blank, currentQuery, defaultMachineId);
+    expect(changed.route.sessionSpecified).not.toBe(true);
+    expect(changed.route.sessionId).toBeUndefined();
   });
 
   it("merges local query keys using inherited scope, removes null keys, and preserves other tool state", () => {

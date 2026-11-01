@@ -109,8 +109,8 @@ it("reloads cached pins for the captured machine on socket opens without followi
   const onOpen = connect.mock.calls[0]?.[1];
   if (onOpen === undefined) throw new Error("Missing socket open handler");
   Reflect.set(app, "state", { ...initialAppState(), selectedMachine: { id: "remote", name: "Remote", kind: "remote", createdAt: "now", updatedAt: "now" } });
-  onOpen();
-  onOpen();
+  onOpen(false);
+  onOpen(true);
   expect(refreshPins.mock.calls).toEqual([["local"], ["local"]]);
 });
 

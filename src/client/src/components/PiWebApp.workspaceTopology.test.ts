@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, type Project } from "../api";
+import { api, tabsApi, type Project } from "../api";
 import { navigationOrderPort } from "../api/navigationOrder";
 import type { AppState } from "../appState";
 import { SessionController } from "../controllers/sessionController";
@@ -204,13 +204,13 @@ describe("PiWebApp realtime topology and session-list recovery", () => {
     const [, onOpen] = captureRealtimeConnection(app);
     if (onOpen === undefined) throw new Error("Realtime onOpen callback was unavailable");
 
-    onOpen();
+    onOpen(false);
     expect(refreshSessions).toHaveBeenCalledExactlyOnceWith("machine-a", { recoverNetwork: true });
     expect(refreshTopology).toHaveBeenCalledOnce();
 
     refreshSessions.mockClear();
     refreshTopology.mockClear();
-    onOpen();
+    onOpen(true);
     expect(refreshSessions).toHaveBeenCalledExactlyOnceWith("machine-a", { recoverNetwork: true });
     expect(refreshTopology).toHaveBeenCalledOnce();
   });
@@ -226,7 +226,7 @@ describe("PiWebApp realtime topology and session-list recovery", () => {
 
     // Project ids can be identical on different machines.
     setAppState(app, { selectedMachine: machine("machine-b") });
-    onOpen();
+    onOpen(true);
     onEvent({ type: "workspaces.changed", projectId: project.id });
 
     expect(refreshTopology).not.toHaveBeenCalled();
@@ -299,6 +299,7 @@ function selectSessionForPolling(app: PiWebApp, isStreaming = false): void {
  */
 function stubBackgroundRefreshes(app: PiWebApp): void {
   vi.spyOn(navigationOrderPort, "load").mockResolvedValue({ ids: [], revision: 0 });
+  vi.spyOn(tabsApi, "snapshot").mockResolvedValue({ revision: 0, tabs: [] });
   const result = () => Promise.resolve();
   for (const name of [
     "refreshMachineStatusSnapshots",

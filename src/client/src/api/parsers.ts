@@ -8,6 +8,8 @@ import { parseCommandResultPresentation } from "../../../shared/commandResultPre
 import { parseCommandOutputPresentation } from "../../../shared/commandOutputPresentation";
 import { parseSessionNotificationPresentation } from "../../../shared/sessionNotificationPresentation";
 import { parseSessionTreeSummaryPresentation } from "../../../shared/sessionTreeSummaryPresentation";
+import { normalizeContributionQueryRecord } from "../namespacedQueryArgs";
+import type { AppTabDto, AppTabNavigationDto, AppTabsReplaceResponse, AppTabsSnapshot, AppTabsUpdatedEvent, AppTabSurfaceDto } from "../../../shared/apiTypes";
 import { parseKnownPiWebCapabilities } from "../../../shared/capabilities";
 import { parseDeprecatedAgentInputs } from "../../../shared/piWebStatusParsing";
 import { PI_WEB_PLUGIN_RECOVERY_COMMANDS, pluginDisableRecoveryCommand } from "../../../shared/pluginRecoveryCommands";
@@ -583,6 +585,66 @@ function parseSessionStreamToolSnapshotEvent(value: unknown): SessionStreamSnaps
     throw new Error("Expected running tool snapshot event");
   }
   return event;
+}
+
+export function parseAppTabsSnapshot(value: unknown): AppTabsSnapshot {
+  const record = requireRecord(value);
+  return {
+    revision: requireNonNegativeSafeInteger(record, "revision"),
+    tabs: arrayOf(parseAppTabDto)(record["tabs"]),
+  };
+}
+
+export function parseAppTabsReplaceResponse(value: unknown): AppTabsReplaceResponse {
+  const record = requireRecord(value);
+  return { ...parseAppTabsSnapshot(record), accepted: requireBoolean(record, "accepted") };
+}
+
+export function parseAppTabsUpdatedEvent(value: unknown): AppTabsUpdatedEvent {
+  const record = requireRecord(value);
+  if (record["type"] !== "tabs.updated") throw new Error("Invalid tabs updated event type");
+  return { type: "tabs.updated", revision: requirePositiveSafeInteger(record, "revision") };
+}
+
+function parseAppTabDto(value: unknown): AppTabDto {
+  const record = requireRecord(value);
+  return {
+    id: requireString(record, "id"),
+    machineId: requireString(record, "machineId"),
+    machineName: requireString(record, "machineName"),
+    ...optionalField("projectId", optionalString(record, "projectId")),
+    ...optionalField("projectName", optionalString(record, "projectName")),
+    ...optionalField("workspaceId", optionalString(record, "workspaceId")),
+    ...optionalField("workspaceLabel", optionalString(record, "workspaceLabel")),
+    ...optionalField("workspacePath", optionalString(record, "workspacePath")),
+    ...optionalField("sessionId", optionalString(record, "sessionId")),
+    ...optionalField("sessionPath", optionalString(record, "sessionPath")),
+    ...optionalField("sessionName", optionalString(record, "sessionName")),
+    ...optionalField("firstMessage", optionalString(record, "firstMessage")),
+    ...(record["archived"] === true ? { archived: true } : {}),
+    ...(record["unavailable"] === true ? { unavailable: true } : {}),
+    navigation: parseAppTabNavigationDto(record["navigation"]),
+  };
+}
+
+function parseAppTabNavigationDto(value: unknown): AppTabNavigationDto {
+  const record = requireRecord(value);
+  return {
+    machineId: requireString(record, "machineId"),
+    ...optionalField("projectId", optionalString(record, "projectId")),
+    ...optionalField("workspaceId", optionalString(record, "workspaceId")),
+    ...optionalField("sessionId", optionalString(record, "sessionId")),
+    ...optionalField("tool", optionalString(record, "tool")),
+    ...optionalField("view", optionalString(record, "view")),
+    surface: parseAppTabSurfaceDto(record["surface"]),
+  };
+}
+
+function parseAppTabSurfaceDto(value: unknown): AppTabSurfaceDto {
+  const record = requireRecord(value);
+  return {
+    ...(record["contributionQuery"] === undefined ? {} : { contributionQuery: normalizeContributionQueryRecord(record["contributionQuery"]) }),
+  };
 }
 
 export function parseSessionTranscriptSnapshot(value: unknown): SessionTranscriptSnapshot {

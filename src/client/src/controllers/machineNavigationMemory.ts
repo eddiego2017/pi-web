@@ -16,6 +16,7 @@ export interface MachineNavigationSnapshot {
   projectId?: string | undefined;
   workspaceId?: string | undefined;
   sessionId?: string | undefined;
+  sessionSpecified?: boolean | undefined;
   tool?: AppRoute["tool"];
   view?: AppRoute["view"];
   surface: WorkspaceRouteSurface;
@@ -83,6 +84,7 @@ export function machineNavigationSnapshotFromState(
     projectId: state.selectedProject?.id,
     workspaceId: state.selectedWorkspace?.id,
     sessionId: selectedSessionId,
+    sessionSpecified: true,
     tool: state.workspaceTool,
     view: state.mainView,
     surface: {
@@ -97,6 +99,7 @@ export function routeFromMachineNavigationSnapshot(snapshot: MachineNavigationSn
     projectId: snapshot.projectId,
     workspaceId: snapshot.workspaceId,
     sessionId: snapshot.sessionId,
+    sessionSpecified: snapshot.sessionSpecified,
     tool: snapshot.tool,
     view: snapshot.view,
   };
@@ -124,6 +127,7 @@ function parseMachineNavigationSnapshot(value: unknown): MachineNavigationSnapsh
     projectId: optionalStringField(value, "projectId"),
     workspaceId: optionalStringField(value, "workspaceId"),
     sessionId: optionalStringField(value, "sessionId"),
+    ...(typeof value["sessionSpecified"] === "boolean" ? { sessionSpecified: value["sessionSpecified"] } : {}),
     ...(tool === undefined ? {} : { tool }),
     ...(view === undefined ? {} : { view }),
     surface: parseWorkspaceRouteSurface(value["surface"]),

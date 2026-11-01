@@ -1,12 +1,14 @@
 import { parseSessionDefaults } from "../../../shared/sessionDefaults";
 import type { SessionDefaultsUpdate } from "../../../shared/apiTypes";
-import type { AskUserSubmission, DeleteWorkspaceFileResponse, ExtensionDialogAnswer, FileSuggestion, MoveWorkspaceFileOptions, PiPackageInstallRequest, PiPackageRemoveRequest, PiPackageScope, PiPackageUpdateRequest, PiWebConfigValues, PromptAttachment, ServerNoticeDismissRequest, SessionBulkMutationRef, SessionCleanupRequest, SessionModelScopeMode, SessionNotificationDismissThrough, SessionQueueMessageMutation, SessionRef, SessionSearchStreamEvent, SessionTreeForkRequest, SessionTreeForkResult, SessionTreeNavigateRequest, SessionUnreadAcknowledgeRequest, WorkspaceRemovalRequest, WriteWorkspaceFileOptions } from "../../../shared/apiTypes";
+import type { AppTabsReplaceRequest, AskUserSubmission, DeleteWorkspaceFileResponse, ExtensionDialogAnswer, FileSuggestion, MoveWorkspaceFileOptions, PiPackageInstallRequest, PiPackageRemoveRequest, PiPackageScope, PiPackageUpdateRequest, PiWebConfigValues, PromptAttachment, ServerNoticeDismissRequest, SessionBulkMutationRef, SessionCleanupRequest, SessionModelScopeMode, SessionNotificationDismissThrough, SessionQueueMessageMutation, SessionRef, SessionSearchStreamEvent, SessionTreeForkRequest, SessionTreeForkResult, SessionTreeNavigateRequest, SessionUnreadAcknowledgeRequest, WorkspaceRemovalRequest, WriteWorkspaceFileOptions } from "../../../shared/apiTypes";
 import { resolveAppUrl } from "../appUrl";
-import { request } from "./http";
+import { request, type RequestOptions } from "./http";
 import {
   arrayOf,
   parseAborted,
   parseAccepted,
+  parseAppTabsReplaceResponse,
+  parseAppTabsSnapshot,
   parseArchived,
   parseAuthProvidersResponse,
   parseClosed,
@@ -299,11 +301,18 @@ export const workspacesApi = {
   },
 };
 
+export const tabsApi = {
+  snapshot: () => request("api/tabs", parseAppTabsSnapshot, { cache: "no-store" }),
+  replace: (body: AppTabsReplaceRequest) => request("api/tabs", parseAppTabsReplaceResponse, { method: "PUT", body: JSON.stringify(body) }),
+};
+
+const SESSION_READ_TIMEOUT_MS = 30_000;
+
 export const sessionsApi = {
   sessions: (cwd: string, machineId = "local", options?: { signal?: AbortSignal }) => request(
     `${machinePrefix(machineId)}/sessions?cwd=${encodeURIComponent(cwd)}`,
     arrayOf(parseSessionInfo),
-    options?.signal === undefined ? undefined : { signal: options.signal },
+    { ...options, timeoutMs: SESSION_READ_TIMEOUT_MS },
   ),
   searchSessions: (query: string, options?: { cwd?: string }, machineId = "local") => request(`${machinePrefix(machineId)}/sessions/search?${sessionSearchParams(query, options).toString()}`, parseSessionSearchResponse),
   streamSearchSessions: (query: string, options: { cwd?: string } | undefined, machineId: string, onEvent: SessionSearchStreamHandler): SessionSearchStreamHandle => {
@@ -335,7 +344,7 @@ export const sessionsApi = {
   cleanup: (input: SessionCleanupRequest, machineId = "local") => request(`${machinePrefix(machineId)}/sessions/cleanup`, parseSessionCleanupExecuteResponse, { method: "POST", body: JSON.stringify(input) }),
   archiveMany: (sessions: readonly SessionRef[], machineId = "local") => request(`${machinePrefix(machineId)}/sessions/bulk/archive`, parseSessionBulkArchiveResponse, { method: "POST", body: sessionBulkMutationBody(sessions) }),
   deleteArchivedMany: (sessions: readonly SessionRef[], machineId = "local") => request(`${machinePrefix(machineId)}/sessions/bulk/delete-archived`, parseSessionBulkDeleteArchivedResponse, { method: "POST", body: sessionBulkMutationBody(sessions) }),
-  messages: (session: SessionRef, options?: { limit?: number; before?: number }, machineId = "local") => request(messagePath(session, options, machineId), parseMessagePage),
+  messages: (session: SessionRef, options?: { limit?: number; before?: number }, machineId = "local", requestOptions?: RequestOptions) => request(messagePath(session, options, machineId), parseMessagePage, { timeoutMs: SESSION_READ_TIMEOUT_MS, ...requestOptions }),
   status: (session: SessionRef, machineId = "local") => request(sessionQueryPath(session, "status", machineId), parseSessionStatus),
   streamSnapshot: (session: SessionRef, machineId = "local") => request(streamSnapshotPath(session, machineId), parseSessionStreamSnapshot),
   transcriptSnapshot: (session: SessionRef, options?: { limit?: number; signal?: AbortSignal; timeoutMs?: number }, machineId = "local") => request(

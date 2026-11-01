@@ -8,6 +8,14 @@ import type { SessionController } from "./sessionController";
 import type { NavigationFreshness, NavigationScope } from "./types";
 import { WorkspaceController, type WorkspaceControllerDependencies } from "./workspaceController";
 
+function deferred<T>(): { promise: Promise<T>; resolve(value: T): void; reject(reason: unknown): void } {
+  let resolvePromise: ((value: T) => void) | undefined;
+  let rejectPromise: ((reason: unknown) => void) | undefined;
+  const promise = new Promise<T>((resolve, reject) => { resolvePromise = resolve; rejectPromise = reject; });
+  if (resolvePromise === undefined || rejectPromise === undefined) throw new Error("Deferred promise was not initialized");
+  return { promise, resolve: resolvePromise, reject: rejectPromise };
+}
+
 function machine(id: string): Machine {
   return { id, name: id, kind: id === "local" ? "local" : "remote", createdAt: "now", updatedAt: "now" };
 }
@@ -62,32 +70,46 @@ interface Harness {
   controller: WorkspaceController;
   state: () => AppState;
   clearActiveSession: ReturnType<typeof vi.fn>;
+  selectSession: ReturnType<typeof vi.fn>;
   updateUrl: ReturnType<typeof vi.fn>;
   backgroundErrors: { message: string; error: unknown }[];
+  projectWorkspacesLoaded: { machineId: string; projectId: string; workspaces: readonly Workspace[] }[];
+  workspaceSessionsLoaded: { machineId: string; workspaceId: string; sessions: readonly SessionInfo[] }[];
   setState: (patch: Partial<AppState>) => void;
+}
+
+interface WorkspaceHarnessOptions {
+  topologyRefreshDebounceMs?: number;
+  navigateToWorkspace?: WorkspaceControllerDependencies["navigateToWorkspace"];
+  beginNavigationOperation?: WorkspaceControllerDependencies["beginNavigationOperation"];
+  loadSessions?: LoadSessions;
+  loadWorkspaceResolution?: NonNullable<WorkspaceControllerDependencies["api"]>["workspaceResolution"];
 }
 
 function harness(
   initial: Partial<AppState>,
   loadWorkspaces: LoadWorkspaces,
-  options: {
-    topologyRefreshDebounceMs?: number;
-    navigateToWorkspace?: WorkspaceControllerDependencies["navigateToWorkspace"];
-    beginNavigationOperation?: WorkspaceControllerDependencies["beginNavigationOperation"];
-    loadSessions?: LoadSessions;
-    loadWorkspaceResolution?: NonNullable<WorkspaceControllerDependencies["api"]>["workspaceResolution"];
-  } = {},
+  loadSessionsOrOptions: LoadSessions | WorkspaceHarnessOptions = {},
+  legacyOptions: WorkspaceHarnessOptions = {},
 ): Harness {
+  const loadSessions = typeof loadSessionsOrOptions === "function" ? loadSessionsOrOptions : loadSessionsOrOptions.loadSessions ?? (() => Promise.resolve<SessionInfo[]>([]));
+  const resolvedOptions = typeof loadSessionsOrOptions === "function" ? legacyOptions : loadSessionsOrOptions;
   let state: AppState = { ...initialAppState(), ...initial };
   const setState = (patch: Partial<AppState>) => { state = { ...state, ...patch }; };
-  const clearActiveSession = vi.fn();
+  const clearActiveSession = vi.fn(() => { setState({ selectedSession: undefined }); });
+  const selectSession = vi.fn((selected: SessionInfo) => {
+    setState({ selectedSession: selected });
+    return Promise.resolve();
+  });
   const sessions: Pick<SessionController, "clearActiveSession" | "preferredSession" | "selectSession"> = {
     clearActiveSession,
-    preferredSession: vi.fn(),
-    selectSession: vi.fn(),
+    preferredSession: vi.fn((_cwd: string, listed: SessionInfo[], targetId: string | undefined) => listed.find((candidate) => candidate.id === targetId) ?? listed[0]),
+    selectSession,
   };
   const updateUrl = vi.fn();
   const backgroundErrors: { message: string; error: unknown }[] = [];
+  const projectWorkspacesLoaded: { machineId: string; projectId: string; workspaces: readonly Workspace[] }[] = [];
+  const workspaceSessionsLoaded: { machineId: string; workspaceId: string; sessions: readonly SessionInfo[] }[] = [];
   const controller = new WorkspaceController(
     () => state,
     setState,
@@ -97,18 +119,47 @@ function harness(
     {
       api: {
         workspaces: loadWorkspaces,
-        workspaceResolution: options.loadWorkspaceResolution ?? (async (projectId, machineId, options): Promise<WorkspaceProviderResolution> => ({
+        workspaceResolution: resolvedOptions.loadWorkspaceResolution ?? (async (projectId, machineId, options): Promise<WorkspaceProviderResolution> => ({
           projectId, status: "provider", ownerPluginId: "git", diagnostics: [], workspaces: await loadWorkspaces(projectId, machineId, options),
         })),
-        sessions: options.loadSessions ?? vi.fn<(path: string, machineId?: string, options?: { signal?: AbortSignal }) => Promise<SessionInfo[]>>().mockResolvedValue([]),
+        sessions: resolvedOptions.loadSessions ?? loadSessions,
       },
-      ...(options.navigateToWorkspace === undefined ? {} : { navigateToWorkspace: options.navigateToWorkspace }),
-      ...(options.beginNavigationOperation === undefined ? {} : { beginNavigationOperation: options.beginNavigationOperation }),
+      ...(resolvedOptions.navigateToWorkspace === undefined ? {} : { navigateToWorkspace: resolvedOptions.navigateToWorkspace }),
+      ...(resolvedOptions.beginNavigationOperation === undefined ? {} : { beginNavigationOperation: resolvedOptions.beginNavigationOperation }),
       onBackgroundError: (message, error) => { backgroundErrors.push({ message, error }); },
-      topologyRefreshDebounceMs: options.topologyRefreshDebounceMs ?? 0,
+      topologyRefreshDebounceMs: resolvedOptions.topologyRefreshDebounceMs ?? 0,
+      onProjectWorkspacesLoaded: (machineId, projectId, workspaces) => { projectWorkspacesLoaded.push({ machineId, projectId, workspaces }); },
+      onWorkspaceSessionsLoaded: (machineId, workspaceId, sessions) => { workspaceSessionsLoaded.push({ machineId, workspaceId, sessions }); },
     },
   );
-  return { controller, state: () => state, clearActiveSession, updateUrl, backgroundErrors, setState };
+  return { controller, state: () => state, clearActiveSession, selectSession, updateUrl, backgroundErrors, projectWorkspacesLoaded, workspaceSessionsLoaded, setState };
+}
+
+function navigationHarness(initial: Partial<AppState>, loadSessions: (cwd: string, machineId?: string) => Promise<SessionInfo[]>) {
+  let state: AppState = { ...initialAppState(), ...initial };
+  const setState = (patch: Partial<AppState>) => { state = { ...state, ...patch }; };
+  const selectSession = vi.fn((selected: SessionInfo) => {
+    setState({ selectedSession: selected });
+    return Promise.resolve();
+  });
+  const loadWorkspaces = vi.fn<(projectId: string, machineId?: string) => Promise<Workspace[]>>((projectId) => Promise.resolve(state.workspacesByProjectId[projectId] ?? []));
+  const workspaceSessionsLoaded: { machineId: string; workspaceId: string; sessions: readonly SessionInfo[] }[] = [];
+  const controller = new WorkspaceController(
+    () => state,
+    setState,
+    vi.fn(),
+    {
+      clearActiveSession: vi.fn(() => { setState({ selectedSession: undefined }); }),
+      preferredSession: vi.fn((_cwd: string, sessions: SessionInfo[], targetId: string | undefined) => sessions.find((candidate) => candidate.id === targetId) ?? sessions[0]),
+      selectSession,
+    },
+    undefined,
+    {
+      api: { workspaces: loadWorkspaces, sessions: loadSessions, workspaceResolution: async (projectId) => ({ projectId, status: "provider", ownerPluginId: "git", diagnostics: [], workspaces: await loadWorkspaces(projectId) }) },
+      onWorkspaceSessionsLoaded: (machineId, workspaceId, sessions) => { workspaceSessionsLoaded.push({ machineId, workspaceId, sessions }); },
+    },
+  );
+  return { controller, state: () => state, setState, selectSession, loadWorkspaces, workspaceSessionsLoaded };
 }
 
 afterEach(async () => {
@@ -343,6 +394,411 @@ describe("WorkspaceController route selection freshness", () => {
     expect(test.state().selectedProject).toBe(repo);
     expect(test.state().selectedWorkspace).toBeUndefined();
     expect(test.state().workspaces).toEqual([]);
+  });
+});
+
+describe("WorkspaceController session-list snapshots", () => {
+  it("restores a cross-project tab immediately from bounded workspace caches while revalidating", async () => {
+    const firstProject = project("p1", "/repo");
+    const secondProject = project("p2", "/other");
+    const firstWorkspace = workspace(firstProject.id, firstProject.path, { isMain: true });
+    const secondWorkspace = workspace(secondProject.id, secondProject.path, { isMain: true });
+    const firstSession = session(firstWorkspace.path, "s1");
+    const secondSession = session(secondWorkspace.path, "s2");
+    const revalidation = deferred<SessionInfo[]>();
+    const loadSessions = vi.fn((cwd: string) => {
+      if (cwd === firstWorkspace.path && loadSessions.mock.calls.length === 1) return Promise.resolve([firstSession]);
+      if (cwd === secondWorkspace.path) return Promise.resolve([secondSession]);
+      return revalidation.promise;
+    });
+    const test = navigationHarness({
+      selectedProject: firstProject,
+      workspacesByProjectId: {
+        [firstProject.id]: [firstWorkspace],
+        [secondProject.id]: [secondWorkspace],
+      },
+    }, loadSessions);
+
+    await test.controller.selectProject(firstProject, { workspaceId: firstWorkspace.id, sessionId: firstSession.id, sessionSpecified: true });
+    await test.controller.selectProject(secondProject, { workspaceId: secondWorkspace.id, sessionId: secondSession.id, sessionSpecified: true });
+
+    const workspaceLoadsBeforeRestore = test.loadWorkspaces.mock.calls.length;
+    const selectionsBeforeRestore = test.selectSession.mock.calls.length;
+    const restoring = test.controller.selectProject(firstProject, {
+      workspaceId: firstWorkspace.id,
+      sessionId: firstSession.id,
+      sessionSpecified: true,
+    });
+
+    expect(test.state().selectedWorkspace).toBe(firstWorkspace);
+    expect(test.state().sessions).toEqual([firstSession]);
+    expect(test.selectSession).toHaveBeenCalledTimes(selectionsBeforeRestore + 1);
+    expect(test.selectSession).toHaveBeenLastCalledWith(firstSession, expect.objectContaining({ deferChatLoading: true, updateUrl: false }));
+    expect(test.loadWorkspaces).toHaveBeenCalledTimes(workspaceLoadsBeforeRestore + 1);
+
+    const refreshed = { ...firstSession, name: "Fresh name" };
+    revalidation.resolve([refreshed]);
+    await restoring;
+
+    expect(test.state().sessions).toEqual([refreshed]);
+    expect(test.selectSession).toHaveBeenCalledTimes(selectionsBeforeRestore + 2);
+    expect(test.selectSession).toHaveBeenLastCalledWith(refreshed, expect.objectContaining({ deferChatLoading: false, updateUrl: false }));
+  });
+
+  it("caches a superseded session list without updating the active workspace", async () => {
+    const repo = project("p1", "/repo");
+    const firstWorkspace = workspace(repo.id, "/repo-first");
+    const secondWorkspace = workspace(repo.id, "/repo-second");
+    const firstSession = session(firstWorkspace.path, "s1");
+    const secondSession = session(secondWorkspace.path, "s2");
+    const firstLoad = deferred<SessionInfo[]>();
+    const secondLoad = deferred<SessionInfo[]>();
+    const firstRevalidation = deferred<SessionInfo[]>();
+    let firstWorkspaceLoads = 0;
+    const loadSessions = vi.fn((cwd: string) => {
+      if (cwd === firstWorkspace.path) {
+        firstWorkspaceLoads += 1;
+        return firstWorkspaceLoads === 1 ? firstLoad.promise : firstRevalidation.promise;
+      }
+      return secondLoad.promise;
+    });
+    const test = navigationHarness({ selectedProject: repo }, loadSessions);
+
+    const selectingFirst = test.controller.selectWorkspace(firstWorkspace);
+    const selectingSecond = test.controller.selectWorkspace(secondWorkspace);
+    firstLoad.resolve([firstSession]);
+    await selectingFirst;
+
+    expect(test.state().selectedWorkspace).toBe(secondWorkspace);
+    expect(test.state().sessions).toEqual([]);
+    expect(test.state().selectedSession).toBeUndefined();
+    expect(test.workspaceSessionsLoaded).toEqual([]);
+
+    const selectionsBeforeRevisit = test.selectSession.mock.calls.length;
+    const revisitingFirst = test.controller.selectWorkspace(firstWorkspace, {
+      sessionId: firstSession.id,
+      sessionSpecified: true,
+    });
+
+    expect(test.state().sessions).toEqual([firstSession]);
+    expect(test.selectSession).toHaveBeenCalledTimes(selectionsBeforeRevisit + 1);
+    expect(test.selectSession).toHaveBeenLastCalledWith(firstSession, expect.objectContaining({ deferChatLoading: false, updateUrl: false }));
+
+    firstRevalidation.resolve([firstSession]);
+    await revisitingFirst;
+    secondLoad.resolve([secondSession]);
+    await selectingSecond;
+
+    expect(loadSessions).toHaveBeenCalledTimes(3);
+    expect(test.state().selectedWorkspace).toBe(firstWorkspace);
+    expect(test.state().sessions).toEqual([firstSession]);
+  });
+
+  it("coalesces same-workspace requests while only the latest selection may reconcile", async () => {
+    const repo = project("p1", "/repo");
+    const selectedWorkspace = workspace(repo.id, repo.path, { isMain: true });
+    const listedSessions = deferred<SessionInfo[]>();
+    const firstSession = session(selectedWorkspace.path, "s1");
+    const secondSession = session(selectedWorkspace.path, "s2");
+    const loadSessions = vi.fn(() => listedSessions.promise);
+    const test = navigationHarness({ selectedProject: repo }, loadSessions);
+
+    const firstSelection = test.controller.selectWorkspace(selectedWorkspace, {
+      sessionId: firstSession.id,
+      sessionSpecified: true,
+    });
+    const secondSelection = test.controller.selectWorkspace(selectedWorkspace, {
+      sessionId: secondSession.id,
+      sessionSpecified: true,
+    });
+
+    listedSessions.resolve([firstSession, secondSession]);
+    await Promise.all([firstSelection, secondSelection]);
+
+    expect(loadSessions).toHaveBeenCalledTimes(1);
+    expect(test.state().sessions).toEqual([firstSession, secondSession]);
+    expect(test.state().selectedSession).toEqual(secondSession);
+    expect(test.selectSession).toHaveBeenCalledTimes(1);
+    expect(test.workspaceSessionsLoaded).toEqual([{ machineId: "local", workspaceId: selectedWorkspace.id, sessions: [firstSession, secondSession] }]);
+  });
+
+  it("keeps an explicitly blank tab blank while cached and fresh session lists load", async () => {
+    const repo = project("p1", "/repo");
+    const main = workspace(repo.id, repo.path, { isMain: true });
+    const other = workspace(repo.id, "/other");
+    const listed = session(main.path);
+    const revalidation = deferred<SessionInfo[]>();
+    let mainLoads = 0;
+    const test = navigationHarness({ selectedProject: repo }, (cwd) => {
+      if (cwd === main.path && ++mainLoads === 1) return Promise.resolve([listed]);
+      if (cwd === other.path) return Promise.resolve([]);
+      return revalidation.promise;
+    });
+
+    await test.controller.selectWorkspace(main);
+    await test.controller.selectWorkspace(other);
+    const selectionsBeforeBlankRestore = test.selectSession.mock.calls.length;
+    const restoringBlank = test.controller.selectWorkspace(main, { sessionSpecified: true, updateUrl: false });
+
+    expect(test.state().sessions).toEqual([listed]);
+    expect(test.state().selectedSession).toBeUndefined();
+    expect(test.selectSession).toHaveBeenCalledTimes(selectionsBeforeBlankRestore);
+
+    revalidation.resolve([listed]);
+    await restoringBlank;
+    expect(test.state().selectedSession).toBeUndefined();
+    expect(test.selectSession).toHaveBeenCalledTimes(selectionsBeforeBlankRestore);
+  });
+
+  it("evicts the least recently used workspace session snapshot after 100 entries", async () => {
+    const repo = project("p1", "/repo");
+    const workspaces = Array.from({ length: 101 }, (_, index) => workspace(repo.id, `/repo-${String(index)}`));
+    const initialSessions = new Map(workspaces.map((candidate, index) => [candidate.path, session(candidate.path, `s${String(index)}`)]));
+    const firstWorkspace = workspaces[0];
+    if (firstWorkspace === undefined) throw new Error("Expected at least one workspace");
+    const firstSession = initialSessions.get(firstWorkspace.path);
+    if (firstSession === undefined) throw new Error("Expected the first workspace session");
+    const evictedReload = deferred<SessionInfo[]>();
+    let reloadEvicted = false;
+    const loadSessions = vi.fn((cwd: string) => {
+      if (reloadEvicted && cwd === firstWorkspace.path) return evictedReload.promise;
+      const listedSession = initialSessions.get(cwd);
+      if (listedSession === undefined) throw new Error(`No session for ${cwd}`);
+      return Promise.resolve([listedSession]);
+    });
+    const test = navigationHarness({ selectedProject: repo }, loadSessions);
+
+    for (const candidate of workspaces) await test.controller.selectWorkspace(candidate);
+    reloadEvicted = true;
+    const selectionsBeforeRevisit = test.selectSession.mock.calls.length;
+    const revisiting = test.controller.selectWorkspace(firstWorkspace);
+
+    expect(test.state().sessions).toEqual([]);
+    expect(test.selectSession).toHaveBeenCalledTimes(selectionsBeforeRevisit);
+
+    evictedReload.resolve([firstSession]);
+    await revisiting;
+  });
+});
+
+describe("WorkspaceController selection recovery", () => {
+  it("restores a cached workspace session list immediately while revalidating it", async () => {
+    const repo = project("p1", "/repo");
+    const main = workspace(repo.id, repo.path, { isMain: true });
+    const other = workspace(repo.id, "/repo-other");
+    const cachedSession = session(main.path);
+    const otherSession = session(other.path, "s2");
+    let mainLoads = 0;
+    const revalidation = deferred<SessionInfo[]>();
+    const loadSessions = vi.fn((cwd: string) => {
+      if (cwd === main.path && ++mainLoads === 1) return Promise.resolve([cachedSession]);
+      if (cwd === other.path) return Promise.resolve([otherSession]);
+      return revalidation.promise;
+    });
+    const test = harness({ selectedMachine: machine("local"), selectedProject: repo, projects: [repo] }, () => Promise.resolve([main, other]), loadSessions);
+
+    await test.controller.selectWorkspace(main);
+    await test.controller.selectWorkspace(other);
+    const revisiting = test.controller.selectWorkspace(main, { sessionId: cachedSession.id, updateUrl: false });
+
+    expect(test.state().sessions).toEqual([cachedSession]);
+    expect(test.state().selectedSession?.id).toBe(cachedSession.id);
+    revalidation.resolve([{ ...cachedSession, name: "Fresh name" }]);
+    await revisiting;
+    expect(test.state().sessions[0]?.name).toBe("Fresh name");
+  });
+
+  it("caches a session list that resolves after its selection was superseded", async () => {
+    const repo = project("p1", "/repo");
+    const main = workspace(repo.id, repo.path, { isMain: true });
+    const other = workspace(repo.id, "/other");
+    const first = deferred<SessionInfo[]>();
+    const cachedSession = session(main.path);
+    const loadSessions = vi.fn((cwd: string) => cwd === main.path ? first.promise : Promise.resolve([]));
+    const test = harness({ selectedMachine: machine("local"), selectedProject: repo, projects: [repo] }, () => Promise.resolve([main, other]), loadSessions);
+
+    const selectingMain = test.controller.selectWorkspace(main);
+    await test.controller.selectWorkspace(other);
+    first.resolve([cachedSession]);
+    await selectingMain;
+    const revisiting = test.controller.selectWorkspace(main, { sessionId: cachedSession.id, updateUrl: false });
+
+    expect(loadSessions).toHaveBeenCalledTimes(3);
+    expect(loadSessions.mock.calls.filter(([cwd]) => cwd === main.path)).toHaveLength(2);
+    expect(test.state().sessions).toEqual([cachedSession]);
+    expect(test.state().selectedSession?.id).toBe(cachedSession.id);
+    await revisiting;
+  });
+
+  it("coalesces an in-flight A → B → A session list and applies only the latest selection", async () => {
+    const repo = project("p1", "/repo");
+    const main = workspace(repo.id, repo.path, { isMain: true });
+    const other = workspace(repo.id, "/other");
+    const mainRequest = deferred<SessionInfo[]>();
+    const otherRequest = deferred<SessionInfo[]>();
+    const mainSession = session(main.path);
+    const otherSession = session(other.path, "s2");
+    const loadSessions = vi.fn((cwd: string) => cwd === main.path ? mainRequest.promise : otherRequest.promise);
+    const test = harness({ selectedMachine: machine("local"), selectedProject: repo, projects: [repo] }, () => Promise.resolve([main, other]), loadSessions);
+
+    const firstMain = test.controller.selectWorkspace(main);
+    const selectingOther = test.controller.selectWorkspace(other);
+    const latestMain = test.controller.selectWorkspace(main);
+
+    expect(loadSessions).toHaveBeenCalledTimes(2);
+    mainRequest.resolve([mainSession]);
+    await Promise.all([firstMain, latestMain]);
+    expect(test.state().selectedWorkspace).toBe(main);
+    expect(test.state().sessions).toEqual([mainSession]);
+    expect(test.selectSession).toHaveBeenCalledTimes(1);
+
+    otherRequest.resolve([otherSession]);
+    await selectingOther;
+    expect(test.state().selectedWorkspace).toBe(main);
+    expect(test.state().sessions).toEqual([mainSession]);
+  });
+
+  it("removes a cached selection when revalidation no longer lists it", async () => {
+    const repo = project("p1", "/repo");
+    const main = workspace(repo.id, repo.path, { isMain: true });
+    const other = workspace(repo.id, "/other");
+    const cachedSession = session(main.path);
+    const revalidation = deferred<SessionInfo[]>();
+    let mainLoads = 0;
+    const loadSessions = vi.fn((cwd: string) => {
+      if (cwd === main.path && ++mainLoads === 1) return Promise.resolve([cachedSession]);
+      if (cwd === other.path) return Promise.resolve([]);
+      return revalidation.promise;
+    });
+    const test = harness({ selectedMachine: machine("local"), selectedProject: repo, projects: [repo] }, () => Promise.resolve([main, other]), loadSessions);
+
+    await test.controller.selectWorkspace(main);
+    await test.controller.selectWorkspace(other);
+    const revisiting = test.controller.selectWorkspace(main, { sessionId: cachedSession.id, updateUrl: false });
+    const clearsBeforeFreshList = test.clearActiveSession.mock.calls.length;
+    revalidation.resolve([]);
+    await revisiting;
+
+    expect(test.state().sessions).toEqual([]);
+    expect(test.state().selectedSession).toBeUndefined();
+    expect(test.clearActiveSession.mock.calls.length).toBe(clearsBeforeFreshList + 1);
+  });
+
+  it("revalidates cached workspace authority before reading a provisional conversation", async () => {
+    const repo = project("p1", "/repo");
+    const otherRepo = project("p2", "/other");
+    const main = workspace(repo.id, repo.path, { isMain: true });
+    const other = workspace(otherRepo.id, otherRepo.path, { isMain: true });
+    const cachedSession = session(main.path);
+    const authority = deferred<WorkspaceProviderResolution>();
+    const loadSessions = vi.fn<LoadSessions>().mockResolvedValue([cachedSession]);
+    let repoReads = 0;
+    const loadWorkspaceResolution = vi.fn(async (projectId: string): Promise<WorkspaceProviderResolution> => {
+      if (projectId === repo.id && ++repoReads > 1) return authority.promise;
+      return { projectId, status: "provider", ownerPluginId: "git", diagnostics: [], workspaces: [projectId === repo.id ? main : other] };
+    });
+    const test = harness({ projects: [repo, otherRepo] }, vi.fn(), { loadSessions, loadWorkspaceResolution });
+    await test.controller.selectProject(repo, { workspaceId: main.id, sessionId: cachedSession.id });
+    await test.controller.selectProject(otherRepo, { workspaceId: other.id, sessionSpecified: true });
+    loadSessions.mockClear();
+    test.selectSession.mockClear();
+    const restoring = test.controller.selectProject(repo, { workspaceId: main.id, sessionId: cachedSession.id });
+    expect(test.state().selectedSession?.id).toBe(cachedSession.id);
+    expect(test.selectSession).toHaveBeenLastCalledWith(cachedSession, expect.objectContaining({ deferChatLoading: true }));
+    expect(loadSessions).not.toHaveBeenCalled();
+
+    authority.resolve({ projectId: repo.id, status: "degraded", workspaces: [], diagnostics: [{ code: "list-failed", tier: "primary", pluginId: "git", message: "Provider unavailable" }] });
+    await restoring;
+    expect(test.state().selectedWorkspace).toBeUndefined();
+    expect(test.state().selectedSession).toBeUndefined();
+    expect(loadSessions).not.toHaveBeenCalled();
+  });
+
+  it("does not treat a bare cached workspace list as provider authority", async () => {
+    const repo = project("p1", "/repo");
+    const otherRepo = project("p2", "/other");
+    const main = workspace(repo.id, repo.path, { isMain: true });
+    const cachedSession = session(main.path);
+    const loadWorkspaces = vi.fn().mockResolvedValue([main]);
+    const sessionsRequest = deferred<SessionInfo[]>();
+    const test = harness({
+      selectedMachine: machine("local"),
+      selectedProject: otherRepo,
+      projects: [repo, otherRepo],
+      workspacesByProjectId: { [repo.id]: [main] },
+    }, loadWorkspaces, () => sessionsRequest.promise);
+
+    const selecting = test.controller.selectProject(repo, { workspaceId: main.id, sessionId: cachedSession.id, updateUrl: false });
+
+    expect(test.state().selectedWorkspace).toBeUndefined();
+    expect(test.state().isLoadingWorkspaces).toBe(true);
+    expect(loadWorkspaces).toHaveBeenCalledOnce();
+    sessionsRequest.resolve([cachedSession]);
+    await selecting;
+    expect(test.state().selectedSession?.id).toBe(cachedSession.id);
+  });
+
+  it("caches a superseded session list and clears a failed request for retry", async () => {
+    const repo = project("p1", "/repo");
+    const main = workspace(repo.id, repo.path, { isMain: true });
+    const other = workspace(repo.id, "/other");
+    const first = deferred<SessionInfo[]>();
+    const retry = vi.fn<() => Promise<SessionInfo[]>>().mockResolvedValue([session(main.path)]);
+    let mainLoads = 0;
+    const loadSessions = vi.fn((cwd: string) => {
+      if (cwd === other.path) return Promise.resolve([]);
+      mainLoads += 1;
+      return mainLoads === 1 ? first.promise : retry();
+    });
+    const test = harness({ selectedMachine: machine("local"), selectedProject: repo, projects: [repo] }, () => Promise.resolve([main, other]), loadSessions);
+
+    const selectingMain = test.controller.selectWorkspace(main);
+    await test.controller.selectWorkspace(other);
+    first.reject(new Error("Request timed out after 30 seconds"));
+    await selectingMain;
+    await test.controller.selectWorkspace(main);
+
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(test.state().sessions).toEqual([session(main.path)]);
+  });
+
+  it("does not let a background session-list refresh reconcile an A-to-B-to-A selection", async () => {
+    const repo = project("p1", "/repo");
+    const main = workspace(repo.id, repo.path, { isMain: true });
+    const other = workspace(repo.id, "/other");
+    const listed = session(main.path);
+    const pending = deferred<SessionInfo[]>();
+    const test = harness({ selectedProject: repo, selectedWorkspace: main, selectedSession: listed, sessions: [listed] }, vi.fn(),
+      (cwd) => cwd === main.path ? pending.promise : Promise.resolve([]));
+    const refreshing = test.controller.refreshSelectedWorkspaceSessions();
+    await test.controller.selectWorkspace(other);
+    const selectingMain = test.controller.selectWorkspace(main, { sessionId: listed.id });
+    pending.resolve([listed]);
+    await Promise.all([refreshing, selectingMain]);
+    expect(test.state().selectedSession?.id).toBe(listed.id);
+    expect(test.workspaceSessionsLoaded.filter(({ workspaceId }) => workspaceId === main.id)).toHaveLength(1);
+  });
+
+  it("refreshes the selected session list without clearing the active session", async () => {
+    const repo = project("p1", "/repo");
+    const main = workspace(repo.id, repo.path, { isMain: true });
+    const selected = session(main.path);
+    const refreshed = { ...selected, name: "Fresh name" };
+    const test = harness({
+      selectedMachine: machine("local"),
+      selectedProject: repo,
+      selectedWorkspace: main,
+      projects: [repo],
+      sessions: [selected],
+      selectedSession: selected,
+    }, () => Promise.resolve([main]), () => Promise.resolve([refreshed]));
+
+    await test.controller.refreshSelectedWorkspaceSessions();
+
+    expect(test.state().sessions).toEqual([refreshed]);
+    expect(test.state().selectedSession).toEqual(refreshed);
+    expect(test.clearActiveSession).not.toHaveBeenCalled();
+    expect(test.selectSession).not.toHaveBeenCalled();
   });
 });
 

@@ -247,6 +247,7 @@ describe("stable list inputs", () => {
     panel.onSelectProject = oldSelect;
     panel.onSelectWorkspace = oldSelect;
     panel.onSelectSession = oldSelect;
+    panel.onOpenSessionInNewTab = oldSelect;
     const projects = section(panel, "project-list", ProjectList);
     const workspaces = section(panel, "workspace-list", WorkspaceList);
     const sessions = section(panel, "session-list", SessionList);
@@ -267,10 +268,12 @@ describe("stable list inputs", () => {
     const selectProject = vi.fn();
     const selectWorkspace = vi.fn();
     const selectSession = vi.fn();
+    const openSessionInNewTab = vi.fn();
     const focus = vi.fn();
     panel.onSelectProject = selectProject;
     panel.onSelectWorkspace = selectWorkspace;
     panel.onSelectSession = selectSession;
+    panel.onOpenSessionInNewTab = openSessionInNewTab;
     panel.onFocusNavigationTarget = focus;
     panel.machines = [machine("local")];
     await settle();
@@ -279,6 +282,13 @@ describe("stable list inputs", () => {
     expect(selectProject).toHaveBeenCalledWith(panel.projects[0]);
     expect(selectWorkspace).toHaveBeenCalledWith(panel.workspaces[0]);
     expect(selectSession).toHaveBeenCalledWith(currentSession);
+
+    control(sessions, ".action-menu-toggle").click();
+    await sessions.updateComplete;
+    control(sessions, 'button[title="Open session in a new tab"]').click();
+    await sessions.updateComplete;
+    expect(openSessionInNewTab).toHaveBeenCalledExactlyOnceWith(currentSession);
+    expect(selectSession).toHaveBeenCalledOnce();
     expect(oldSelect).not.toHaveBeenCalled();
 
     control(projects, ".action-row").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));

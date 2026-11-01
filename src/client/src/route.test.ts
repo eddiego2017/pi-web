@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { parseMainView, readRoute, resolveAppRoute, routeMatchesWorkspaceIdentity, writeRoute, type AppRoute } from "./route";
+import { currentWorkspaceSessionForRoute, parseMainView, readRoute, resolveAppRoute, routeMatchesWorkspaceIdentity, writeRoute, type AppRoute } from "./route";
 
 const originalWindow = globalThis.window;
 
@@ -50,9 +50,18 @@ describe("route helpers", () => {
       projectId: "p1",
       workspaceId: "w1",
       sessionId: "s1",
+      sessionSpecified: true,
       tool: "git:workspace.git",
       view: "workspace",
     });
+  });
+
+  it("distinguishes an explicit blank tab from unspecified session navigation", () => {
+    installWindow("http://localhost/app?project=p1&workspace=w1&session=");
+    expect(readRoute()).toMatchObject({ sessionId: undefined, sessionSpecified: true });
+
+    installWindow("http://localhost/app?project=p1&workspace=w1");
+    expect(readRoute()).toMatchObject({ sessionId: undefined, sessionSpecified: false });
   });
 
   it("ignores short tool names while retaining qualified ids for retryable plugin loads", () => {
@@ -135,6 +144,7 @@ describe("route helpers", () => {
       projectId: "project/id",
       workspaceId: "workspace id",
       sessionId: "",
+      sessionSpecified: false,
       tool: "core:workspace.files",
       view: "chat",
     };
@@ -143,6 +153,12 @@ describe("route helpers", () => {
 
     expect(pushed).toEqual(["http://localhost/app?old=1&machine=remote&project=project%2Fid&workspace=workspace+id&tool=core%3Aworkspace.files&view=chat#section"]);
     expect(replaced).toEqual([]);
+  });
+
+  it("writes an explicit empty session for blank tabs", () => {
+    const { pushed } = installWindow("http://localhost/app?project=p1&workspace=w1");
+    writeRoute({ machineId: undefined, projectId: "p1", workspaceId: "w1", sessionId: undefined, sessionSpecified: true, tool: undefined, view: "chat" });
+    expect(pushed).toEqual(["http://localhost/app?project=p1&workspace=w1&session=&view=chat"]);
   });
 
   it("does not write history when the route is unchanged", () => {
@@ -154,3 +170,34 @@ describe("route helpers", () => {
     expect(replaced).toEqual([]);
   });
 });
+
+describe("currentWorkspaceSessionForRoute", () => {
+  const sessions = [{ id: "s1" }, { id: "s2" }];
+  const current = { machineId: "local", projectId: "p1", workspaceId: "w1", sessions };
+
+  it("returns a listed session when only the session route changes", () => {
+    expect(currentWorkspaceSessionForRoute(route({ sessionId: "s2" }), current)).toBe(sessions[1]);
+  });
+
+  it("requires the selected machine, project, and workspace to match", () => {
+    expect(currentWorkspaceSessionForRoute(route({ machineId: "remote", sessionId: "s2" }), current)).toBeUndefined();
+    expect(currentWorkspaceSessionForRoute(route({ projectId: "p2", sessionId: "s2" }), current)).toBeUndefined();
+    expect(currentWorkspaceSessionForRoute(route({ workspaceId: "w2", sessionId: "s2" }), current)).toBeUndefined();
+  });
+
+  it("does not return a stale session that is absent from the current workspace list", () => {
+    expect(currentWorkspaceSessionForRoute(route({ sessionId: "missing" }), current)).toBeUndefined();
+  });
+});
+
+function route(overrides: Partial<AppRoute> = {}): AppRoute {
+  return {
+    machineId: "local",
+    projectId: "p1",
+    workspaceId: "w1",
+    sessionId: "s1",
+    tool: "core:workspace.files",
+    view: "chat",
+    ...overrides,
+  };
+}

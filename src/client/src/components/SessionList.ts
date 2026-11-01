@@ -70,6 +70,7 @@ export class SessionList extends LitElement implements KeyboardNavigableSection 
   @property({ type: Boolean, reflect: true }) collapsible = false;
   @property({ type: Boolean, reflect: true }) collapsed = false;
   @property({ attribute: false }) onSelect?: (session: SessionInfo) => void;
+  @property({ attribute: false }) onOpenInNewTab?: (session: SessionInfo) => void;
   @property({ attribute: false }) onStart?: () => void;
   @property({ attribute: false }) onToggleCollapsed?: () => void;
   @property({ attribute: false }) onArchivedCollapsed?: () => void;
@@ -535,6 +536,7 @@ export class SessionList extends LitElement implements KeyboardNavigableSection 
         @focusin=${(event: FocusEvent) => { this.focusedMenuControl = event.target instanceof HTMLElement ? event.target : undefined; }}
         @focusout=${() => { this.focusedMenuControl = undefined; }}
       >
+        <button class="ui-button ui-menu-item" title="Open session in a new tab" @click=${() => { this.openMenuSessionId = undefined; this.onOpenInNewTab?.(session); }}>Open in new tab</button>
         ${this.renderPinActions(row)}
         ${session.archived === true
           ? html`

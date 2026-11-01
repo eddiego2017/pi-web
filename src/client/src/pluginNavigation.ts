@@ -38,6 +38,9 @@ export function resolvePluginNavigation(
     projectId,
     workspaceId,
     sessionId: inheritField(destination.sessionId, workspaceChanged ? undefined : current.sessionId),
+    ...((destination.sessionId === null || destination.sessionId === ""
+      || (destination.sessionId === undefined && !workspaceChanged && current.sessionSpecified === true))
+      ? { sessionSpecified: true } : {}),
     tool: inheritField(destination.tool, machineChanged ? undefined : current.tool),
     view: inheritField(destination.view, patch ? current.view : undefined),
   };

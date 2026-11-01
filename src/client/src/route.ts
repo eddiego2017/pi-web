@@ -12,6 +12,8 @@ interface AppRouteLocation {
   projectId: string | undefined;
   workspaceId: string | undefined;
   sessionId: string | undefined;
+  /** True when the URL explicitly contains `session=`, including a blank tab. */
+  sessionSpecified?: boolean | undefined;
 }
 
 export interface WorkspaceRouteIdentity {
@@ -46,6 +48,7 @@ export function readRoute(): ParsedAppRoute {
     projectId: nonEmpty(params.get("project")),
     workspaceId: nonEmpty(params.get("workspace")),
     sessionId: nonEmpty(params.get("session")),
+    sessionSpecified: params.has("session"),
     tool: nonEmpty(params.get("tool")),
     view: nonEmpty(params.get("view")),
   };
@@ -57,6 +60,7 @@ export function resolveAppRoute(route: ParsedAppRoute, resolveWorkspacePanel: Wo
     projectId: route.projectId,
     workspaceId: route.workspaceId,
     sessionId: route.sessionId,
+    sessionSpecified: route.sessionSpecified,
     tool: route.tool === undefined ? undefined : resolveWorkspacePanelRouteValue(route.tool, resolveWorkspacePanel),
     view: parseMainView(route.view),
   };
@@ -64,6 +68,25 @@ export function resolveAppRoute(route: ParsedAppRoute, resolveWorkspacePanel: Wo
 
 export function resolveWorkspacePanelRouteValue(value: string, resolveWorkspacePanel: WorkspacePanelRouteResolver): QualifiedContributionId | undefined {
   return resolveWorkspacePanel(value) ?? (isQualifiedContributionId(value) ? value : undefined);
+}
+
+export function currentWorkspaceSessionForRoute<T extends { id: string }>(
+  route: AppRouteLocation,
+  current: {
+    machineId: string;
+    projectId: string | undefined;
+    workspaceId: string | undefined;
+    sessions: readonly T[];
+  },
+): T | undefined {
+  if ((route.machineId ?? "local") !== current.machineId
+    || route.projectId === undefined
+    || route.projectId !== current.projectId
+    || route.workspaceId === undefined
+    || route.workspaceId !== current.workspaceId
+    || route.sessionId === undefined
+    || route.sessionId === "") return undefined;
+  return current.sessions.find((session) => session.id === route.sessionId);
 }
 
 export function routeMatchesWorkspaceIdentity(
@@ -87,6 +110,7 @@ export function writeRoute(route: ParsedAppRoute, options?: { replace?: boolean 
   if (route.projectId !== undefined && route.projectId !== "") url.searchParams.set("project", route.projectId);
   if (route.workspaceId !== undefined && route.workspaceId !== "") url.searchParams.set("workspace", route.workspaceId);
   if (route.sessionId !== undefined && route.sessionId !== "") url.searchParams.set("session", route.sessionId);
+  else if (route.sessionSpecified === true) url.searchParams.set("session", "");
   if (route.tool !== undefined && route.tool !== "") url.searchParams.set("tool", route.tool);
   if (route.view !== undefined && route.view !== "") url.searchParams.set("view", route.view);
   if (options?.contributionQuery !== undefined) {

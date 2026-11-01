@@ -31,6 +31,9 @@ import { SessionNotificationController } from "../controllers/sessionNotificatio
 import { WorkspaceController, type WorkspaceSelectionError } from "../controllers/workspaceController";
 import { routeFeedbackMessages as routeFeedback } from "../routeFeedbackMessages";
 import { emptyMachineNavigationSnapshot, machineNavigationSnapshotFromState, routeFromMachineNavigationSnapshot, SessionStorageMachineNavigationMemory, type MachineNavigationSnapshot, type WorkspaceRouteSurface } from "../controllers/machineNavigationMemory";
+import { appTabLocationFromState, appTabLocationMatchesState, AppTabStore, blankAppTabLocationFromState, navigationForAppTab, sessionInfoPatch, type AppTab, type AppTabsState } from "../openSessionTabs";
+import { moveDraft } from "../promptDraftStorage";
+import { moveStagedAttachments } from "../promptAttachmentStaging";
 import { SessionStorageSessionSelectionMemory } from "../controllers/sessionSelection";
 import { SessionStorageWorkspaceSelectionMemory, shouldShowWorkspaceSelection } from "../controllers/workspaceSelection";
 import { KeyboardShortcutDispatcher } from "../keyboardShortcuts";
@@ -78,7 +81,7 @@ import { BrowserResumeController } from "../appShell/browserResumeController";
 import { NavigationSectionsController, type NavigationSection } from "../appShell/navigationState";
 import { PanelCollapseController, mainViewClass } from "../appShell/panelCollapseController";
 import { PanelResizeController, type PanelResizeConstraints, type ResizablePanelSide } from "../appShell/panelResizeController";
-import { isCreatingSessionId, parseMainView, readRoute, resolveAppRoute, routeMatchesWorkspaceIdentity, writeRoute, type AppRoute, type ParsedAppRoute, type WorkspaceRouteIdentity } from "../route";
+import { currentWorkspaceSessionForRoute, isCreatingSessionId, parseMainView, readRoute, resolveAppRoute, routeMatchesWorkspaceIdentity, writeRoute, type AppRoute, type ParsedAppRoute, type WorkspaceRouteIdentity } from "../route";
 import { resolvePluginNavigation } from "../pluginNavigation";
 import { readSettingsSection, writeSettingsSection, type SettingsSection } from "../settingsRoute";
 import { applyActiveShortcutPreferences } from "../shortcutPreferences";
@@ -122,6 +125,8 @@ import { appFeedbackMessages as appFeedback } from "../appFeedbackMessages";
 import { PluginRecoveryError, pluginRecoveryMessages as pluginRecovery } from "../pluginRecoveryMessages";
 import { renderPanelToggleButton } from "./appShell/panelToggleButton";
 import "./appShell/AppRefreshControl";
+import "./SessionTabBar";
+import "./OpenSessionsDialog";
 import { errorBanner } from "./errorBanner";
 import { deprecatedAgentInputsBanner, deprecatedAgentInputsWarnings } from "./deprecatedAgentInputsBanner";
 import { appStyles } from "./shared";
@@ -288,6 +293,9 @@ export class PiWebApp extends LitElement {
           this.messageRevertTarget = undefined;
         }
       },
+      onSessionsDeleted: (machineId, sessionIds) => { this.removeDeletedSessionTabs(machineId, sessionIds); },
+      onSessionReplaced: (machineId, previousSessionId, session) => { this.replaceSessionInAppTabs(machineId, previousSessionId, session); },
+      onWorkspaceSessionsLoaded: (machineId, workspaceId, sessions) => { this.reconcileWorkspaceSessionTabs(machineId, workspaceId, sessions); },
     },
   );
   private readonly machineStatus = new MachineStatusController(
@@ -306,6 +314,8 @@ export class PiWebApp extends LitElement {
     this.sessions,
     new SessionStorageWorkspaceSelectionMemory(),
     {
+      onProjectWorkspacesLoaded: (machineId, projectId, workspaces) => { this.reconcileProjectWorkspaceTabs(machineId, projectId, workspaces); },
+      onWorkspaceSessionsLoaded: (machineId, workspaceId, sessions) => { this.reconcileWorkspaceSessionTabs(machineId, workspaceId, sessions); },
       navigateToWorkspace: (workspace, options) => this.navigateToWorkspaceFromController(workspace, options),
       captureNavigation: () => navigationSelectionFromState(this.state),
       beginNavigationOperation: (scope) => this.beginNavigationOperation(scope),
@@ -316,6 +326,7 @@ export class PiWebApp extends LitElement {
     (patch) => { this.setState(patch); },
     this.workspaces,
     {
+      onProjectClosed: (machineId, projectId) => { this.removeProjectSessionTabs(machineId, projectId); },
       navigateToProject: (project, options) => this.navigateToProjectFromController(project, options),
       captureNavigation: () => navigationSelectionFromState(this.state),
     },
@@ -347,6 +358,11 @@ export class PiWebApp extends LitElement {
   });
   private readonly machineRealtimeSockets = new Map<string, RealtimeSocket>();
   private readonly machineNavigation = new SessionStorageMachineNavigationMemory();
+  private readonly appTabStore = new AppTabStore({
+    onRemoteChange: (state) => { void this.applyExternalAppTabsChange(state); },
+    onBackgroundError: (error) => { console.warn("Failed to synchronize app tabs", error); },
+  });
+  private suppressAppTabCaptureDepth = 0;
   private readonly appShell = new AppShellController(this);
   private readonly browserResume = new BrowserResumeController({
     onResumeSignal: () => { this.handleBrowserResumeSignal(); },
@@ -382,6 +398,7 @@ export class PiWebApp extends LitElement {
   @state() private pendingProjectNavigation: { seq: number; target: NavigationSection | undefined; cancelled: boolean } | undefined;
   private modelDialogInstanceId = 0;
   private routeRestoreSeq = 0;
+  private appTabSelectionSeq = 0;
   private routeSelectionRestoreSeq = 0;
   private navigationGeneration = 0;
   private observedNavigationRoute: ParsedAppRoute | undefined;
@@ -448,6 +465,9 @@ export class PiWebApp extends LitElement {
     return effectiveThemePreference(this.localThemePreference, this.configuredThemePreference);
   }
   @state() private activeThemeId = "";
+  @state() private appTabs: AppTab[] = this.appTabStore.state().tabs;
+  @state() private activeAppTabId = this.appTabStore.state().activeTabId;
+  @state() private openSessionsDialogOpen = false;
   @state() private isRefreshingApp = false;
   @state() private sessionCleanupDialog: SessionCleanupDialogState | undefined;
   private sessionCleanupRequestEpoch = 0;
@@ -729,7 +749,7 @@ export class PiWebApp extends LitElement {
     this.scheduleSelectedSessionRefresh();
     void this.loadClientConfig();
     void this.ensureGatewayPluginsLoaded();
-    void this.loadProjectsAndRestoreRoute().finally(() => { this.schedulePiWebStatusRefresh(); });
+    void this.loadAppTabsAndRestoreRoute().finally(() => { this.schedulePiWebStatusRefresh(); });
   }
 
   override disconnectedCallback(): void {
@@ -825,6 +845,7 @@ export class PiWebApp extends LitElement {
     this.syncUnreadSessionIds();
     this.handleWorkspaceChange(previous, this.state);
     this.handleMachineChange(previous, this.state);
+    if (previous.selectedSession !== this.state.selectedSession && this.suppressAppTabCaptureDepth === 0) this.refreshCurrentAppTabSession();
     if (machineActivitySubscriptionInputsChanged(previous, this.state)) this.syncMachineActivitySubscriptions();
     this.notifications.syncEnvironment(previous, this.state);
     if (this.navigationOrderConnected && (
@@ -834,8 +855,22 @@ export class PiWebApp extends LitElement {
     )) this.syncNavigationOrder();
   }
 
+  private async loadAppTabsAndRestoreRoute(): Promise<void> {
+    try {
+      await this.appTabStore.refresh();
+    } catch (error: unknown) {
+      console.warn("Failed to load shared app tabs", error);
+    }
+    await this.loadProjectsAndRestoreRoute();
+  }
+
   private async loadProjectsAndRestoreRoute() {
     this.restoreSettingsRoute();
+    const urlRoute = readRoute();
+    const storedActiveTab = this.appTabs.find((tab) => tab.id === this.activeAppTabId);
+    if (storedActiveTab !== undefined && !isExplicitDeepLinkRoute(urlRoute)) {
+      this.writeAppTabToUrl(storedActiveTab, { replace: true });
+    }
     const route = readRoute();
     if (!await this.machines.loadMachines(route.machineId)) {
       this.setContentError(route, this.state.error);
@@ -863,6 +898,8 @@ export class PiWebApp extends LitElement {
       this.clearPendingRemoteRouteRestore();
       this.rememberCurrentMachineNavigation();
     }
+    this.applyAppTabsState(this.appTabStore.markMissingMachinesUnavailable(new Set(this.state.machines.map((machine) => machine.id))));
+    this.replaceActiveAppTabFromState();
     await this.refreshWorkspaceDeletionRuns();
   }
 
@@ -879,6 +916,7 @@ export class PiWebApp extends LitElement {
     }
     await completeRefreshBatch([
       this.sessionUnread.refreshAll(),
+      this.appTabStore.refresh(),
       this.sessions.resumeSelectedSession({ reconnect: renewSubscription }),
       this.sessions.refreshCurrentWorkspaceSessions(selectedMachineId(this.state), { recoverNetwork: true }),
       this.refreshMachineStatusSnapshots(),
@@ -1020,6 +1058,7 @@ export class PiWebApp extends LitElement {
     await restore;
     if (restoreSeq !== this.routeRestoreSeq) return false;
     this.rememberCurrentMachineNavigation();
+    this.replaceActiveAppTabFromState();
     return true;
   }
 
@@ -1163,6 +1202,19 @@ export class PiWebApp extends LitElement {
         if (finishOptions !== undefined) await this.finishWorkspaceRouteRestore(routeSurface, finishOptions);
         return;
       }
+      const currentWorkspaceSession = currentWorkspaceSessionForRoute(route, {
+        machineId: selectedMachineId(this.state),
+        projectId: this.state.selectedProject?.id,
+        workspaceId: this.state.selectedWorkspace?.id,
+        sessions: this.state.sessions,
+      });
+      if (currentWorkspaceSession !== undefined) {
+        await this.sessions.selectSession(currentWorkspaceSession, { updateUrl: false, navigation: selectionNavigation });
+        if (!this.isCurrentRouteRestore(restoreSeq, navigation)) return;
+        const finishOptions = await resolveToolRoute();
+        if (finishOptions !== undefined) await this.finishWorkspaceRouteRestore(routeSurface, finishOptions);
+        return;
+      }
       const project = this.state.projects.find((p) => p.id === route.projectId);
       if (!project) {
         // A requested project that cannot be resolved must not leave the prior
@@ -1189,6 +1241,7 @@ export class PiWebApp extends LitElement {
       const loadedSession = loadedWorkspace !== undefined
         && this.state.selectedWorkspace?.projectId === loadedWorkspace.projectId
         && this.state.selectedWorkspace.id === loadedWorkspace.id
+        && !(route.sessionSpecified === true && route.sessionId === undefined)
         ? this.sessions.preferredSession(loadedWorkspace.path, this.state.sessions, route.sessionId)
         : undefined;
       // In-app navigation published this known destination before reconciliation.
@@ -1199,9 +1252,9 @@ export class PiWebApp extends LitElement {
       if (loadedSession !== undefined) {
         await this.sessions.selectSession(loadedSession, { deferChatLoading: route.sessionId === undefined, updateUrl: false, navigation: selectionNavigation });
       } else if (loadedWorkspace !== undefined) {
-        loadError = await this.workspaces.selectWorkspace(loadedWorkspace, { sessionId: route.sessionId, updateUrl: false, navigation: selectionNavigation });
+        loadError = await this.workspaces.selectWorkspace(loadedWorkspace, { sessionId: route.sessionId, sessionSpecified: route.sessionSpecified, updateUrl: false, navigation: selectionNavigation });
       } else {
-        loadError = await this.workspaces.selectProject(project, { workspaceId: route.workspaceId, sessionId: route.sessionId, updateUrl: false, navigation: selectionNavigation });
+        loadError = await this.workspaces.selectProject(project, { workspaceId: route.workspaceId, sessionId: route.sessionId, sessionSpecified: route.sessionSpecified, updateUrl: false, navigation: selectionNavigation });
       }
       if (selectionNavigation.isCurrent()) this.setContentError(parsedRoute, loadError ?? "");
       if (!this.isCurrentRouteRestore(restoreSeq, navigation)) return;
@@ -1464,7 +1517,7 @@ export class PiWebApp extends LitElement {
     return this.state.selectedMachine?.id === routeMachineId;
   }
 
-  private routeMatchesCurrentSelection(route: Pick<AppRoute, "machineId" | "projectId" | "workspaceId" | "sessionId">): boolean {
+  private routeMatchesCurrentSelection(route: Pick<AppRoute, "machineId" | "projectId" | "workspaceId" | "sessionId" | "sessionSpecified">): boolean {
     const workspace = this.state.selectedWorkspace;
     if ((route.machineId ?? "local") !== selectedMachineId(this.state)
       || route.workspaceId === undefined || route.workspaceId === ""
@@ -1474,7 +1527,7 @@ export class PiWebApp extends LitElement {
     // A URL can omit the session while its remembered/default conversation is
     // already joined. Surface navigation must not repeat that same join.
     return route.sessionId === undefined
-      ? this.state.selectedSession?.id === this.sessions.preferredSession(workspace.path, this.state.sessions, undefined)?.id
+      ? (route.sessionSpecified === true ? this.state.selectedSession === undefined : this.state.selectedSession?.id === this.sessions.preferredSession(workspace.path, this.state.sessions, undefined)?.id)
       : this.state.selectedSession?.id === route.sessionId;
   }
 
@@ -1485,7 +1538,7 @@ export class PiWebApp extends LitElement {
     if (tool !== undefined) await this.invalidateWorkspacePanels(tool, contributionQueryRestore);
   }
 
-  private async withChatScrollTransition(action: () => Promise<void>, shouldComplete: () => boolean = () => true) {
+  private async withChatScrollTransition(action: () => Promise<unknown>, shouldComplete: () => boolean = () => true) {
     this.chatView?.saveScrollPosition();
     await action();
     if (!shouldComplete()) return;
@@ -1517,6 +1570,7 @@ export class PiWebApp extends LitElement {
     options?: { replace?: boolean | undefined },
     contributionQuery: Readonly<ContributionQueryRecord> = this.currentContributionQueryForState(),
   ): void {
+    this.replaceActiveAppTabFromState(contributionQuery);
     this.commitMachineNavigationSnapshot(machineNavigationSnapshotFromState(this.state, contributionQuery), options);
   }
 
@@ -1524,6 +1578,7 @@ export class PiWebApp extends LitElement {
   private replaceNavigationUrl(
     contributionQuery: Readonly<ContributionQueryRecord> = this.currentContributionQueryForState(),
   ): void {
+    this.replaceActiveAppTabFromState(contributionQuery);
     this.replaceMachineNavigationSnapshot(machineNavigationSnapshotFromState(this.state, contributionQuery));
   }
 
@@ -1535,7 +1590,7 @@ export class PiWebApp extends LitElement {
   private commitMachineNavigationSnapshot(snapshot: MachineNavigationSnapshot, options?: { replace?: boolean | undefined }): void {
     this.syncNavigationFreshness();
     this.machineNavigation.remember(snapshot);
-    writeRoute(routeFromMachineNavigationSnapshot(snapshot), { ...options, contributionQuery: snapshot.surface.contributionQuery ?? {} });
+    writeRoute(routeFromMachineNavigationSnapshot(snapshot), { ...options, replace: this.activeAppTabId !== "" ? true : options?.replace, contributionQuery: snapshot.surface.contributionQuery ?? {} });
     this.syncNavigationFreshness();
   }
 
@@ -1573,6 +1628,7 @@ export class PiWebApp extends LitElement {
       && current.projectId === route.projectId
       && current.workspaceId === route.workspaceId
       && current.sessionId === route.sessionId
+      && current.sessionSpecified === route.sessionSpecified
       && current.tool === route.tool
       && current.view === route.view;
   }
@@ -1933,6 +1989,7 @@ export class PiWebApp extends LitElement {
         void this.sessionUnread.refresh(machineId);
         void this.serverNotices.refresh(machineId);
         void this.navigationOrder.refreshSessionPins(machineId).catch(() => undefined);
+        if (machineId === "local") void this.appTabStore.refresh().catch((error: unknown) => { console.warn("Failed to refresh app tabs", error); });
       },
       machineId,
     );
@@ -1953,6 +2010,7 @@ export class PiWebApp extends LitElement {
         () => {
           void this.sessionUnread.refresh(machineId);
           void this.navigationOrder.refreshSessionPins(machineId).catch(() => undefined);
+          if (machineId === "local") void this.appTabStore.refresh().catch((error: unknown) => { console.warn("Failed to refresh app tabs", error); });
         },
         machineId,
       );
@@ -1974,13 +2032,22 @@ export class PiWebApp extends LitElement {
   }
 
   private handleMachineActivityEvent(machineId: string, event: BrowserRealtimeEvent): void {
-    if (event.type === "session-pins.changed") {
+    if (event.type === "tabs.updated") {
+      if (machineId === "local") void this.appTabStore.refresh().catch((error: unknown) => { console.warn("Failed to refresh app tabs", error); });
+    } else if (event.type === "session.name") {
+      this.applyAppTabsState(this.appTabStore.updateSession(machineId, event.sessionId, { sessionName: event.name }));
+    } else if (event.type === "session-pins.changed") {
       void this.navigationOrder.load({ kind: "sessionPins", machineId, projectId: event.projectId, workspaceId: event.workspaceId }).catch(() => undefined);
     } else if (event.type === "sessions.unread") this.sessionUnread.applyEvent(machineId, event);
     else if (event.type === "machine.status") this.machineStatus.apply(machineId, event.status);
   }
 
   private handleRealtimeEvent(machineId: string, event: BrowserRealtimeEvent): void {
+    if (event.type === "tabs.updated") {
+      this.handleMachineActivityEvent(machineId, event);
+      return;
+    }
+    if (event.type === "session.name") this.applyAppTabsState(this.appTabStore.updateSession(machineId, event.sessionId, { sessionName: event.name }));
     if (event.type === "session-pins.changed") this.handleMachineActivityEvent(machineId, event);
     else if (event.type === "sessions.unread") this.sessionUnread.applyEvent(machineId, event);
     else if (event.type === "notices.updated") this.serverNotices.applyEvent(machineId, event);
@@ -2274,6 +2341,7 @@ export class PiWebApp extends LitElement {
     archivedCollapsed: () => { void this.sessions.clearSelectionAfterArchivedCollapse(); },
     startSession: () => this.startSessionFromNavigation(),
     selectSession: (session: SessionInfo) => this.selectNavigationItem("sessions", "chat", () => this.selectSessionFromNavigation(session)),
+    openSessionInNewTab: (session: SessionInfo) => { void this.openSessionInNewTab(session); },
     markSessionRead: (session: SessionInfo) => { this.markSessionsRead([session]); },
     markSessionUnread: (session: SessionInfo) => { void this.markSessionUnread(session); },
     markSessionsRead: (sessions: SessionInfo[]) => { this.markSessionsRead(sessions); },
@@ -2417,6 +2485,7 @@ export class PiWebApp extends LitElement {
         .onCleanupSessions=${this.navigationActions.cleanupSessions}
         .onFocusNavigationTarget=${this.navigationActions.focusNavigationTarget}
         .onCancelKeyboardNavigation=${this.navigationActions.cancelKeyboardNavigation}
+        .onOpenSessionInNewTab=${this.navigationActions.openSessionInNewTab}
       ></app-navigation-panel>
     `;
   }
@@ -2477,6 +2546,167 @@ export class PiWebApp extends LitElement {
       this.browserErrors.reportLocalized(workspaceBrowserErrorScope(machineId, workspace.projectId, workspace.id), () => String(error));
     });
     void start;
+  }
+
+  private applyAppTabsState(state: AppTabsState): void {
+    if (this.activeAppTabId !== state.activeTabId) {
+      this.handleCloseMessageNavigator();
+      for (const controller of this.sessionSearchControllers) controller.abort();
+      this.sessionSearchControllers.clear();
+      this.sessionTitleCache.clear();
+      this.setState({ sessionSearchDialogOpen: false });
+    }
+    this.appTabs = state.tabs;
+    this.activeAppTabId = state.activeTabId;
+  }
+
+  private replaceActiveAppTabFromState(contributionQuery = this.currentContributionQueryForState()): void {
+    if (this.suppressAppTabCaptureDepth > 0) return;
+    this.applyAppTabsState(this.appTabStore.replaceActive(appTabLocationFromState(this.state, this.state.selectedSession ?? null, contributionQuery)));
+  }
+
+  private async withoutAppTabCapture<T>(action: () => Promise<T>): Promise<T> {
+    this.suppressAppTabCaptureDepth += 1;
+    try {
+      return await action();
+    } finally {
+      this.suppressAppTabCaptureDepth = Math.max(0, this.suppressAppTabCaptureDepth - 1);
+    }
+  }
+
+  private refreshCurrentAppTabSession(): void {
+    const session = this.state.selectedSession;
+    if (session === undefined) return;
+    this.applyAppTabsState(this.appTabStore.updateSession(selectedMachineId(this.state), session.id, { ...sessionInfoPatch(session), unavailable: undefined }));
+  }
+
+  private createBlankAppTab(): void {
+    if (this.activeAppTabId !== "") this.replaceActiveAppTabFromState();
+    this.applyAppTabsState(this.appTabStore.create(blankAppTabLocationFromState(this.state, this.currentContributionQueryForState())));
+    this.openSessionsDialogOpen = false;
+    this.sessions.deselectSession({ updateUrl: false });
+    this.setState({ mainView: "chat" });
+    if (this.appShell.isMobileNavigationLayout) this.openNavigationSection("sessions");
+    this.updateUrl({ replace: true });
+  }
+
+  private async openSessionInNewTab(session: SessionInfo): Promise<void> {
+    this.replaceActiveAppTabFromState();
+    this.applyAppTabsState(this.appTabStore.create(appTabLocationFromState(this.state, session, this.currentContributionQueryForState())));
+    this.openSessionsDialogOpen = false;
+    await this.withChatScrollTransition(() => this.withoutAppTabCapture(() => this.navigateToSessionFromController(session)));
+    if (this.appShell.isMobileNavigationLayout) this.selectMainView("chat");
+  }
+
+  private async selectAppTab(tab: AppTab, options: { rememberCurrent?: boolean } = {}): Promise<void> {
+    const selectionSeq = ++this.appTabSelectionSeq;
+    const isCurrentSelection = () => selectionSeq === this.appTabSelectionSeq && this.activeAppTabId === tab.id;
+    if (options.rememberCurrent !== false && tab.id === this.activeAppTabId && appTabLocationMatchesState(tab, this.state)) {
+      this.openSessionsDialogOpen = false;
+      if (this.state.mainView !== "chat") this.selectMainView("chat");
+      return;
+    }
+
+    if (options.rememberCurrent !== false) this.replaceActiveAppTabFromState();
+    this.applyAppTabsState(this.appTabStore.activate(tab.id));
+    this.openSessionsDialogOpen = false;
+    const navigation = navigationForAppTab(tab);
+    await this.withChatScrollTransition(async () => {
+      await this.withoutAppTabCapture(() => this.commitAndRestoreNavigation(navigation, { replace: true }));
+      if (isCurrentSelection() && (tab.sessionId === undefined || tab.unavailable === true)) this.sessions.deselectSession({ updateUrl: false });
+    }, isCurrentSelection);
+    if (!isCurrentSelection()) return;
+
+    if (tab.unavailable === true || (tab.sessionId !== undefined && !appTabLocationMatchesState(tab, this.state))) {
+      this.applyAppTabsState(this.appTabStore.updateSession(tab.machineId, tab.sessionId ?? "", { unavailable: true }));
+      this.sessions.deselectSession({ updateUrl: false });
+      this.writeAppTabToUrl(tab, { replace: true });
+      this.setState({ error: `Could not open session “${tab.sessionName ?? tab.firstMessage ?? tab.sessionId ?? "New tab"}”. It may no longer be available.` });
+      return;
+    }
+
+    this.replaceActiveAppTabFromState();
+    this.updateUrl({ replace: true });
+  }
+
+  private writeAppTabToUrl(tab: AppTab, options?: { replace?: boolean | undefined }): void {
+    writeRoute(routeFromMachineNavigationSnapshot(navigationForAppTab(tab)), { ...options, contributionQuery: tab.navigation.surface.contributionQuery ?? {} });
+    this.syncNavigationFreshness();
+  }
+
+  private async applyExternalAppTabsChange(state: AppTabsState): Promise<void> {
+    const previousTabs = this.appTabs;
+    const previousActiveTabId = this.activeAppTabId;
+    const previousIndex = previousTabs.findIndex((tab) => tab.id === previousActiveTabId);
+    this.applyAppTabsState(state);
+    if (previousActiveTabId === "" || previousIndex < 0 || state.tabs.some((tab) => tab.id === previousActiveTabId)) return;
+
+    const nextTab = state.tabs[previousIndex] ?? state.tabs[previousIndex - 1];
+    if (nextTab !== undefined) {
+      await this.selectAppTab(nextTab, { rememberCurrent: false });
+      return;
+    }
+    this.appTabSelectionSeq += 1;
+    await this.withoutAppTabCapture(() => {
+      this.sessions.deselectSession({ updateUrl: false });
+      this.updateUrl({ replace: true });
+      return Promise.resolve();
+    });
+  }
+
+  private reconcileProjectWorkspaceTabs(machineId: string, projectId: string, workspaces: readonly Workspace[]): void {
+    this.applyAppTabsState(this.appTabStore.reconcileProjectWorkspaces(machineId, projectId, workspaces));
+  }
+
+  private reconcileWorkspaceSessionTabs(machineId: string, workspaceId: string, sessions: readonly SessionInfo[]): void {
+    this.applyAppTabsState(this.appTabStore.reconcileWorkspaceSessions(machineId, workspaceId, sessions));
+  }
+
+  private replaceSessionInAppTabs(machineId: string, previousSessionId: string, session: SessionInfo): void {
+    if (selectedMachineId(this.state) === machineId && this.state.selectedSession?.id === previousSessionId) this.promptEditor?.saveDraftState();
+    for (const tab of this.appTabs) {
+      if (tab.machineId !== machineId || tab.sessionId !== previousSessionId) continue;
+      const previousKey = appTabSessionUiKey(tab.id, machineId, previousSessionId);
+      const nextKey = appTabSessionUiKey(tab.id, machineId, session.id);
+      moveDraft(previousKey, nextKey);
+      moveStagedAttachments(previousKey, nextKey);
+    }
+    this.applyAppTabsState(this.appTabStore.replaceSession(machineId, previousSessionId, session));
+  }
+
+  private removeDeletedSessionTabs(machineId: string, sessionIds: readonly string[]): void {
+    this.applyAppTabsState(this.appTabStore.markSessionsUnavailable(machineId, new Set(sessionIds)));
+  }
+
+  private removeProjectSessionTabs(machineId: string, projectId: string): void {
+    this.applyAppTabsState(this.appTabStore.markProjectUnavailable(machineId, projectId));
+  }
+
+  private async closeAppTab(tab: AppTab): Promise<void> {
+    const wasActive = tab.id === this.activeAppTabId;
+    if (wasActive) this.appTabSelectionSeq += 1;
+    const result = this.appTabStore.close(tab.id);
+    this.applyAppTabsState(result);
+    if (!wasActive) return;
+    if (result.nextTab !== undefined) {
+      await this.selectAppTab(result.nextTab, { rememberCurrent: false });
+      return;
+    }
+    this.createBlankAppTab();
+  }
+
+  private closeAllAppTabs(): void {
+    this.appTabSelectionSeq += 1;
+    this.replaceAllAppTabsWithBlank();
+  }
+
+  private replaceAllAppTabsWithBlank(): void {
+    this.applyAppTabsState(this.appTabStore.replaceAll(blankAppTabLocationFromState(this.state, this.currentContributionQueryForState())));
+    this.openSessionsDialogOpen = false;
+    this.sessions.deselectSession({ updateUrl: false });
+    this.setState({ mainView: "chat" });
+    if (this.appShell.isMobileNavigationLayout) this.openNavigationSection("sessions");
+    this.updateUrl({ replace: true });
   }
 
   private async focusNavigationTarget(target: NavigationFocusTarget, shouldComplete: () => boolean = () => true): Promise<void> {
@@ -3633,6 +3863,7 @@ export class PiWebApp extends LitElement {
         return;
       }
       if (!this.workspaceDeletionRefreshIsCurrent(machineId, projectId, generation, controller)) return;
+      this.applyAppTabsState(this.appTabStore.markWorkspaceUnavailable(machineId, workspaceId));
       this.workspaceDeletionReconcileRetries.delete(runKey);
       this.handledWorkspaceDeletionRunIds.add(runKey);
       this.browserErrors.discard(errorScope);
@@ -4281,6 +4512,10 @@ export class PiWebApp extends LitElement {
     };
   }
   private readonly handleLoadEarlierMessages = () => this.withChatPrependTransition(() => this.sessions.loadEarlierMessages());
+  private readonly handleRetrySessionLoad = (): void => {
+    const session = this.state.selectedSession;
+    if (session !== undefined) void this.sessions.selectSession(session, { updateUrl: false });
+  };
 
   private readonly handleCloseMessageNavigator = (): void => {
     this.messageNavigatorRequest += 1;
@@ -4310,9 +4545,10 @@ export class PiWebApp extends LitElement {
   private readonly handlePickNavigableMessage = async (entry: MessageNavigationEntry): Promise<void> => {
     const identity = selectedChatIdentity(this.state);
     this.handleCloseMessageNavigator();
+    const request = this.messageNavigatorRequest;
     await this.updateComplete;
     await this.chatView?.updateComplete;
-    if (identity === selectedChatIdentity(this.state)) this.chatView?.navigateToMessage(entry);
+    if (request === this.messageNavigatorRequest && identity === selectedChatIdentity(this.state)) this.chatView?.navigateToMessage(entry);
   };
 
   private renderMessageNavigator() {
@@ -4346,7 +4582,7 @@ export class PiWebApp extends LitElement {
       this.notificationView = selectedNotificationView(state.selectedNotificationInbox);
     }
     return html`
-      <chat-view .onNavigationChange=${this.handleChatNavigationChange} .quietMode=${this.quietMode} .behaviors=${this.chatBehaviors} .contentRendering=${this.plugins.getChatContentRendering(selectedMachineId(state))} .machineId=${selectedMachineId(state)} @workspace-file-open=${this.handleWorkspaceFileOpen} .workspaceContext=${this.chatWorkspaceContext} .sessionId=${session.id} .sessionCwd=${session.cwd} .onMessageAction=${this.handleMessageAction} .onDisplayedMessageAction=${this.handleDisplayedMessageAction} .messageActions=${this.plugins.getMessageActions(selectedMachineId(state))} .messageActionContext=${this.messageActionContext(state)} .messages=${state.messages} .messageStart=${state.messagePageStart} .messageEnd=${state.messagePageEnd} .messageTotal=${state.messagePageTotal} .hasMore=${state.messagePageStart > 0} .historyReady=${this.readyChatIdentity === selectedChatIdentity(state)} .loadingMore=${state.isLoadingEarlierMessages} .isSendingPrompt=${state.sendingPrompts[session.id] === true} .isCompacting=${state.status?.isCompacting === true} .pendingMessageCount=${state.status?.pendingMessageCount ?? 0} .clientQueuedMessages=${state.clientQueuedSessionMessages[session.id] ?? this.emptyClientQueue} .status=${state.status} .activity=${state.activity} .pendingDialogs=${state.pendingDialogs} .closedDialogs=${state.closedDialogs} .onAnswerDialog=${this.handleAnswerDialog} .onCancelDialog=${this.handleCancelDialog} .onDismissClosedDialog=${this.handleDismissClosedDialog} .askDraftSessionId=${machineSessionKey(selectedMachineId(state), session.id)} .onSubmitAsk=${session.archived === true ? undefined : this.handleSubmitAsk} .notificationInbox=${this.notificationView} .onClearServerQueue=${this.handleClearServerQueue} .onQueuedMessageAction=${session.archived === true ? undefined : this.handleQueuedMessageAction} .queuedMessageActionPending=${this.queuedMessageActionTarget !== undefined || this.messageRevertTarget !== undefined} .onDismissNotification=${this.handleDismissNotification} .onDismissAllNotifications=${this.handleDismissAllNotifications} .onLoadMore=${this.handleLoadEarlierMessages} .onOpenMessageNavigator=${this.handleOpenMessageNavigator}></chat-view>
+      <chat-view .scrollKey=${appTabSessionUiKey(this.activeAppTabId, selectedMachineId(state), session.id)} .sessionLabel=${session.name ?? session.firstMessage} .sessionLoadError=${state.sessionLoadError ?? ""} .onRetrySessionLoad=${this.handleRetrySessionLoad} .onNavigationChange=${this.handleChatNavigationChange} .quietMode=${this.quietMode} .behaviors=${this.chatBehaviors} .contentRendering=${this.plugins.getChatContentRendering(selectedMachineId(state))} .machineId=${selectedMachineId(state)} @workspace-file-open=${this.handleWorkspaceFileOpen} .workspaceContext=${this.chatWorkspaceContext} .sessionId=${session.id} .sessionCwd=${session.cwd} .onMessageAction=${this.handleMessageAction} .onDisplayedMessageAction=${this.handleDisplayedMessageAction} .messageActions=${this.plugins.getMessageActions(selectedMachineId(state))} .messageActionContext=${this.messageActionContext(state)} .messages=${state.messages} .messageStart=${state.messagePageStart} .messageEnd=${state.messagePageEnd} .messageTotal=${state.messagePageTotal} .hasMore=${state.messagePageStart > 0} .historyReady=${this.readyChatIdentity === selectedChatIdentity(state)} .loadingMore=${state.isLoadingEarlierMessages} .isSendingPrompt=${state.sendingPrompts[session.id] === true} .isCompacting=${state.status?.isCompacting === true} .pendingMessageCount=${state.status?.pendingMessageCount ?? 0} .clientQueuedMessages=${state.clientQueuedSessionMessages[session.id] ?? this.emptyClientQueue} .status=${state.status} .activity=${state.activity} .pendingDialogs=${state.pendingDialogs} .closedDialogs=${state.closedDialogs} .onAnswerDialog=${this.handleAnswerDialog} .onCancelDialog=${this.handleCancelDialog} .onDismissClosedDialog=${this.handleDismissClosedDialog} .askDraftSessionId=${machineSessionKey(selectedMachineId(state), session.id)} .onSubmitAsk=${session.archived === true ? undefined : this.handleSubmitAsk} .notificationInbox=${this.notificationView} .onClearServerQueue=${this.handleClearServerQueue} .onQueuedMessageAction=${session.archived === true ? undefined : this.handleQueuedMessageAction} .queuedMessageActionPending=${this.queuedMessageActionTarget !== undefined || this.messageRevertTarget !== undefined} .onDismissNotification=${this.handleDismissNotification} .onDismissAllNotifications=${this.handleDismissAllNotifications} .onLoadMore=${this.handleLoadEarlierMessages} .onOpenMessageNavigator=${this.handleOpenMessageNavigator}></chat-view>
     `;
   }
 
@@ -4399,11 +4635,48 @@ export class PiWebApp extends LitElement {
         .workspace=${this.state.selectedWorkspace}
         .session=${this.state.selectedSession}
         .refreshControl=${this.appShell.shouldShowAppRefreshInContextBar() ? this.renderAppRefresh() : undefined}
+        .onShowSessions=${() => { this.openSessionsDialogOpen = true; }}
         .onOpenSection=${this.handleOpenNavigationSection}
         .onShowNavigation=${this.navigationPreferences.mobileCollapsed ? this.showNavigation : undefined}
         .hiddenActiveDestination=${this.availableNavigationTabs().some((tab) => tab.id === this.selectedNavigationTab())}
         .onShowActions=${this.navigationActions.showActions}
       ></app-context-bar>
+    `;
+  }
+
+  private renderSessionTabBar() {
+    return html`
+      <session-tab-bar
+        .tabs=${this.appTabs}
+        .activeTabId=${this.activeAppTabId}
+        .currentMachineId=${selectedMachineId(this.state)}
+        .statuses=${this.state.sessionStatuses}
+        .activities=${this.state.sessionActivities}
+        .sending=${this.state.sendingPrompts}
+        .onSelect=${(tab: AppTab) => { void this.selectAppTab(tab); }}
+        .onClose=${(tab: AppTab) => { void this.closeAppTab(tab); }}
+        .onShowAll=${() => { this.openSessionsDialogOpen = true; }}
+        .onNewTab=${() => { this.createBlankAppTab(); }}
+      ></session-tab-bar>
+    `;
+  }
+
+  private renderOpenSessionsDialog() {
+    if (!this.openSessionsDialogOpen) return null;
+    return html`
+      <open-sessions-dialog
+        .tabs=${this.appTabs}
+        .activeTabId=${this.activeAppTabId}
+        .currentMachineId=${selectedMachineId(this.state)}
+        .statuses=${this.state.sessionStatuses}
+        .activities=${this.state.sessionActivities}
+        .sending=${this.state.sendingPrompts}
+        .onSelect=${(tab: AppTab) => { void this.selectAppTab(tab); }}
+        .onCloseTab=${(tab: AppTab) => { void this.closeAppTab(tab); }}
+        .onNewTab=${() => { this.createBlankAppTab(); }}
+        .onCloseAll=${() => { this.closeAllAppTabs(); }}
+        .onCancel=${() => { this.openSessionsDialogOpen = false; }}
+      ></open-sessions-dialog>
     `;
   }
 
@@ -4529,6 +4802,7 @@ export class PiWebApp extends LitElement {
         ${this.renderNavigationPanelEdgeControl()}
         <main class=${mainViewClass(mainView)}>
           ${this.renderContextBar()}
+          ${this.renderSessionTabBar()}
           ${guard([...this.workspaceSurfaceInputs(), state.sessions, this.unreadSessionIds, this.panelCollapse.navigationPanelCollapsed, this.panelCollapse.workspacePanelCollapsed], () => this.renderMobileMainTabs())}
           ${this.unknownRouteView() === undefined ? null : html`<div class="error warning" role="alert"><span class="error-text">${routeFeedback.t("unknownView", { view: this.unknownRouteView() ?? "" })}</span></div>`}
           ${this.renderServerNoticeBanners()}
@@ -4541,7 +4815,7 @@ export class PiWebApp extends LitElement {
             <conversation-layout .status=${state.status} .activity=${state.activity} .sending=${state.sendingPrompts[state.selectedSession.id] === true} .visualEffects=${this.chatBehaviors.visualEffects}>
             ${this.renderChatView(state, state.selectedSession)}
             <div class="composer-area" slot="composer">
-              <prompt-editor .chatNavigation=${this.chatNavigation} ?inert=${activityNoticeVisible || this.isRevertingMessage(state)} .promptChips=${this.selectedPromptChips()} .onRemoveChip=${this.handleRemovePromptChip} .shortcuts=${this.shortcutConfig} .defaultStreamingBehavior=${this.defaultStreamingBehavior} .sessionId=${state.selectedSession.id} .cwd=${state.selectedWorkspace?.path} .machineId=${selectedMachineId(state)} .projectId=${state.selectedWorkspace?.projectId} .workspaceId=${state.selectedWorkspace?.id} .attachmentsFolder=${workspaceEffectiveAttachmentsFolder(state.selectedWorkspace?.effectiveConfig, this.workspaceAttachmentsDefaultFolder)} .disabled=${state.selectedSession.archived === true || activityNoticeVisible || this.isRevertingMessage(state)} .canSteer=${state.status?.isStreaming === true} .isCompacting=${state.status?.isCompacting === true} .canStop=${state.status?.isStreaming === true || state.status?.isBashRunning === true || state.status?.isCompacting === true || (state.status?.pendingMessageCount ?? 0) > 0} .status=${state.status} .availableThinkingLevels=${state.availableThinkingLevels} .sending=${state.sendingPrompts[state.selectedSession.id] === true} .onSend=${this.handleSendPrompt} .onStop=${this.handleStopActiveWork} .onSelectModel=${this.handleSelectModel} .onSelectThinking=${this.handleSelectThinking}></prompt-editor>
+              <prompt-editor .draftKey=${appTabSessionUiKey(this.activeAppTabId, selectedMachineId(state), state.selectedSession.id)} .chatNavigation=${this.chatNavigation} ?inert=${activityNoticeVisible || this.isRevertingMessage(state)} .promptChips=${this.selectedPromptChips()} .onRemoveChip=${this.handleRemovePromptChip} .shortcuts=${this.shortcutConfig} .defaultStreamingBehavior=${this.defaultStreamingBehavior} .sessionId=${state.selectedSession.id} .cwd=${state.selectedWorkspace?.path} .machineId=${selectedMachineId(state)} .projectId=${state.selectedWorkspace?.projectId} .workspaceId=${state.selectedWorkspace?.id} .attachmentsFolder=${workspaceEffectiveAttachmentsFolder(state.selectedWorkspace?.effectiveConfig, this.workspaceAttachmentsDefaultFolder)} .disabled=${state.selectedSession.archived === true || activityNoticeVisible || this.isRevertingMessage(state)} .canSteer=${state.status?.isStreaming === true} .isCompacting=${state.status?.isCompacting === true} .canStop=${state.status?.isStreaming === true || state.status?.isBashRunning === true || state.status?.isCompacting === true || (state.status?.pendingMessageCount ?? 0) > 0} .status=${state.status} .availableThinkingLevels=${state.availableThinkingLevels} .sending=${state.sendingPrompts[state.selectedSession.id] === true} .onSend=${this.handleSendPrompt} .onStop=${this.handleStopActiveWork} .onSelectModel=${this.handleSelectModel} .onSelectThinking=${this.handleSelectThinking}></prompt-editor>
               ${this.renderSessionActivityNotice()}
             </div>
             ${this.renderStatusBar(state)}
@@ -4556,6 +4830,7 @@ export class PiWebApp extends LitElement {
         ${this.renderWorkspacePanelEdgeControl()}
         ${guard(this.workspaceSurfaceInputs(), () => this.renderWorkspacePanel())}
         ${state.authDialog !== undefined ? html`<auth-dialog .state=${state.authDialog} .onChooseMethod=${(authType: "oauth" | "api_key") => { void this.auth.chooseLoginMethod(authType); }} .onSelectProvider=${(providerId: string, authType: "oauth" | "api_key") => { void this.auth.selectLoginProvider(providerId, authType); }} .onLogoutProvider=${(providerId: string) => { void this.auth.logoutProvider(providerId); }} .onOAuthInput=${(value: string) => { this.auth.updateOAuthInput(value); }} .onOAuthRespond=${(value?: string) => { void this.auth.respondOAuth(value); }} .onOAuthCancel=${() => { void this.auth.cancelOAuth(); }} .onCancel=${() => { this.auth.closeDialog(); }}></auth-dialog>` : null}
+        ${this.renderOpenSessionsDialog()}
         ${this.navigationDialogOpen ? html`<navigation-dialog
           .tabs=${this.availableNavigationTabs()}
           .pinUniverse=${this.mobileMainTabs().map((tab) => tab.id)}
@@ -4695,6 +4970,15 @@ function emptyWorkspaceRouteSurface(): WorkspaceRouteSurface {
   return {};
 }
 
+function isExplicitDeepLinkRoute(route: ParsedAppRoute): boolean {
+  return route.machineId !== undefined
+    || route.projectId !== undefined
+    || route.workspaceId !== undefined
+    || route.sessionSpecified === true
+    || route.tool !== undefined
+    || route.view !== undefined;
+}
+
 function workspaceRouteIdentity(route: Pick<AppRoute, "machineId" | "projectId" | "workspaceId">): WorkspaceRouteIdentity | undefined {
   if (route.projectId === undefined || route.projectId === "" || route.workspaceId === undefined || route.workspaceId === "") return undefined;
   return { machineId: route.machineId ?? "local", projectId: route.projectId, workspaceId: route.workspaceId };
@@ -4702,6 +4986,10 @@ function workspaceRouteIdentity(route: Pick<AppRoute, "machineId" | "projectId" 
 
 function machineScopedKey(machineId: string, value: string): string {
   return JSON.stringify([machineId, value]);
+}
+
+function appTabSessionUiKey(tabId: string, machineId: string, sessionId: string): string {
+  return tabId === "" ? machineSessionKey(machineId, sessionId) : `tab:${tabId}:${machineSessionKey(machineId, sessionId)}`;
 }
 
 function workspaceDeletionScopeKey(state: Pick<AppState, "selectedMachine" | "selectedProject">): string | undefined {
@@ -4721,7 +5009,7 @@ function navigationRouteValue(route: ParsedAppRoute, scope: NavigationScope): st
     case "machine": return route.machineId ?? "local";
     case "project": return route.projectId;
     case "workspace": return route.workspaceId;
-    case "session": return route.sessionId;
+    case "session": return route.sessionId ?? (route.sessionSpecified === true ? "" : undefined);
     case "tool": return route.tool;
     case "view": return route.view;
     default: return undefined;

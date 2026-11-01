@@ -113,6 +113,7 @@ export function registerSessionProxyRoutes(
     bridgeSockets(socket, daemon.connectWebSocket("/events"));
   });
 
+  app.all(`${prefix}/tabs`, (request, reply) => proxy(request, reply));
   app.post(`${prefix}/projects`, (request, reply) => proxy(request, reply));
   app.delete(`${prefix}/projects/:projectId`, (request, reply) => proxy(request, reply));
 

@@ -1,5 +1,5 @@
 import { realtimeEvents, sessionEvents } from "./api";
-import { parseRealtimeStreamEvent, parseServerNoticeEvent, parseSessionDialogClosedEvent, parseSessionDialogOpenedEvent, parseSessionNotificationInboxEvent, parseSessionStartupProgressEvent, parseSessionStreamEvent, parseSessionUnreadEvent } from "./api/parsers";
+import { parseAppTabsUpdatedEvent, parseRealtimeStreamEvent, parseServerNoticeEvent, parseSessionDialogClosedEvent, parseSessionDialogOpenedEvent, parseSessionNotificationInboxEvent, parseSessionStartupProgressEvent, parseSessionStreamEvent, parseSessionUnreadEvent } from "./api/parsers";
 import type { RealtimeEvent, ServerNoticeEvent, SessionRef, SessionUiEvent } from "../../shared/apiTypes";
 
 export type { GlobalSessionEvent, RealtimeEvent, SessionUiEvent } from "../../shared/apiTypes";
@@ -118,13 +118,14 @@ export class SessionSocket {
 export class RealtimeSocket {
   private socket: WebSocket | undefined;
   private onEvent: ((event: BrowserRealtimeEvent) => void) | undefined;
-  private onOpen: (() => void) | undefined;
+  private onOpen: ((reconnected: boolean) => void) | undefined;
   private reconnectTimer?: number;
   private reconnectDelay = 500;
   private shouldReconnect = false;
+  private hasOpened = false;
   private machineId = "local";
 
-  connect(onEvent: (event: BrowserRealtimeEvent) => void, onOpen?: () => void, machineId = "local"): void {
+  connect(onEvent: (event: BrowserRealtimeEvent) => void, onOpen?: (reconnected: boolean) => void, machineId = "local"): void {
     this.close();
     this.machineId = machineId;
     this.onEvent = onEvent;
@@ -149,6 +150,7 @@ export class RealtimeSocket {
     this.socket = undefined;
     this.onEvent = undefined;
     this.onOpen = undefined;
+    this.hasOpened = false;
     this.machineId = "local";
   }
 
@@ -159,7 +161,9 @@ export class RealtimeSocket {
     socket.onopen = () => {
       if (this.socket !== socket) return;
       this.reconnectDelay = 500;
-      this.onOpen?.();
+      const reconnected = this.hasOpened;
+      this.hasOpened = true;
+      this.onOpen?.(reconnected);
     };
     socket.onmessage = (message) => void this.handleMessage(message.data, socket);
     socket.onerror = () => { socket.close(); };
@@ -201,6 +205,7 @@ export function parseRealtimeSocketEvent(event: unknown): BrowserRealtimeEvent |
   if (type === "sessions.unread") return safelyParseValidatedEvent(() => parseSessionUnreadEvent(event));
   if (type === "notices.updated") return safelyParseValidatedEvent((): ServerNoticeEvent => parseServerNoticeEvent(event));
   if (type === "session.startup") return safelyParseValidatedEvent(() => parseSessionStartupProgressEvent(event));
+  if (type === "tabs.updated") return safelyParseValidatedEvent(() => parseAppTabsUpdatedEvent(event));
   return safelyParseValidatedEvent(() => parseRealtimeStreamEvent(event));
 }
 

@@ -43,6 +43,7 @@ export interface NavigationDestinationOptions {
 export interface RouteTarget {
   workspaceId?: string | undefined;
   sessionId?: string | undefined;
+  sessionSpecified?: boolean | undefined;
   updateUrl?: boolean | undefined;
   navigation?: NavigationFreshness | undefined;
 }

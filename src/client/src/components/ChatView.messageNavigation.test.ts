@@ -138,6 +138,31 @@ describe("ChatView message navigation", () => {
     expect(view.messages.find((line) => line.mediaToolCallIds !== undefined)?.mediaToolCallIds).toEqual(["media-call"]);
   });
 
+  it("clears navigator selection across same-session tabs without remounting CAS audio", async () => {
+    const view = await mount([
+      { entryId: "media", role: "assistant", parts: [{ type: "media", ref: `sha256:${"a".repeat(64)}`, name: "clip.mp3", kind: "audio", mimeType: "audio/mpeg", size: 5 }] },
+      { entryId: "latest", role: "user", parts: [{ type: "text", text: "Latest" }] },
+    ]);
+    view.scrollKey = "tab-one";
+    await view.updateComplete;
+    const media = required(view.renderRoot.querySelector<ChatMedia>("pi-web-chat-media"));
+    await media.updateComplete;
+    const audio = required(media.renderRoot.querySelector("audio"));
+    const target = required(messageNavigationEntries(view.messages)[0]);
+    view.navigateToMessage(target);
+    await view.updateComplete;
+    expect(view.currentNavigableMessage()?.entryId).toBe("media");
+    expect(view.renderRoot.querySelector(".navigation-highlight")).not.toBeNull();
+
+    view.scrollKey = "tab-two";
+    await view.updateComplete;
+
+    expect(view.currentNavigableMessage()?.entryId).toBe("latest");
+    expect(view.renderRoot.querySelector(".navigation-highlight")).toBeNull();
+    expect(view.renderRoot.querySelector("pi-web-chat-media")).toBe(media);
+    expect(media.renderRoot.querySelector("audio")).toBe(audio);
+  });
+
   it("does not jump to a different branch reusing the same display offset", async () => {
     const view = await mount([{ entryId: "old", role: "user", parts: [{ type: "text", text: "Old" }] }]);
     const target = required(messageNavigationEntries(view.messages)[0]);
