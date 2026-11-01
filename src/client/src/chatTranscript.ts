@@ -52,6 +52,24 @@ export function seedStreamingPartial(messages: ChatLine[], partial: unknown): Ch
 }
 
 export function applyTranscriptEvent(messages: ChatLine[], event: SessionUiEvent): ChatLine[] | undefined {
+  if (event.type === "message.identity") {
+    return messages.map((line) => {
+      if (event.streamId !== undefined) {
+        return line.streamId !== event.streamId || (line.entryId !== undefined && line.entryId !== event.entryId)
+          ? line : { ...line, entryId: event.entryId };
+      }
+      const toolCallId = event.toolCallId;
+      const execution = line.role === "tool" && line.parts.some((part) => part.type === "toolExecution" && part.toolCallId === toolCallId);
+      if (execution) {
+        return line.toolResultEntryId !== undefined && line.toolResultEntryId !== event.entryId
+          ? line : { ...line, toolResultEntryId: event.entryId };
+      }
+      const result = line.mediaToolCallIds?.includes(toolCallId) === true
+        || (line.role === "tool" && line.parts.some((part) => part.type === "toolResultBoundary" && part.toolCallId === toolCallId));
+      return !result || (line.entryId !== undefined && line.entryId !== event.entryId)
+        ? line : { ...line, entryId: event.entryId };
+    });
+  }
   if (event.type === "message.append") return appendNewMessage(messages, event.message);
   if (event.type === "assistant.start") return seedStreamingPartial(messages, event.message);
   if (event.type === "assistant.delta" || event.type === "assistant.thinking.delta") {
@@ -339,7 +357,8 @@ function updateToolExecution(
 }
 
 function reconcileToolResultPresentation(line: ChatLine, presentation: ToolResultPresentation): ChatLine {
-  const next = { ...line, parts: [...line.parts.filter((part) => part.type !== "image" && part.type !== "media"), ...presentation.images] };
+  const next = { ...line, parts: [...line.parts.filter((part) => part.type !== "image" && part.type !== "media"), ...presentation.images],
+    ...(presentation.entryId === undefined ? {} : { toolResultEntryId: presentation.entryId }) };
   return presentation.meta === undefined ? next : { ...next, meta: presentation.meta };
 }
 

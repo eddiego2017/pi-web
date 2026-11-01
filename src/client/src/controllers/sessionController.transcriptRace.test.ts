@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { initialAppState } from "../appState";
 import { NetworkRequestError } from "../api/http";
 import { ChatTranscriptStore } from "../chatTranscriptStore";
+import { normalizeMessages } from "../chatMessages";
 import type { RawMessagePage } from "../chatHistoryCache";
 import type { PendingExtensionDialog, SessionTranscriptSnapshot } from "../api";
 import type { SessionUiEvent } from "../sessionSocket";
@@ -239,6 +240,53 @@ describe("SessionController snapshot reconciliation", () => {
       runPendingAnimationFrames();
       expect(h.transcriptSnapshot).toHaveBeenCalledTimes(2);
       expect(h.state().messages).toEqual(twoTurns);
+    } finally {
+      h.controller.dispose();
+    }
+  });
+
+  it.each(["before", "after"] as const)("reconciles CAS handoffs with a running-tool snapshot captured %s commitment", async (phase) => {
+    const h = harness();
+    const media = [{ ref: `sha256:${"a".repeat(64)}`, name: "clip.mp3", kind: "audio", mimeType: "audio/mpeg", size: 5 }];
+    const call = { role: "assistant", entryId: "media-call-entry", content: [{ type: "toolCall", id: "media-call", name: "pi_web_send_media", arguments: {} }] };
+    const result = { role: "toolResult", toolCallId: "media-call", toolName: "pi_web_send_media", content: [], details: { media }, isError: false };
+    const reply = { role: "assistant", streamId: "reply-stream", content: "Finished" };
+    const toolStart = { type: "tool.start" as const, toolCallId: "media-call", toolName: "pi_web_send_media", summary: "" };
+    const page = { start: 0, total: phase === "before" ? 1 : 2, messages: phase === "before"
+      ? [call] : [call, { ...result, entryId: "media-result-entry" }] };
+    try {
+      await h.controller.selectSession(oldSession, { updateUrl: false });
+      const response = deferred<SessionTranscriptSnapshot>();
+      h.nextSnapshot(response.promise);
+      h.socket.reconnect();
+      const refresh = h.controller.refreshSelectedSession();
+      h.socket.emit({ ...toolStart, seq: 11 });
+      h.socket.emit({ type: "tool.update", toolCallId: "media-call", toolName: "pi_web_send_media", text: "Working", seq: 12 });
+      h.socket.emit({ type: "tool.end", toolCallId: "media-call", toolName: "pi_web_send_media", text: "", content: [], details: { media }, isError: false, seq: 13 });
+      h.socket.emit({ type: "message.end", message: result, seq: 14 });
+      h.socket.emit({ type: "message.identity", toolCallId: "media-call", entryId: "media-result-entry", seq: 15 });
+      h.socket.emit({ type: "assistant.start", message: { ...reply, content: [] }, seq: 16 });
+      h.socket.emit({ type: "assistant.delta", streamId: "reply-stream", text: "Finished", seq: 17 });
+      h.socket.emit({ type: "message.end", message: reply, seq: 18 });
+      h.socket.emit({ type: "message.identity", streamId: "reply-stream", entryId: "reply-entry", seq: 19 });
+      response.resolve(snapshot({ page, status: streamingStatus, seq: phase === "before" ? 12 : 15, partial: null,
+        tools: phase === "before" ? [toolStart, { type: "tool.update", toolCallId: "media-call", toolName: "pi_web_send_media", text: "Working" }] : [],
+      }));
+      await refresh;
+      runPendingAnimationFrames();
+      expect(h.state().messages).toEqual(normalizeMessages([call, { ...result, entryId: "media-result-entry" }, { ...reply, entryId: "reply-entry" }]));
+      expect(h.state().messages.find((line) => line.mediaToolCallIds !== undefined)).toMatchObject({ entryId: "media-result-entry", mediaToolCallIds: ["media-call"] });
+      expect(h.state().messages.find((line) => line.role === "tool")).toMatchObject({ entryId: "media-call-entry", toolResultEntryId: "media-result-entry" });
+      expect([...h.cache.values()]).toEqual([page]);
+      expect(h.messages).not.toHaveBeenCalled();
+      expect(h.streamSnapshot).not.toHaveBeenCalled();
+      if (phase === "after") {
+        const messages = h.state().messages;
+        // A delayed pre-handoff frame must not erase the snapshot's result ID.
+        h.socket.emit({ type: "message.end", message: result, seq: 14 });
+        runPendingAnimationFrames();
+        expect(h.state().messages).toBe(messages);
+      }
     } finally {
       h.controller.dispose();
     }

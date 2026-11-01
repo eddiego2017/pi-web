@@ -10,9 +10,9 @@ const origin = "http://127.0.0.1:8517";
 const blobPrefix = "/nested/pi-web/api/machines/remote%20%2F%3F%23%25%20%E6%B8%AC%E8%A9%A6/media/blobs/";
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAoAAAABgCAIAAAACdFTfAAABlElEQVR4nO3VQQ0AIBDAsFOFPuQgExfsQZMK2G+z9gEAHpu8AAA+ZMAAEDBgAAgYMAAEDBgAAgYMAAEDBoCAAQNAwIABIGDAABAwYAAIGDAABAwYAAIGDAABAwaAgAEDQMCAASBgwAAQMGAACBgwAAQMGAACBgwAAQMGgIABA0DAgAEgYMAAEDBgAAgYMAAEDBgAAgYMAAEDBoCAAQNAwIABIGDAABAwYAAIGDAABAwYAAIGDAABAwaAgAEDQMCAASBgwAAQMGAACBgwAAQMGAACBgwAAQMGgIABA0DAgAEgYMAAEDBgAAgYMAAEDBgAAgYMAAEDBoCAAQNAwIABIGDAABAwYAAIGDAABAwYAAIGDAABAwaAgAEDQMCAASBgwAAQMGAACBgwAAQMGAACBgwAAQMGgIABA0DAgAEgYMAAEDBgAAgYMAAEDBgAAgYMAAEDBoCAAQNAwIABIGDAABAwYAAIGDAABAwYAAIGDAABAwaAgAEDQMCAASBgwAAQMGAACBgwAAQMGAACBgwAAQMGgMAFffQzOUkg/MYAAAAASUVORK5CYII=", "base64");
 
-function silentWave(): Buffer {
+function silentWave(seconds = 4): Buffer {
   const sampleRate = 8_000;
-  const sampleBytes = sampleRate * 4 * 2;
+  const sampleBytes = sampleRate * seconds * 2;
   const bytes = Buffer.alloc(44 + sampleBytes);
   bytes.write("RIFF", 0);
   bytes.writeUInt32LE(bytes.length - 8, 4);
@@ -68,7 +68,8 @@ const test = base.extend<{ mediaRequests: string[] }>({
       if (url.origin === origin && url.pathname.startsWith(blobPrefix) && url.search === "" && [imageHash, audioHash, missingImageHash, missingAudioHash].includes(hash)) {
         requests.push(request.url());
         if (hash === imageHash) await route.fulfill({ contentType: "image/png", body: png });
-        else if (hash === audioHash) await serveWave(route, wave);
+        // Only the retention scenario needs a longer clip; existing decode/seek tests keep four seconds.
+        else if (hash === audioHash) await serveWave(route, new URL(page.url()).searchParams.has("retention") ? silentWave(60) : wave);
         else await route.fulfill({ status: 404, contentType: "application/json", body: '{"error":"Fixture blob not found"}' });
         return;
       }
@@ -198,6 +199,126 @@ test("CAS ChatMedia playback resolves, advances and seeks without sharing player
   await second.evaluate((element: HTMLAudioElement) => { element.pause(); });
   expect(await first.evaluate((element: HTMLAudioElement) => ({ paused: element.paused, time: element.currentTime })))
     .toEqual({ paused: true, time: pausedTime });
+});
+
+test("native CAS audio playback survives identity handoff, navigation, same-session tab retirement, prepend and neighbor completion", async ({ page, mediaRequests }) => {
+  await page.goto("index.html?retention");
+  await expect(page.locator("body")).toHaveAttribute("data-ready", "true");
+  const chat = page.locator("chat-view");
+  const player = chat.locator("audio");
+  const article = chat.locator("article:has(pi-web-chat-media)");
+  await expect(player).toHaveCount(1);
+  await expect(player).toHaveAttribute("aria-label", firstAudioName);
+  await expect(player).toHaveAttribute("src", `${origin}${blobPrefix}${audioHash}`);
+  await expect.poll(() => player.evaluate((element: HTMLAudioElement) => element.duration)).toBe(60);
+  expect(await article.getAttribute("data-scroll-anchor-id")).toBeNull();
+  const initial = await page.evaluate(() => window.chatMediaRetention.state());
+  expect(initial.messages.find((line) => line.mediaToolCallIds !== undefined)?.entryId).toBeUndefined();
+  expect(initial.current?.streamId).toBe("retention-neighbor");
+
+  const play = page.getByRole("button", { name: "Play recording 1", exact: true });
+  await play.click();
+  await expect(play).toHaveAttribute("data-play-result", "resolved");
+  await expect.poll(() => player.evaluate((element: HTMLAudioElement) => !element.paused && element.currentTime > 0.1)).toBe(true);
+  const retained = await player.evaluateHandle((element: HTMLAudioElement) => {
+    const root = element.getRootNode();
+    if (!(root instanceof ShadowRoot)) throw new Error("Missing ChatMedia shadow root");
+    const article = root.host.closest("article");
+    if (article === null) throw new Error("Missing media article");
+    // Detect interruption even if a later render restores playback before the next assertion.
+    const interruptions: string[] = [];
+    for (const event of ["pause", "ended", "emptied", "loadstart", "abort", "seeking", "error"]) {
+      element.addEventListener(event, () => { interruptions.push(event); });
+    }
+    return { audio: element, root, article, interruptions };
+  });
+  let previousTime = await retained.evaluate(({ audio }) => audio.currentTime);
+  const expectPlaybackRetained = async (step: string): Promise<void> => {
+    const state = await player.evaluate((element: HTMLAudioElement, original) => ({
+      sameAudio: element === original.audio,
+      sameMedia: element.getRootNode() === original.root,
+      sameArticle: original.root.host.closest("article") === original.article,
+      connected: original.audio.isConnected && original.article.isConnected,
+      controls: element.controls,
+      paused: element.paused,
+      ended: element.ended,
+      muted: element.muted,
+      rate: element.playbackRate,
+      source: element.src,
+      currentSource: element.currentSrc,
+      currentTime: element.currentTime,
+      error: element.error?.code ?? null,
+      interruptions: [...original.interruptions],
+    }), retained);
+    expect(state, step).toMatchObject({
+      sameAudio: true, sameMedia: true, sameArticle: true, connected: true, controls: true,
+      paused: false, ended: false, muted: false, rate: 1, error: null, interruptions: [],
+      source: `${origin}${blobPrefix}${audioHash}`, currentSource: `${origin}${blobPrefix}${audioHash}`,
+    });
+    expect(state.currentTime, `${step}: playback must not rewind`).toBeGreaterThanOrEqual(previousTime);
+    await expect.poll(() => retained.evaluate(({ audio, interruptions }, time) => ({
+      advancing: audio.currentTime > time, paused: audio.paused, ended: audio.ended, interruptions: [...interruptions],
+    }), state.currentTime), { message: `${step}: native playback keeps advancing without interruption` })
+      .toEqual({ advancing: true, paused: false, ended: false, interruptions: [] });
+    previousTime = await retained.evaluate(({ audio }) => audio.currentTime);
+  };
+
+  try {
+    await expectPlaybackRetained("before identity handoff");
+    await page.evaluate(() => window.chatMediaRetention.handoffResult());
+    await expectPlaybackRetained("public tool-result message.identity");
+    const handedOff = await page.evaluate(() => window.chatMediaRetention.state());
+    expect(handedOff.messages.find((line) => line.role === "tool")).toMatchObject({ entryId: "retention-call", toolResultEntryId: "cas-first" });
+    expect(handedOff.messages.find((line) => line.mediaToolCallIds !== undefined)).toMatchObject({ entryId: "cas-first", mediaToolCallIds: ["call-cas-first"] });
+    expect(handedOff.capturedTarget?.entryId).toBe("cas-first");
+    await expect(article).toHaveAttribute("data-scroll-anchor-id", 'm:["cas-first","assistant","message"]');
+
+    await page.evaluate(() => window.chatMediaRetention.navigateToMedia());
+    await expectPlaybackRetained("ChatView navigation");
+    const selected = await page.evaluate(() => window.chatMediaRetention.state().current);
+    expect(selected?.entryId).toBe("cas-first");
+    await expect(article).toHaveAttribute("data-message-navigation-key", selected?.key ?? "missing-selection");
+    await expect(article).toHaveClass(/navigation-highlight/u);
+
+    await page.evaluate(() => window.chatMediaRetention.retireTab());
+    await expectPlaybackRetained("same-session scrollKey retirement");
+    const retired = await page.evaluate(() => window.chatMediaRetention.state());
+    expect(retired.sessionId).toBe(initial.sessionId);
+    expect(retired.scrollKey).not.toBe(initial.scrollKey);
+    expect(retired.current?.streamId).toBe("retention-neighbor");
+    await expect(chat.locator(".navigation-highlight")).toHaveCount(0);
+
+    await page.evaluate(() => window.chatMediaRetention.navigateToMedia());
+    await expectPlaybackRetained("reselection in the same-session tab");
+    expect(await page.evaluate(() => window.chatMediaRetention.state().current?.entryId)).toBe("cas-first");
+    await page.evaluate(() => window.chatMediaRetention.prependHistory());
+    await expectPlaybackRetained("history prepend");
+    const prepended = await page.evaluate(() => window.chatMediaRetention.state());
+    expect(prepended.messageStart).toBeLessThan(initial.messageStart);
+    expect(prepended.messages[0]?.entryId).toBe("retention-earlier");
+    expect(prepended.current?.entryId).toBe("cas-first");
+    await page.evaluate(() => window.chatMediaRetention.navigateToMedia());
+    await expectPlaybackRetained("captured navigator target after prepend");
+    const navigated = await page.evaluate(() => window.chatMediaRetention.state());
+    expect(navigated.current?.entryId).toBe("cas-first");
+    expect(navigated.current?.key).toBe(handedOff.capturedTarget?.key);
+    expect(navigated.current?.index).toBeGreaterThan(handedOff.capturedTarget?.index ?? Number.POSITIVE_INFINITY);
+
+    await page.evaluate(() => window.chatMediaRetention.completeNeighbor());
+    await expectPlaybackRetained("neighbor message.end");
+    const completed = await page.evaluate(() => window.chatMediaRetention.state());
+    expect(completed.messages.find((line) => line.streamId === "retention-neighbor")?.parts).toEqual([{ type: "text", text: "Finished" }]);
+    expect(completed.current?.entryId).toBe("cas-first");
+    await page.evaluate(() => window.chatMediaRetention.handoffNeighbor());
+    await expectPlaybackRetained("neighbor message.identity");
+    const finalized = await page.evaluate(() => window.chatMediaRetention.state());
+    expect(finalized.messages.find((line) => line.streamId === "retention-neighbor")?.entryId).toBe("retention-reply");
+    expect(finalized.current?.entryId).toBe("cas-first");
+    await expect(player).toHaveCount(1);
+    expect(new Set(mediaRequests)).toEqual(new Set([`${origin}${blobPrefix}${audioHash}`]));
+  } finally {
+    await retained.dispose();
+  }
 });
 
 test("missing CAS blobs fail natively without removing healthy entries or playback", async ({ page, mediaRequests }) => {

@@ -69,7 +69,9 @@ describe("ChatView message navigation", () => {
     const target = required(messageNavigationEntries(view.messages)[0]);
     expect(view.renderRoot.querySelector("[data-scroll-anchor-id]")).toBeNull();
     const oldArticle = view.renderRoot.querySelector("article.msg");
-    view.messages = applyTranscriptEvent(view.messages, { type: "message.end", message: { role: "assistant", streamId: "media-stream", entryId: "media-entry", content: [{ type: "image", mimeType: "image/png", data: "abc" }] } }) ?? view.messages;
+    view.messages = applyTranscriptEvent(view.messages, { type: "message.end", message: { role: "assistant", streamId: "media-stream", content: [{ type: "image", mimeType: "image/png", data: "abc" }] } }) ?? view.messages;
+    await view.updateComplete;
+    view.messages = applyTranscriptEvent(view.messages, { type: "message.identity", streamId: "media-stream", entryId: "media-entry" }) ?? view.messages;
     await view.updateComplete;
     const article = required(view.renderRoot.querySelector<HTMLElement>("article.msg"));
     expect(article).toBe(oldArticle);
@@ -89,7 +91,19 @@ describe("ChatView message navigation", () => {
     const view = await mount([partial, later]);
     const target = required(messageNavigationEntries(view.messages)[0]);
     view.navigateToMessage(target);
+    view.messages = applyTranscriptEvent(view.messages, { type: "message.end", message: { role: "assistant", streamId: "selected-stream", content: "Saved reply" } }) ?? view.messages;
+    await view.updateComplete;
+    expect(view.currentNavigableMessage()?.streamId).toBe("selected-stream");
+    view.messages = applyTranscriptEvent(view.messages, { type: "message.identity", streamId: "selected-stream", entryId: "saved" }) ?? view.messages;
+    await view.updateComplete;
+    expect(view.currentNavigableMessage()?.entryId).toBe("saved");
+    // A later snapshot need not retain the provisional identity once selection
+    // has acquired its authoritative entry; a captured dialog target still can.
     view.messages = [...normalizeMessages([{ role: "assistant", streamId: "selected-stream", entryId: "saved", content: "Saved reply" }]), later];
+    await view.updateComplete;
+    view.navigateToMessage(target);
+    expect(view.currentNavigableMessage()?.entryId).toBe("saved");
+    view.messages = [...normalizeMessages([{ role: "assistant", entryId: "saved", content: "Saved reply" }]), later];
     await view.updateComplete;
     expect(view.currentNavigableMessage()?.entryId).toBe("saved");
     const highlighted = required(view.renderRoot.querySelector<HTMLElement>(".navigation-highlight"));
@@ -99,23 +113,29 @@ describe("ChatView message navigation", () => {
     expect(formatted.renderRoot.textContent).toContain("Saved reply");
   });
 
-  it("retains the CAS audio element while navigating, prepending history and finalizing a neighboring stream", async () => {
+  it("retains CAS audio across result identity handoff, navigation, prepend and neighboring stream completion", async () => {
     const raw = [
       { entryId: "media-call-entry", role: "assistant", content: [{ type: "toolCall", id: "media-call", name: "pi_web_send_media", arguments: { paths: ["clip.mp3"] } }] },
-      { entryId: "media-entry", role: "toolResult", toolCallId: "media-call", toolName: "pi_web_send_media", content: [], details: { media: [
+      { role: "toolResult", toolCallId: "media-call", toolName: "pi_web_send_media", content: [], details: { media: [
         { ref: `sha256:${"a".repeat(64)}`, name: "clip.mp3", kind: "audio", mimeType: "audio/mpeg", size: 5 },
       ] } },
     ];
     const messages: ChatLine[] = [...normalizeMessages(raw), { role: "assistant", streamId: "live", parts: [{ type: "text", text: "Working" }] }];
     const view = await mount(messages);
-    const target = required(messageNavigationEntries(messages).find((entry) => entry.entryId === "media-entry"));
-    const article = required(Array.from(view.renderRoot.querySelectorAll<HTMLElement>("article[data-message-navigation-key]"))
-      .find((element) => element.dataset["messageNavigationKey"] === target.key));
-    const media = required(article.querySelector<ChatMedia>("pi-web-chat-media"));
+    const media = required(view.renderRoot.querySelector<ChatMedia>("pi-web-chat-media"));
+    const article = required(media.closest("article"));
     await media.updateComplete;
     const audio = required(media.renderRoot.querySelector("audio"));
     const source = audio.src;
-    view.messages = [{ entryId: "earlier", role: "user", parts: [{ type: "text", text: "Earlier" }] }, ...messages];
+    view.messages = applyTranscriptEvent(view.messages, { type: "message.identity", toolCallId: "media-call", entryId: "media-entry" }) ?? view.messages;
+    await view.updateComplete;
+    await media.updateComplete;
+    expect(media.renderRoot.querySelector("audio")).toBe(audio);
+    expect(article.isConnected).toBe(true);
+    const target = required(messageNavigationEntries(view.messages).find((entry) => entry.entryId === "media-entry"));
+    expect(article.dataset["messageNavigationKey"]).toBe(target.key);
+    expect(view.messages.find((line) => line.role === "tool")).toMatchObject({ entryId: "media-call-entry", toolResultEntryId: "media-entry" });
+    view.messages = [{ entryId: "earlier", role: "user", parts: [{ type: "text", text: "Earlier" }] }, ...view.messages];
     await view.updateComplete;
     const chat = required(view.renderRoot.querySelector<HTMLElement>(".chat"));
     Object.defineProperty(chat, "clientHeight", { value: 400 });
@@ -124,8 +144,10 @@ describe("ChatView message navigation", () => {
     view.navigateToMessage(target);
     await view.updateComplete;
     view.messages = applyTranscriptEvent(view.messages, {
-      type: "message.end", message: { role: "assistant", streamId: "live", entryId: "reply", content: "Finished" },
+      type: "message.end", message: { role: "assistant", streamId: "live", content: "Finished" },
     }) ?? view.messages;
+    await view.updateComplete;
+    view.messages = applyTranscriptEvent(view.messages, { type: "message.identity", streamId: "live", entryId: "reply" }) ?? view.messages;
     await view.updateComplete;
     await media.updateComplete;
     expect(article.isConnected).toBe(true);
@@ -161,6 +183,17 @@ describe("ChatView message navigation", () => {
     expect(view.renderRoot.querySelector(".navigation-highlight")).toBeNull();
     expect(view.renderRoot.querySelector("pi-web-chat-media")).toBe(media);
     expect(media.renderRoot.querySelector("audio")).toBe(audio);
+  });
+
+  it("resolves a selected stream directly from a reconnect snapshot when its handoff event was missed", async () => {
+    const partial: ChatLine = { role: "assistant", streamId: "reconnect-stream", parts: [{ type: "text", text: "Selected" }] };
+    const later: ChatLine = { role: "user", entryId: "later", parts: [{ type: "text", text: "Later" }] };
+    const view = await mount([partial, later]);
+    const target = required(messageNavigationEntries(view.messages)[0]);
+    view.navigateToMessage(target);
+    view.messages = [...normalizeMessages([{ role: "assistant", entryId: "saved", streamId: "reconnect-stream", content: "Saved reply" }]), later];
+    await view.updateComplete;
+    expect(view.currentNavigableMessage()?.entryId).toBe("saved");
   });
 
   it("does not jump to a different branch reusing the same display offset", async () => {

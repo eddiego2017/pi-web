@@ -120,6 +120,7 @@ import { createSendSessionMessageToolDefinition, type SendSessionMessageInvocati
 import { createSubsessionCompletionDelivery, type SubsessionCompletionDeliveryDeps } from "./subsessionCompletionDelivery.js";
 import { completionReceiptIds, persistedSubsessionCompletions, renderSubsessionCompletions, SUBSESSION_COMPLETION_ENTRY_TYPE, SUBSESSION_NOTIFICATION_CUSTOM_TYPE, SUBSESSION_RECEIPT_ENTRY_TYPE, SubsessionCompletionInbox, type SubsessionCompletion } from "./subsessionCompletionInbox.js";
 import { annotateAssistantThinkingLevel, historyMessagesFromEntries } from "./transcriptMessages.js";
+import { TranscriptIdentity } from "./transcriptIdentity.js";
 import { planSessionCleanup, summarizeSessionCleanupExecution, type NormalizedSessionCleanupRequest, type SessionCleanupPlan } from "./sessionCleanup.js";
 import type { SpawnTargetDecision, SpawnTargetResolver } from "./spawnTargetResolver.js";
 import {
@@ -421,6 +422,7 @@ export interface PiSessionManager {
   getEntries?(): readonly unknown[];
   getTree?(): readonly ProjectableSessionTreeNode[];
   getLeafId(): string | null;
+  getLeafEntry?(): unknown;
   branch(branchFromId: string): void;
   resetLeaf(): void;
   getHeader?(): { parentSession?: string; timestamp?: string } | null | undefined;
@@ -1259,6 +1261,7 @@ export class PiSessionService implements SessionRouteService {
   private readonly pendingPromptEchoes = new WeakMap<PiAgentSession, { userIndex: number; message: ReturnType<typeof userMessage> }[]>();
   private readonly publishedAssistantPartials = new WeakMap<PiAgentSession, unknown>();
   private readonly assistantStreamIds = new WeakMap<PiAgentSession, string>();
+  private readonly transcriptIdentities = new WeakMap<PiAgentSession, TranscriptIdentity>();
   /** Settings-wide queue preventing enabled-model read/modify/write races across sessions. */
   private modelScopeMutationQueue: Promise<void> = Promise.resolve();
   /** Global and workspace-owned enabled-model states; live session scopes project one entry lazily. */
@@ -2773,7 +2776,7 @@ export class PiSessionService implements SessionRouteService {
   }
 
   private browserTranscriptMessage(session: PiAgentSession, message: unknown): unknown {
-    return projectTranscriptMarkdown(message, session.extensionRunner.getMarkdownTransformers(), (error, transformerIndex) => {
+    return projectTranscriptMarkdown(this.transcriptIdentities.get(session)?.project(message) ?? message, session.extensionRunner.getMarkdownTransformers(), (error, transformerIndex) => {
       this.logger.info({ err: error, sessionId: session.sessionId, transformerIndex }, "Transcript Markdown transformer failed");
     });
   }
@@ -2788,6 +2791,7 @@ export class PiSessionService implements SessionRouteService {
     const branch = diskBranch === undefined || this.hasActiveWork(session) || this.events.currentSeq(session.sessionId) !== seqBeforeRead
       ? session.sessionManager.getBranch()
       : diskBranch;
+    this.publishTranscriptIdentities(session, branch);
     const messages = historyMessagesFromEntries(branch);
     const userCount = messages.filter((message) => isRecord(message) && message["role"] === "user").length;
     const echoes = (this.pendingPromptEchoes.get(session) ?? []).filter((echo) => echo.userIndex >= userCount);
@@ -2804,7 +2808,9 @@ export class PiSessionService implements SessionRouteService {
 
   async messages(ref: PiSessionRef, page?: { before?: number; limit?: number }): Promise<ClientMessagePage> {
     const session = await this.getOrOpen(ref);
-    const result = pageMessagesAtSafeBoundary(historyMessagesFromEntries(await this.readableSessionBranch(ref, session)), page);
+    const branch = await this.readableSessionBranch(ref, session);
+    this.publishTranscriptIdentities(session, branch);
+    const result = pageMessagesAtSafeBoundary(historyMessagesFromEntries(branch), page);
     return { ...result, messages: result.messages.map((message) => this.browserTranscriptMessage(session, message)) };
   }
 
@@ -4882,6 +4888,12 @@ export class PiSessionService implements SessionRouteService {
     return this.sessionEvents.connect(active.runtime.session, lifetime);
   }
 
+  private publishTranscriptIdentities(session: PiAgentSession, branch: readonly unknown[]): void {
+    for (const event of this.transcriptIdentities.get(session)?.commit(branch) ?? []) {
+      this.events.publish(session.sessionId, event);
+    }
+  }
+
   private bindRuntime(active: ActiveSession<PiSessionRuntime>, session: PiAgentSession = active.runtime.session): void {
     active.unsubscribe();
     for (const [sessionId, candidate] of this.active.entries()) {
@@ -4893,8 +4905,16 @@ export class PiSessionService implements SessionRouteService {
     }
     this.restoreSubsessionReceipts(session);
     this.reconcileRuntimeMessageCount(session);
+    const identities = new TranscriptIdentity();
+    this.transcriptIdentities.set(session, identities);
+    let bound = true;
     const unsubscribe = session.subscribe((event) => {
       const eventType = getString(event, "type");
+      // Fallback for SDK boundary hooks that append metadata after a message.
+      if (identities.hasPending && (eventType === "turn_end" || eventType === "agent_settled")) {
+        this.publishTranscriptIdentities(session, session.sessionManager.getBranch());
+      }
+      if (eventType === "entry_appended") this.publishTranscriptIdentities(session, [getProperty(event, "entry")]);
       const message = getProperty(event, "message");
       const inbox = this.subsessionInbox(session.sessionId, session.sessionFile);
       if (eventType === "agent_start") {
@@ -4928,6 +4948,14 @@ export class PiSessionService implements SessionRouteService {
         this.assistantStreamIds.set(session, randomUUID());
       }
       const streamId = this.assistantStreamIds.get(session);
+      if (eventType === "message_end") {
+        identities.track(message, streamId);
+        // Public listeners run before the SDK's synchronous append. This also
+        // hands off the final message when no subsequent SDK event is emitted.
+        if (identities.hasPending) queueMicrotask(() => {
+          if (bound) this.publishTranscriptIdentities(session, [session.sessionManager.getLeafEntry?.()]);
+        });
+      }
       if ((eventType === "message_start" || eventType === "message_update") && getString(message, "role") === "assistant") {
         // SDK state advances before async extension hooks finish. Capture only
         // published messages, detaching even blocks left intact by projection.
@@ -4960,10 +4988,12 @@ export class PiSessionService implements SessionRouteService {
       this.updateSubsessionTracking(session, eventType === "agent_start", eventType === "agent_settled");
     });
     active.unsubscribe = () => {
+      bound = false;
       this.sessionEvents.close(session);
       unsubscribe();
       this.publishedAssistantPartials.delete(session);
       this.assistantStreamIds.delete(session);
+      this.transcriptIdentities.delete(session);
     };
     this.active.set(session.sessionId, active);
   }

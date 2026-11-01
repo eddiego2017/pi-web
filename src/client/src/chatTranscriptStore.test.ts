@@ -89,6 +89,21 @@ describe("ChatTranscriptStore", () => {
     expect(store.cachedView("s1")).toEqual(history);
   });
 
+  it("applies identity handoffs only to the visible projection without rewriting cached raw history", () => {
+    const cache = new MemoryChatHistoryCache();
+    const store = new ChatTranscriptStore(cache);
+    const raw = page(0, 1, [{ entryId: "prompt", role: "user", content: "Run it" }]);
+    const history = store.mergeHistory("s1", raw);
+    let messages = store.seedStreamingSnapshot(history.messages, {
+      seq: 5, partial: { role: "assistant", streamId: "stream", content: "Reply" }, tools: [],
+    });
+    messages = store.applyLiveEvent(messages, { type: "message.end", message: { role: "assistant", streamId: "stream", content: "Reply" } }) ?? messages;
+    messages = store.applyLiveEvent(messages, { type: "message.identity", streamId: "stream", entryId: "saved" }) ?? messages;
+    expect(messages.at(-1)).toMatchObject({ entryId: "saved", streamId: "stream" });
+    expect(cache.read("s1")).toEqual(raw);
+    expect(store.cachedView("s1")).toEqual(history);
+  });
+
   it("seeds running tools already committed in history without regressing a finished result", () => {
     const store = new ChatTranscriptStore(new MemoryChatHistoryCache());
     const history = store.mergeHistory("s1", page(0, 2, [

@@ -137,6 +137,62 @@ describe("assistant stream identity", () => {
   });
 });
 
+describe("post-persistence message identity", () => {
+  it("assigns only the named stream and never overwrites a different durable entry", () => {
+    const messages = normalizeMessages([
+      { role: "assistant", streamId: "selected", content: "Same" },
+      { role: "assistant", streamId: "other", content: "Same" },
+      { role: "assistant", streamId: "selected", entryId: "other-branch", content: "Same" },
+    ]);
+    const event = { type: "message.identity" as const, streamId: "selected", entryId: "saved" };
+    const next = applyTranscriptEvent(messages, event) ?? [];
+    expect(next.map((line) => line.entryId)).toEqual(["saved", undefined, "other-branch"]);
+    expect(applyTranscriptEvent(next, event)).toEqual(next);
+    expect(messages[0]?.entryId).toBeUndefined();
+  });
+
+  it("hands a committed CAS bubble and its execution to the result entry without merging equal media or overwriting another branch", () => {
+    const media = [{ ref: `sha256:${"a".repeat(64)}`, name: "clip.mp3", kind: "audio", mimeType: "audio/mpeg", size: 5 }];
+    const call = { role: "assistant", entryId: "call-entry", content: [{ type: "toolCall", id: "media-call", name: "pi_web_send_media", arguments: {} }] };
+    const result = { role: "toolResult", toolCallId: "media-call", toolName: "pi_web_send_media", content: [], details: { media }, isError: false };
+    let live = applyTranscriptEvent(normalizeMessages([call]), {
+      type: "tool.end", toolCallId: "media-call", toolName: "pi_web_send_media", text: "", content: [], details: { media }, isError: false,
+    }) ?? [];
+    expect(live.some((line) => line.mediaToolCallIds !== undefined)).toBe(false);
+    live = applyTranscriptEvent(live, { type: "message.end", message: result }) ?? live;
+    const event = { type: "message.identity" as const, toolCallId: "media-call", entryId: "result-entry" };
+    const identified = applyTranscriptEvent(live, event) ?? [];
+    const saved = normalizeMessages([call, { ...result, entryId: "result-entry" }]);
+    expect(identified).toEqual(saved);
+    expect(identified.find((line) => line.role === "tool")).toMatchObject({ entryId: "call-entry", toolResultEntryId: "result-entry" });
+    expect(identified.find((line) => line.mediaToolCallIds !== undefined)).toMatchObject({ entryId: "result-entry", mediaToolCallIds: ["media-call"] });
+    expect(live.find((line) => line.mediaToolCallIds !== undefined)?.entryId).toBeUndefined();
+    expect(applyTranscriptEvent(identified, event)).toEqual(identified);
+
+    const otherBranch = normalizeMessages([{ ...call, entryId: "other-call-entry" }, { ...result, entryId: "other-result-entry" }]);
+    const equalMedia = normalizeMessages([{ ...result, toolCallId: "different-call" }]);
+    expect(applyTranscriptEvent([...otherBranch, ...equalMedia, ...live], event)).toEqual([...otherBranch, ...equalMedia, ...saved]);
+  });
+
+  it("gives live and saved tool-image slices the result entry, not the coalesced call entry", () => {
+    const image = { type: "image" as const, mimeType: "image/png", data: "QUJD" };
+    const call = { role: "assistant", entryId: "call-entry", content: [{ type: "toolCall", id: "capture", name: "capture", arguments: {} }] };
+    const result = { role: "toolResult", entryId: "result-entry", toolCallId: "capture", toolName: "capture", content: [image], isError: false };
+    const initial = normalizeMessages([call]);
+    const live = applyTranscriptEvent(initial, { type: "message.end", message: { ...result, entryId: undefined } }) ?? [];
+    const identified = applyTranscriptEvent(live, { type: "message.identity", toolCallId: "capture", entryId: "result-entry" }) ?? [];
+    const final = applyTranscriptEvent(initial, { type: "message.end", message: result }) ?? [];
+    const saved = normalizeMessages([call, result]);
+    const imageSlices = (lines: ChatLine[]) => groupChatMessages(lines).flatMap((group) => group.kind === "tool-image" ? [group.message] : []);
+    expect(imageSlices(identified)).toEqual(imageSlices(saved));
+    expect(imageSlices(final)).toEqual(imageSlices(saved));
+    expect(imageSlices(identified)[0]?.entryId).toBe("result-entry");
+    expect(saved[0]?.entryId).toBe("call-entry");
+    expect(final[0]?.entryId).toBe("call-entry");
+    expect(identified[0]?.entryId).toBe("call-entry");
+  });
+});
+
 describe("applyTranscriptEvent", () => {
   it("streams thinking and text into one assistant message", () => {
     let messages: ChatLine[] = [];

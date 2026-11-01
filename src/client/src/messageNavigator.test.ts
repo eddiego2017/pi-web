@@ -79,8 +79,9 @@ describe("message navigation entries", () => {
   it("retains live media-only stream identity until the durable entry arrives", () => {
     const partial = { role: "assistant" as const, streamId: "live-image", parts: [{ type: "image" as const, mimeType: "image/png", data: "abc" }] };
     const first = messageNavigationEntries([partial])[0];
-    const ended = applyTranscriptEvent([partial], { type: "message.end", message: { role: "assistant", entryId: "committed-image", streamId: "live-image", content: [{ type: "image", mimeType: "image/png", data: "abc" }] } });
-    const final = messageNavigationEntries(ended ?? [])[0];
+    const ended = applyTranscriptEvent([partial], { type: "message.end", message: { role: "assistant", streamId: "live-image", content: [{ type: "image", mimeType: "image/png", data: "abc" }] } });
+    const committed = applyTranscriptEvent(ended ?? [], { type: "message.identity", streamId: "live-image", entryId: "committed-image" });
+    const final = messageNavigationEntries(committed ?? [])[0];
     expect(first?.streamId).toBe("live-image");
     expect(final).toMatchObject({ streamId: "live-image", entryId: "committed-image", projection: 0 });
     expect(final?.key).not.toBe(first?.key);
@@ -93,6 +94,22 @@ describe("message navigation entries", () => {
     const otherBranch = messageNavigationEntries([{ role: "assistant", streamId: "stream", entryId: "other", parts: [{ type: "text", text: "Other" }] }]);
     expect(resolveMessageNavigationEntry(otherBranch, committed[0])).toBeUndefined();
     expect(resolveMessageNavigationEntry([], provisional)).toBeUndefined();
+  });
+
+  it("hands off every readable projection without using text or display offsets", () => {
+    const raw = { role: "assistant", streamId: "projected-stream", content: [
+      { type: "text", text: "Same" }, { type: "toolCall", id: "call", name: "read", arguments: {} }, { type: "text", text: "Same" },
+    ] };
+    const partial = normalizeMessages([raw]);
+    const targets = messageNavigationEntries(partial, 30);
+    const committed = applyTranscriptEvent(partial, { type: "message.identity", streamId: "projected-stream", entryId: "saved" }) ?? [];
+    const entries = messageNavigationEntries(committed, 30);
+    expect(targets.map((target) => resolveMessageNavigationEntry(entries, target)?.projection)).toEqual([0, 1]);
+    expect(entries.map((entry) => entry.entryId)).toEqual(["saved", "saved"]);
+    const snapshot = messageNavigationEntries(normalizeMessages([
+      { entryId: "earlier", role: "user", content: "Same" }, { ...raw, entryId: "saved" }, { entryId: "later", role: "assistant", content: "Same" },
+    ]));
+    expect(targets.map((target) => resolveMessageNavigationEntry(snapshot, target)?.key)).toEqual(entries.map((entry) => entry.key));
   });
 
   it("does not confuse replaced branch entries at the same display position", () => {
