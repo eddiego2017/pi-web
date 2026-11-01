@@ -158,6 +158,59 @@ export interface PiWebAgentConfig {
   dir?: string;
 }
 
+export interface PiWebMediaConfig {
+  /** Deprecated compatibility input; local CAS is always used when omitted. */
+  store?: "local";
+  /** Operational per-image limit; defaults to 10 MiB. */
+  maxImageBytes?: number;
+  /** Operational per-audio limit; defaults to 50 MiB. */
+  maxAudioBytes?: number;
+  /** Days an observed orphan must remain unreferenced before explicit sweep; defaults to 30. */
+  orphanGraceDays?: number;
+}
+
+export interface MediaStorageCount {
+  count: number;
+  bytes: number;
+}
+
+export interface MediaStorageError {
+  kind: "discovery" | "session" | "inventory" | "lifecycle";
+  path?: string;
+  message: string;
+}
+
+export interface MediaStorageDiagnostics {
+  complete: boolean;
+  usage: MediaStorageCount;
+  referenced: MediaStorageCount;
+  orphan: MediaStorageCount;
+  reclaimable: MediaStorageCount;
+  invalid: MediaStorageCount;
+  unmarkedOrphanCount: number;
+  referenceOccurrences: number;
+  referencedDigestCount: number;
+  sessionFilesScanned: number;
+  sessionFilesFailed: number;
+  errors: MediaStorageError[];
+  errorCount: number;
+  errorsTruncated: boolean;
+  sweepEligible: boolean;
+}
+
+export interface MediaStorageGcResult {
+  executed: boolean;
+  diagnostics: MediaStorageDiagnostics;
+  markersCreated: number;
+  markersPreserved: number;
+  markersRemoved: number;
+  deleted: MediaStorageCount;
+  skippedCount: number;
+  errors: MediaStorageError[];
+  errorCount: number;
+  errorsTruncated: boolean;
+}
+
 /**
  * A deprecated agent-configuration input detected on one machine, as reported
  * over the runtime/status pipeline. Values from the legacy PI_WEB_AGENT_* env
@@ -204,6 +257,8 @@ export interface PiWebConfigValues {
   pathAccess?: PiWebPathAccessConfig;
   /** Workspace-relative defaults for manual file uploads. */
   uploads?: PiWebUploadsConfig;
+  /** Durable local image/audio storage used by PI WEB session runtimes. */
+  media?: PiWebMediaConfig;
   /** Workspace-relative defaults for prompt attachments saved into the workspace. */
   attachments?: PiWebAttachmentsConfig;
   /** Maximum accepted HTTP request body size in bytes (uploads/attachments). */

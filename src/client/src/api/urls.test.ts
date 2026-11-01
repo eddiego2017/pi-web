@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { messagePath, sessionMediaPath, sessionMediaUrl, workspaceFilePreviewPath, workspaceFilePreviewUrl } from "./urls";
+import type { AppUrlContext } from "../appUrl";
+import { mediaBlobUrl, messagePath, sessionMediaPath, sessionMediaUrl, workspaceFilePreviewPath, workspaceFilePreviewUrl } from "./urls";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -52,5 +53,21 @@ describe("workspace file preview URLs", () => {
     });
 
     expect(url).toBe("https://pi.example.test/nested/pi-web/api/machines/remote%20%2F%3F/projects/project%20%2F%3F/workspaces/workspace%20%2F%3F/file/preview?path=docs%2Freport+%231.html&download=1");
+  });
+});
+
+const nestedContext: AppUrlContext = {
+  viteBaseUrl: "./",
+  documentBaseUrl: "https://pi.example.test/test/ai/",
+};
+
+describe("mediaBlobUrl", () => {
+  it("resolves and encodes a machine-scoped reference within a nested deployment", () => {
+    expect(mediaBlobUrl(`sha256:${"a".repeat(64)}`, "remote a", nestedContext))
+      .toBe(`https://pi.example.test/test/ai/api/machines/remote%20a/media/blobs/${"a".repeat(64)}`);
+  });
+
+  it("rejects invalid local media references", () => {
+    expect(mediaBlobUrl("not-a-local-ref", "remote a", nestedContext)).toBeUndefined();
   });
 });

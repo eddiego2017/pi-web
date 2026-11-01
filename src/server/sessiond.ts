@@ -20,7 +20,7 @@ import { registerAuthRoutes } from "./sessions/authRoutes.js";
 import { registerMcpAuthRoutes } from "./sessions/mcpAuthRoutes.js";
 import { ModelCatalogRefresher } from "./sessions/modelCatalogRefresher.js";
 import { PiSessionService } from "./sessions/piSessionService.js";
-import { createPiSessionManagerGateway } from "./sessions/piSessionManagerGateway.js";
+import { createPiSessionManagerGateway, SessionDirResolver } from "./sessions/piSessionManagerGateway.js";
 import { registerSessionRoutes } from "./sessions/sessionRoutes.js";
 import { SessionNotificationStore } from "./sessions/sessionNotificationStore.js";
 import { SessionArchiveStore, defaultSessionArchiveFilePath } from "./sessions/sessionArchiveStore.js";
@@ -93,6 +93,10 @@ import { registerPairedPluginBackendRoutes } from "./sessiond/pluginBackendRoute
 import { registerWorkspaceRemovalRoutes } from "./sessiond/workspaceRemovalRoutes.js";
 import { createWorkspaceProviderRuntimeSnapshot } from "./workspaces/workspaceCatalog.js";
 import { WorkspaceRemovalService } from "./workspaces/workspaceRemovalService.js";
+import { createConfiguredMediaStore } from "./media/configuredMediaStore.js";
+import { createMediaReferenceExtension } from "./media/mediaReferenceExtension.js";
+import { DEFAULT_ORPHAN_GRACE_DAYS, MILLISECONDS_PER_DAY, MediaStorageDiagnosticsService } from "./media/mediaStorageDiagnostics.js";
+import { registerMediaStorageRoutes } from "./media/mediaStorageRoutes.js";
 
 const daemonEnvironment: NodeJS.ProcessEnv = Object.freeze({ ...process.env });
 const daemonLaunchCwd = process.cwd();
@@ -262,6 +266,7 @@ async function createSessionDaemonRuntime() {
       },
     });
     await unreadStore.load();
+    const mediaStore = createConfiguredMediaStore(config, daemonEnvironment);
     // Activity and status are mutually dependent by design: the record notifies
     // the projection, the projection reads the record. The notification runs
     // long after both are constructed.
@@ -325,6 +330,22 @@ async function createSessionDaemonRuntime() {
     });
     projectLifecycleForFailedConstruction = projectLifecycle;
     const projectWorkspaceDeps = { projects, workspaces: workspaceProviders };
+    const sessionManagerOptions = {
+      agentDir: activeAgentProfile.dir,
+      env: daemonEnvironment,
+    };
+    const sessionDirResolver = new SessionDirResolver(sessionManagerOptions);
+    const mediaStorage = new MediaStorageDiagnosticsService({
+      dataDir: piWebDataDir(daemonEnvironment),
+      mediaStore,
+      sessionDirResolver,
+      projects,
+      workspaces: workspaceProviders,
+      archiveDir: sessionArchiveDirectory(daemonEnvironment, config),
+      orphanGraceMs: (config.media?.orphanGraceDays ?? DEFAULT_ORPHAN_GRACE_DAYS) * MILLISECONDS_PER_DAY,
+      ...(config.media?.maxImageBytes === undefined ? {} : { maxImageBytes: config.media.maxImageBytes }),
+      ...(config.media?.maxAudioBytes === undefined ? {} : { maxAudioBytes: config.media.maxAudioBytes }),
+    });
     const messageTargets = new ProjectScopedSpawnTargetResolver(projectWorkspaceDeps);
     const spawnTargets = config.spawnSessions ? messageTargets : undefined;
     // A plugin may open a session during activation. Install discovery before
@@ -369,6 +390,8 @@ async function createSessionDaemonRuntime() {
         }),
       ],
       extensionDialogsTimeoutMs: config.extensionDialogsTimeoutMs,
+      mediaStore,
+      extensionFactories: [createMediaReferenceExtension({ mediaStore })],
       notificationStore,
       unreadStore,
       onUnreadChanged: (hasNewCompletion) => {
@@ -376,10 +399,7 @@ async function createSessionDaemonRuntime() {
         if (hasNewCompletion) projectLifecycle.scheduleCleanup();
       },
       catalogRefreshStatus: catalogRefresher,
-      sessionManager: createPiSessionManagerGateway({
-        agentDir: activeAgentProfile.dir,
-        env: daemonEnvironment,
-      }),
+      sessionManager: createPiSessionManagerGateway(sessionManagerOptions, sessionDirResolver),
     }));
     sessionsForFailedConstruction = sessions;
     auth.subscribe((change) => { sessions.applyAuthChange(change); });
@@ -462,7 +482,7 @@ async function createSessionDaemonRuntime() {
       await stateOwnership.release();
     };
     projectLifecycle.scheduleCleanup(); // One delayed pass for existing persisted unread, if any.
-    return { eventHub, machineStatus, statusAttribution, workspaceChanges, projectLifecycle, auth, sessions, pins, serverNotices, unreadStore, activeAgentProfile, runtimeComponent, catalogRefresher, serverPlugins, projects, workspaceProviders, pluginBackends, workspaceProviderRuntime, workspaceRemovals, shutdown };
+    return { eventHub, machineStatus, statusAttribution, workspaceChanges, projectLifecycle, auth, sessions, pins, serverNotices, unreadStore, mediaStorage, activeAgentProfile, runtimeComponent, catalogRefresher, serverPlugins, projects, workspaceProviders, pluginBackends, workspaceProviderRuntime, workspaceRemovals, shutdown };
   } catch (error) {
     await projectLifecycleForFailedConstruction?.closeAll();
     try {
@@ -479,7 +499,7 @@ async function createSessionDaemonRuntime() {
   }
 }
 
-function registerSessionDaemonRoutes({ eventHub, machineStatus, statusAttribution, workspaceChanges, projectLifecycle, auth, sessions, pins, serverNotices, runtimeComponent, projects, workspaceProviders, pluginBackends, workspaceProviderRuntime, workspaceRemovals, serverPlugins }: SessionDaemonRuntime): void {
+function registerSessionDaemonRoutes({ eventHub, machineStatus, statusAttribution, workspaceChanges, projectLifecycle, auth, sessions, pins, serverNotices, mediaStorage, runtimeComponent, projects, workspaceProviders, pluginBackends, workspaceProviderRuntime, workspaceRemovals, serverPlugins }: SessionDaemonRuntime): void {
   registerProjectMutationRoutes(app, projectLifecycle);
   registerPluginCatalogRoutes(app, { projects, workspaces: workspaceProviders, sessions, pins });
   registerPluginSessionLifecycleRoutes(app, {
@@ -492,6 +512,7 @@ function registerSessionDaemonRoutes({ eventHub, machineStatus, statusAttributio
   registerAuthRoutes(app, auth);
   registerMcpAuthRoutes(app, sessions);
   registerSessionRoutes(app, sessions, eventHub);
+  registerMediaStorageRoutes(app, mediaStorage);
   registerWorkspaceCatalogRoutes(app, {
     projects,
     workspaces: workspaceProviders,

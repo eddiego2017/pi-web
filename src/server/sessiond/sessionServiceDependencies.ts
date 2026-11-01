@@ -24,6 +24,10 @@ export interface SessionServiceDependencyInput {
   onUnreadChanged: NonNullable<PiSessionServiceDependencies["onUnreadChanged"]>;
   /** Read-only view of the background refresher; see the assembly below. */
   catalogRefreshStatus: NonNullable<PiSessionServiceDependencies["catalogRefreshStatus"]>;
+  /** Durable media store shared by PI WEB tools and runtime extensions. */
+  mediaStore?: PiSessionServiceDependencies["mediaStore"];
+  /** PI WEB-only inline extensions injected into every session runtime. */
+  extensionFactories?: PiSessionServiceDependencies["extensionFactories"];
   /** Live global config reader for request-time defaults (attachments and session naming). */
   config: NonNullable<PiSessionServiceDependencies["config"]>;
   /** Omitted when the operator has not enabled session spawning. */
@@ -76,6 +80,8 @@ export function sessionServiceDependencies(input: SessionServiceDependencyInput)
     // Read-only, so session startup can tell a waiting user that provider
     // model lists are refreshing at the same time.
     catalogRefreshStatus: input.catalogRefreshStatus,
+    ...(input.mediaStore === undefined ? {} : { mediaStore: input.mediaStore }),
+    ...(input.extensionFactories === undefined ? {} : { extensionFactories: input.extensionFactories }),
     config: input.config,
     sessionManager: input.sessionManager,
   };

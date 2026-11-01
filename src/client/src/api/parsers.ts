@@ -1553,6 +1553,7 @@ function parsePiWebConfigValues(value: unknown): PiWebConfigValues {
     ...optionalField("basePaths", optionalStringArray(record["basePaths"], "basePaths")),
     ...optionalField("pathAccess", optionalPathAccess(record["pathAccess"])),
     ...optionalField("uploads", optionalUploads(record["uploads"])),
+    ...optionalField("media", optionalMedia(record["media"])),
     ...optionalField("attachments", optionalAttachments(record["attachments"])),
     ...optionalField("maxUploadBytes", optionalNumber(record, "maxUploadBytes")),
     ...optionalField("agent", optionalAgent(record["agent"])),
@@ -1628,6 +1629,19 @@ function optionalUploads(value: unknown): PiWebConfigValues["uploads"] | undefin
   if (!isRecord(value) || Array.isArray(value)) throw new Error("Invalid PI WEB uploads field");
   return {
     ...optionalField("defaultFolder", optionalString(value, "defaultFolder")),
+  };
+}
+
+function optionalMedia(value: unknown): PiWebConfigValues["media"] | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || Array.isArray(value)) throw new Error("Invalid PI WEB media field");
+  const store = value["store"];
+  if ((store !== undefined && store !== "local") || value["gist"] !== undefined) throw new Error("Invalid PI WEB media field");
+  return {
+    ...(store === "local" ? { store } : {}),
+    ...optionalField("maxImageBytes", optionalPositiveInteger(value, "maxImageBytes")),
+    ...optionalField("maxAudioBytes", optionalPositiveInteger(value, "maxAudioBytes")),
+    ...optionalField("orphanGraceDays", optionalPositiveInteger(value, "orphanGraceDays")),
   };
 }
 
@@ -2219,6 +2233,12 @@ function optionalNumber(record: Record<string, unknown>, key: string): number | 
   const value = record[key];
   if (value === undefined) return undefined;
   if (typeof value !== "number") throw new Error(`Expected optional number field: ${key}`);
+  return value;
+}
+
+function optionalPositiveInteger(record: Record<string, unknown>, key: string): number | undefined {
+  const value = optionalNumber(record, key);
+  if (value !== undefined && (!Number.isInteger(value) || value < 1)) throw new Error(`Invalid PI WEB ${key} field`);
   return value;
 }
 

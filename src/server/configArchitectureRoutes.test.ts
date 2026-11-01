@@ -30,6 +30,32 @@ function start(env: NodeJS.ProcessEnv = {}): void {
 }
 
 describe("layered config updates", () => {
+  it("replaces atomic media policy, resets to defaults, and preserves enforced hidden choices", async () => {
+    const deployed = { maxImageBytes: 100, orphanGraceDays: 45 };
+    writeFileSync(defaults, JSON.stringify({ media: deployed }));
+    writeFileSync(writable, JSON.stringify({ media: { maxAudioBytes: 200 } }));
+    start({ PI_WEB_MEDIA: '{"orphanGraceDays":60}' });
+    const url = "/api/machines/local/config";
+    const read = await app.inject({ method: "GET", url });
+    expect(read.json<PiWebConfigResponse>()).toMatchObject({
+      config: { media: { maxAudioBytes: 200 } }, effectiveConfig: { media: { orphanGraceDays: 60 } },
+      enforcedSettings: { "/media": "PI_WEB_MEDIA" },
+    });
+    expect(read.json<PiWebConfigResponse>().effectiveConfig.media).toEqual({ orphanGraceDays: 60 });
+    const rejected = await app.inject({ method: "PATCH", url, payload: { unset: ["/media"] } });
+    expect(rejected.statusCode).toBe(400);
+    const unrelated = await app.inject({ method: "PATCH", url, payload: { set: { environmentFacts: false } } });
+    expect(unrelated.statusCode).toBe(200);
+    expect(JSON.parse(readFileSync(writable, "utf8"))).toMatchObject({ media: { maxAudioBytes: 200 } });
+    await app.close();
+    start();
+    const reset = await app.inject({ method: "PATCH", url, payload: { unset: ["/media"] } });
+    expect(reset.statusCode).toBe(200);
+    expect(reset.json<PiWebConfigResponse>().effectiveConfig.media).toEqual(deployed);
+    expect(JSON.parse(readFileSync(writable, "utf8"))).not.toHaveProperty("media");
+    expect(JSON.parse(readFileSync(defaults, "utf8"))).toEqual({ media: deployed });
+  });
+
   it("resets sessionMessages to deployment defaults without persisting effective values", async () => {
     writeFileSync(defaults, JSON.stringify({ sessionMessages: false }));
     writeFileSync(writable, JSON.stringify({ spawnSessions: false, subsessions: false }));

@@ -13,7 +13,7 @@ import { NAVIGATION_PREFERENCE_ROUTES } from "./navigationPreferences.js";
 export { PLUGIN_BACKEND_FEDERATION_TIMEOUT_MS } from "./pluginBackendProtocol.js";
 export { WORKSPACE_REMOVAL_FEDERATION_TIMEOUT_MS } from "./workspaceRemovalProtocol.js";
 
-export type FederatedHttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+export type FederatedHttpMethod = "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 export const PI_PACKAGE_MUTATION_PROXY_TIMEOUT_MS = 5 * 60_000;
 export const SESSION_TREE_NAVIGATION_PROXY_TIMEOUT_MS = 5 * 60_000;
@@ -128,6 +128,11 @@ export const FEDERATED_HTTP_ROUTES = [
     propagateCancellation: true,
   },
   { method: "GET", path: "/projects/:projectId/workspaces/:workspaceId/files" },
+  { method: "HEAD", path: "/media/blobs/:sha256" },
+  { method: "GET", path: "/media/blobs/:sha256" },
+  { method: "GET", path: "/media/storage" },
+  { method: "POST", path: "/media/gc/preview" },
+  { method: "POST", path: "/media/gc/sweep" },
   // Path-driven existing-decision lookup for the add-project dialog; the
   // server resolves the path before reading through ProjectTrustStore.
   { method: "GET", path: "/projects/trust" },

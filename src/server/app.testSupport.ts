@@ -19,6 +19,7 @@ import type { PiPackageService } from "./piPackageService.js";
 import type { SessionProxyDaemon } from "./sessiond/sessionProxyRoutes.js";
 import type { ActiveAgentProfileDescriptor, PiPackageInfo, PiWebConfigResponse, PiWebConfigValues, WorkspaceListing, WorkspaceProviderAuthorityResolution } from "../shared/apiTypes.js";
 import type { SessionDaemonAgentProfileResult } from "../sessiond/sessionDaemonClient.js";
+import { MediaNotFoundError } from "./media/localCasMediaStore.js";
 
 interface AppTestContext {
   readonly app: FastifyInstance;
@@ -120,6 +121,7 @@ export function registerAppTestHooks(): void {
       }),
       sessionDaemon,
       agentProfileProvider: { getActiveAgentProfile: () => Promise.resolve(agentProfileResult) },
+      mediaStore: { resolveMedia: () => Promise.reject(new MediaNotFoundError()) },
       config: fakeConfigService(),
       piPackages: fakePiPackageService(),
       piWebPlugins: {
@@ -290,6 +292,7 @@ export function fullPiWebConfig(): PiWebConfigValues {
     plugins: { info: { enabled: true, settings: { note: "remote" } } },
     pathAccess: { allowedPaths: ["/srv/repos"] },
     uploads: { defaultFolder: "uploads" },
+    media: { maxImageBytes: 9_000_000, maxAudioBytes: 45_000_000, orphanGraceDays: 30 },
     maxUploadBytes: 1024,
     spawnSessions: false,
     subsessions: false,
@@ -302,6 +305,7 @@ export function selectedMachinePiWebConfig(): PiWebConfigValues {
     plugins: { info: { enabled: true, settings: { note: "remote" } } },
     pathAccess: { allowedPaths: ["/srv/repos"] },
     uploads: { defaultFolder: "uploads" },
+    media: { maxImageBytes: 9_000_000, maxAudioBytes: 45_000_000, orphanGraceDays: 30 },
     maxUploadBytes: 1024,
     spawnSessions: false,
     subsessions: false,

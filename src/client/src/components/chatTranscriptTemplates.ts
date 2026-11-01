@@ -1,4 +1,5 @@
 import { html, nothing } from "lit";
+import "./ChatMedia";
 import { localizedArgumentSummary, localizedChatText } from "../localizedChatPresentation";
 import { chatTranscriptMessages as messages } from "../chatTranscriptMessages";
 import { live } from "lit/directives/live.js";
@@ -254,6 +255,9 @@ export function renderPart(context: TranscriptRenderContext, part: ChatPart, mes
         .draftSessionId=${context.askDraftSessionId}
       ></ask-user-card>
     `;
+    if (part.type === "media") return html`<pi-web-chat-media class="part" .item=${part} .machineId=${context.machineId}
+      .workspaceContext=${context.workspaceContext} .loadingDisabled=${part.kind === "image" && !context.behaviors.loadImages}
+    ></pi-web-chat-media>`;
     if (part.type === "image") {
       return html`<pi-web-transcript-image class="part chat-image" .imagePart=${part} .loadingDisabled=${!context.behaviors.loadImages}
         .session=${context.session} .machineId=${context.machineId}

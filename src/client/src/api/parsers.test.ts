@@ -90,6 +90,14 @@ describe("API parsers", () => {
     expect(() => parsePiWebConfigResponse({ ...response, config: { installationName: 42 } })).toThrow("installationName");
   });
 
+  it("round-trips media config and rejects invalid lifecycle limits", () => {
+    const media = { maxImageBytes: 123, maxAudioBytes: 456, orphanGraceDays: 30 };
+    const response = { path: "config.json", exists: true, config: { media }, effectiveConfig: { media },
+      envOverrides: { host: false, port: false, allowedHosts: false, spawnSessions: false, subsessions: false, sessionMessages: false, askUser: false } };
+    expect(parsePiWebConfigResponse(response)).toMatchObject({ config: { media }, effectiveConfig: { media } });
+    expect(() => parsePiWebConfigResponse({ ...response, config: { media: { orphanGraceDays: 0 } } })).toThrow("orphanGraceDays");
+  });
+
   it("parses PI WEB config responses", () => {
     expect(parsePiWebConfigResponse({
       path: "/tmp/config.json",

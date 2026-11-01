@@ -124,6 +124,21 @@ describe("sessiond session service dependency assembly", () => {
     expect(sessionServiceDependencies(daemonCollaborators({ askUserEnabled: false })).askUserEnabled).toBe(false);
   });
 
+  it("retains durable storage and host media extensions alongside upstream collaborators", () => {
+    const mediaStore: NonNullable<PiSessionServiceDependencies["mediaStore"]> = {
+      putImage: () => Promise.reject(new Error("not used")),
+      fetchImage: () => Promise.reject(new Error("not used")),
+      putMedia: () => Promise.reject(new Error("not used")),
+      fetchMedia: () => Promise.reject(new Error("not used")),
+    };
+    const extensionFactories: NonNullable<PiSessionServiceDependencies["extensionFactories"]> = [{ name: "test-media", factory: () => undefined }];
+    const deps = sessionServiceDependencies(daemonCollaborators({ mediaStore, extensionFactories }));
+    expect(deps.mediaStore).toBe(mediaStore);
+    expect(deps.extensionFactories).toBe(extensionFactories);
+    expect(deps.config).toBeDefined();
+    expect(deps.sessionEvents).toBeDefined();
+  });
+
   it("passes the live config reader through to the session service", () => {
     const config = { read: () => Promise.reject(new Error("not used")) };
 

@@ -97,6 +97,9 @@ export function registerSessionProxyRoutes(
 
   app.get(`${prefix}/sessiond/health`, (_request, reply) => proxy({ method: "GET", url: `${prefix}/health` }, reply));
   app.get(`${prefix}/sessiond/runtime`, (_request, reply) => proxy({ method: "GET", url: `${prefix}/runtime` }, reply));
+  app.get(`${prefix}/media/storage`, (_request, reply) => proxy({ method: "GET", url: `${prefix}/media/storage` }, reply));
+  app.post(`${prefix}/media/gc/preview`, (_request, reply) => proxy({ method: "POST", url: `${prefix}/media/gc/preview` }, reply));
+  app.post(`${prefix}/media/gc/sweep`, (_request, reply) => proxy({ method: "POST", url: `${prefix}/media/gc/sweep` }, reply));
 
   app.get<{ Params: { sessionId: string } }>(`${prefix}/sessions/:sessionId/events`, { websocket: true }, (socket, request) => {
     bridgeSockets(socket, daemon.connectWebSocket(stripPrefix(request.url, prefix)));

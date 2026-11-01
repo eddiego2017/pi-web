@@ -6,7 +6,7 @@ import { PAIRED_PLUGIN_BACKEND_CHANNEL_ROUTE_PATHS, PAIRED_PLUGIN_BACKEND_RESOUR
 import { configApi, filesApi, machineStatusApi, noticesApi, piPackagesApi, piWebApi, pluginsApi, projectsApi, sessionsApi, trustApi, workspacesApi } from "./clients";
 import { globalSessionEvents, realtimeEvents, sessionEvents } from "./sockets";
 import { requestPairedPluginBackend } from "./pluginBackends";
-import { sessionMediaUrl, workspaceFilePreviewUrl } from "./urls";
+import { mediaBlobUrl, sessionMediaUrl, workspaceFilePreviewUrl } from "./urls";
 import { createPluginSessionLifecycle } from "../plugins/sessionLifecycle";
 
 const machineId = "remote-a";
@@ -260,6 +260,8 @@ describe("federated route contract", () => {
       ...fetchMock.mock.calls.map((call) => fetchCallToRoute(call, machineId)),
       routeFromMachineUrl("GET", workspaceFilePreviewUrl("p 1", "w 1", "diagram.svg", { machineId, modifiedAt: "2026-05-25T00:00:00.000Z" }), machineId),
       routeFromMachineUrl("GET", sessionMediaUrl(session, "a".repeat(64), machineId), machineId),
+      routeFromMachineUrl("GET", mediaBlobUrl(`sha256:${"a".repeat(64)}`, machineId) ?? "", machineId),
+      routeFromMachineUrl("HEAD", mediaBlobUrl(`sha256:${"a".repeat(64)}`, machineId) ?? "", machineId),
     ]);
     const unmatched = observedRoutes.filter((route) => !matchesHttpRoute(route, FEDERATED_HTTP_ROUTES));
 

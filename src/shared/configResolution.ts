@@ -5,7 +5,7 @@ export const PI_WEB_CONFIG_DEFINITIONS = {
   installationName: "string", host: "string", port: "number", allowedHosts: "allowedHosts",
   shortcuts: "json", defaultTheme: "json", defaultLocalization: "json",
   defaultStreamingBehavior: "string", quietMode: "boolean", plugins: "json",
-  basePaths: "json", pathAccess: "json", uploads: "json", attachments: "json",
+  basePaths: "json", pathAccess: "json", uploads: "json", attachments: "json", media: "json",
   maxUploadBytes: "number", sessionNaming: "json", sessionArchive: "json",
   spawnSessions: "boolean", sessionMessages: "boolean", subsessions: "boolean", askUser: "boolean",
   environmentFacts: "boolean", extensionDialogsTimeoutMs: "number",

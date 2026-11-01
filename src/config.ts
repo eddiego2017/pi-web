@@ -371,6 +371,7 @@ export function parsePiWebConfig(value: Record<string, unknown>, path = "request
     ...(value["basePaths"] !== undefined ? { basePaths: parseBasePaths(value["basePaths"], path) } : {}),
     ...(value["pathAccess"] !== undefined ? { pathAccess: parsePathAccessConfig(value["pathAccess"], path) } : {}),
     ...(value["uploads"] !== undefined ? { uploads: parseUploadsConfig(value["uploads"], path) } : {}),
+    ...(value["media"] !== undefined ? { media: parseMediaConfig(value["media"], path) } : {}),
     ...(value["attachments"] !== undefined ? { attachments: parseAttachmentsConfig(value["attachments"], path) } : {}),
     ...(value["maxUploadBytes"] !== undefined ? { maxUploadBytes: parseMaxUploadBytes(value["maxUploadBytes"], "maxUploadBytes", path) } : {}),
     ...(value["sessionNaming"] !== undefined ? { sessionNaming: parseSessionNamingConfig(value["sessionNaming"], path) } : {}),
@@ -648,6 +649,23 @@ export function parseUploadsConfig(value: unknown, path: string): NonNullable<Pi
   const defaultFolder = value["defaultFolder"];
   return {
     ...(defaultFolder !== undefined ? { defaultFolder: parseWorkspaceRelativeFolder(defaultFolder, "uploads.defaultFolder", path) } : {}),
+  };
+}
+
+export function parseMediaConfig(value: unknown, path: string): NonNullable<PiWebConfigValues["media"]> {
+  if (!isRecord(value)) throw new Error(`PI WEB config media must be an object: ${path}`);
+  const store = value["store"];
+  if (store !== undefined && store !== "local") throw new Error(`PI WEB config media.store must be omitted or "local": ${path}`);
+  if (value["gist"] !== undefined) throw new Error(`PI WEB config media.gist is not supported: ${path}`);
+  requireKnownConfigKeys(value, ["store", "maxImageBytes", "maxAudioBytes", "orphanGraceDays"], "media", path);
+  const maxImageBytes = value["maxImageBytes"];
+  const maxAudioBytes = value["maxAudioBytes"];
+  const orphanGraceDays = value["orphanGraceDays"];
+  return {
+    ...(store === "local" ? { store } : {}),
+    ...(maxImageBytes === undefined ? {} : { maxImageBytes: parseMaxUploadBytes(maxImageBytes, "media.maxImageBytes", path) }),
+    ...(maxAudioBytes === undefined ? {} : { maxAudioBytes: parseMaxUploadBytes(maxAudioBytes, "media.maxAudioBytes", path) }),
+    ...(orphanGraceDays === undefined ? {} : { orphanGraceDays: parseMaxUploadBytes(orphanGraceDays, "media.orphanGraceDays", path) }),
   };
 }
 

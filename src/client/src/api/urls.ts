@@ -1,6 +1,6 @@
 import type { SessionRef } from "../../../shared/apiTypes";
 import { SESSION_MEDIA_MODE } from "../../../shared/sessionMedia";
-import { resolveAppUrl } from "../appUrl";
+import { resolveAppUrl, type AppUrlContext } from "../appUrl";
 
 type SessionLookup = SessionRef | string;
 
@@ -46,6 +46,13 @@ export function sessionMediaPath(session: SessionRef, mediaId: string, machineId
 /** Browser-ready URL for native image loading, always through the selected machine proxy. */
 export function sessionMediaUrl(session: SessionRef, mediaId: string, machineId = "local"): string {
   return resolveAppUrl(sessionMediaPath(session, mediaId, machineId));
+}
+
+export function mediaBlobUrl(ref: string, machineId = "local", context?: AppUrlContext): string | undefined {
+  const match = /^sha256:([a-f0-9]{64})$/u.exec(ref);
+  const sha256 = match?.[1];
+  if (sha256 === undefined) return undefined;
+  return resolveAppUrl(`api/machines/${encodeURIComponent(machineId)}/media/blobs/${sha256}`, context);
 }
 
 export function workspaceFileWriteUrl(projectId: string, workspaceId: string, path: string, options?: { createDirs?: boolean; overwrite?: boolean; machineId?: string }): string {

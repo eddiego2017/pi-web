@@ -1,6 +1,7 @@
 import type { ArgumentSummaryPresentation, ChatTextPresentation } from "./chatPresentation";
 import type { AskUserOutcome, AskUserRequest } from "../../shared/apiTypes";
 import type { ImageDimensions, SessionMediaReference } from "../../shared/sessionMedia";
+import type { ChatMediaItem } from "../../shared/chatMedia";
 
 export interface ToolPreview {
   diff?: string;
@@ -30,6 +31,7 @@ export type ChatImagePart =
 export type ChatPart =
   | { type: "text"; text: string; displayText?: string; presentation?: ChatTextPresentation }
   | ChatImagePart
+  | ({ type: "media" } & ChatMediaItem)
   | { type: "thinking"; text: string; displayText?: string }
   | { type: "skillInvocation"; name: string; location: string; content: string }
   | { type: "skillRead"; name: string; path: string; toolCallId?: string }
@@ -45,6 +47,8 @@ export type ChatPart =
 export interface ChatLine {
   /** Identity of one live assistant message, retained through finalization. */
   streamId?: string;
+  /** Media-only presentation lines are reconciled by their originating tool call. */
+  mediaToolCallIds?: string[];
   /** Durable session-tree entry; absent for optimistic or in-flight messages. */
   entryId?: string;
   role: "user" | "assistant" | "tool" | "system" | "bash" | "skill";

@@ -108,10 +108,12 @@ Use `PATCH /api/config` for explicit updates, or `PATCH /api/machines/<machineId
 
 ### When changes apply
 
+PI WEB persists supported session images and audio into a private machine-local content-addressed store. Session history stores SHA-256 references instead of image base64 or workspace paths; browser playback resolves those references through PI WEB. Blobs live under `$PI_WEB_DATA_DIR/media/blobs/sha256/` and are shared across sessions on that machine.
+
 Process restarts depend on the key:
 
 - `host` / `port`: restart the gateway web/API service or process.
-- `maxUploadBytes`: restart both the web/API process and the session daemon on that machine.
+- `maxUploadBytes` / `media`: restart both the web/API process and the session daemon on that machine.
 - `spawnSessions` / `subsessions` / `sessionMessages` / `askUser` / `extensionDialogsTimeoutMs` / `environmentFacts`: restart the session daemon on that machine.
 - `sessionArchive.directory`: restart the session daemon on that machine; changes only the destination for new archives.
 - `sessionNaming`: saved model, token budget, thinking level, and timeout apply to the next naming request without a restart. Existing names and in-progress naming requests are unchanged.
@@ -172,6 +174,11 @@ Turn it on in **Settings → General → Chat display → Quiet mode**. It is of
   "maxUploadBytes": 67108864,
   "sessionArchive": {
     "directory": "/srv/pi-web/archives"
+  },
+  "media": {
+    "maxImageBytes": 10485760,
+    "maxAudioBytes": 52428800,
+    "orphanGraceDays": 30
   },
   "spawnSessions": true,
   "subsessions": true,
@@ -458,6 +465,39 @@ Trust is resolved the way `pi` resolves it with no trust prompt to show:
 - Otherwise the agent's `defaultProjectTrust` setting decides: `always` loads the project resources, and `never` skips them. `ask` skips them too, because PI WEB has no browser trust prompt yet and a non-interactive `pi` also treats `ask` as untrusted.
 
 This mirrors the Pi CLI: with `defaultProjectTrust: "never"`, an opened workspace's `.pi/` extensions and packages are ignored rather than loaded silently.
+
+### Durable local session media
+
+PI WEB stores newly persisted session images and audio in a private machine-local content-addressed store. Local CAS is the only supported backend; omit the deprecated `media.store` key. Legacy `"store": "local"` remains accepted but has no selection effect. `"store": "gist"` and `media.gist` are rejected, and PI WEB does not upload session media to Gist.
+
+```json
+{
+  "media": {
+    "maxImageBytes": 10485760,
+    "maxAudioBytes": 52428800,
+    "orphanGraceDays": 30
+  }
+}
+```
+
+Blobs are written to `$PI_WEB_DATA_DIR/media/blobs/sha256/<prefix>/<hash>` with SHA-256 deduplication across sessions on the same machine. The transcript stores opaque `sha256:` references, not filesystem paths or public URLs. New `pi_web_send_media` image and audio results remain playable after the source workspace is removed. The machine-scoped blob endpoint supports `GET`, `HEAD`, and single byte ranges for audio seeking, including through Fleet federation.
+
+Built-in `read` remains Pi's unmodified tool. Its image result is intercepted through Pi's public extension hooks before persistence, stored locally, and replaced by a media reference. PI WEB hydrates that reference into provider-compatible image content only at the model-request boundary; audio is not injected into provider requests. Storage failures fail closed rather than falling back to image base64 or workspace-backed audio.
+
+The default limits are 10 MiB per image and 50 MiB per audio item. `maxImageBytes` and `maxAudioBytes` accept positive byte counts. `media` is one atomic machine setting: a supplied object replaces the lower-layer object rather than merging its fields. Set `PI_WEB_MEDIA` to a JSON object with the same schema to enforce it; resetting `/media` exposes the next config layer. It is not project-configurable. Local blobs are PI WEB-managed session data, so include `$PI_WEB_DATA_DIR` in backups.
+
+Older `pi-web-media:sha256:` image histories remain readable and hydrate at the same provider boundary. Existing inline images retain upstream session-scoped browser image references; PI WEB does not rewrite old JSONL files. Durable media bubbles preserve individual transcript entries rather than combining separate assistant messages. Workspace-path-only audio histories require the separate workspace-audio preview support; CAS audio does not depend on that route.
+
+The session daemon owns conservative storage diagnostics and garbage collection. It scans active and archived session records and refuses marking or sweeping whenever reference discovery is incomplete. Orphan grace starts when a complete preview first observes an unreferenced blob, not when the blob file was created. A later reference clears that marker, so a future orphan period starts a new grace window. `orphanGraceDays` is a positive integer and defaults to 30.
+
+The machine-local API separates each operation:
+
+- `GET /api/machines/local/media/storage` reports valid usage, referenced, orphan, reclaimable, and invalid counts without changing markers or blobs.
+- `POST /api/machines/local/media/gc/preview` reconciles orphan markers and returns a dry-run report without deleting blobs.
+- `POST /api/machines/local/media/gc/sweep` explicitly deletes only eligible, still-unreferenced sets after fresh under-lock revalidation.
+
+The same routes are available for registered machines by replacing `local` with the encoded machine id. There is no automatic destructive sweep. Review diagnostics and preview before deliberately calling sweep; routine deployment and smoke verification must not invoke it. Restart both the web/API and session daemon after changing media config, and restart the session daemon after installing a version that adds or changes these lifecycle routes.
+
 
 ### Session daemon tools
 

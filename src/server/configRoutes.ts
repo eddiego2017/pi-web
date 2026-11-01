@@ -17,6 +17,7 @@ export const SELECTED_MACHINE_CONFIG_KEYS = [
   "basePaths",
   "uploads",
   "attachments",
+  "media",
   "maxUploadBytes",
   "sessionNaming",
   "spawnSessions",

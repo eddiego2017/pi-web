@@ -1,11 +1,11 @@
 import { argumentSummaryPresentation } from "./chatPresentation";
-import { appendText, appendThinking, askUserQuestionFromToolDetails, askUserRecordFromToolDetails, normalizeMessage, normalizeMessages, previewFromDetails, summarizeArgs, textMessage, withMessageMeta } from "./chatMessages";
+import { appendText, appendThinking, askUserQuestionFromToolDetails, askUserRecordFromToolDetails, chatMediaLineFromToolResult, normalizeMessage, normalizeMessages, previewFromDetails, summarizeArgs, textMessage, withMessageMeta } from "./chatMessages";
 import type { ChatLine, ToolExecutionPart } from "./chatTypes";
 import { appendShellChunk, finalizeShellMessage, shellStartMessage } from "./shellMessages";
 import type { SessionStreamSnapshot } from "./api";
 import type { SessionUiEvent } from "./sessionSocket";
 
-type ToolResultImage = Extract<ChatLine["parts"][number], { type: "image" }>;
+type ToolResultImage = Extract<ChatLine["parts"][number], { type: "image" | "media" }>;
 
 interface ToolResultPresentation {
   images: ToolResultImage[];
@@ -87,7 +87,7 @@ export function applyTranscriptEvent(messages: ChatLine[], event: SessionUiEvent
 
 function appendAssistantStream(messages: ChatLine[], streamId: string | undefined, append: (lines: ChatLine[]) => ChatLine[]): ChatLine[] {
   // Older daemons do not send identities; retain their existing behavior.
-  if (streamId === undefined) return append(messages);
+  if (streamId === undefined) return messages.at(-1)?.mediaToolCallIds === undefined ? append(messages) : [...messages, ...append([])];
   let index = messages.length - 1;
   while (index >= 0 && !(messages[index]?.role === "assistant" && messages[index]?.streamId === streamId)) index--;
   const line = index < 0 ? { role: "assistant" as const, parts: [], streamId } : messages[index];
@@ -139,7 +139,8 @@ function applyFinalLine(messages: ChatLine[], displayEnded: ChatLine): ChatLine[
   if (askUserRecord !== undefined) return reconcileFinalAskUserRecord(messages, displayEnded);
   const last = messages.at(-1);
   if (last?.role !== displayEnded.role) return [...messages, displayEnded];
-  if (displayEnded.role === "assistant" || sameMessageText(last, displayEnded)) return [...messages.slice(0, -1), displayEnded];
+  if (displayEnded.role === "assistant" && last.mediaToolCallIds === undefined) return [...messages.slice(0, -1), displayEnded];
+  if (last.mediaToolCallIds === undefined && sameMessageText(last, displayEnded)) return [...messages.slice(0, -1), displayEnded];
   return [...messages, displayEnded];
 }
 
@@ -251,6 +252,21 @@ function finalizeToolExecution(messages: ChatLine[], result: ToolResultUpdate, c
   // tool.end is provisional: a message_end extension can still change the saved
   // result. Only ordinary committed messages may contribute conversation facts.
   if (!committed) return finalized;
+  const mediaLine = chatMediaLineFromToolResult(toolName, details, isError);
+  const mediaIndex = toolCallId === undefined ? -1 : finalized.findIndex((line) => line.mediaToolCallIds?.includes(toolCallId) === true);
+  if (mediaIndex >= 0) finalized = finalized.filter((_line, index) => index !== mediaIndex);
+  if (mediaLine !== undefined) {
+    const line = {
+      ...mediaLine,
+      ...(presentation.entryId === undefined ? {} : { entryId: presentation.entryId }),
+      ...(presentation.meta === undefined ? {} : { meta: presentation.meta }),
+      ...(toolCallId === undefined ? {} : { mediaToolCallIds: [toolCallId] }),
+    };
+    // Keep durable entry identities and chronology; never fold separate model
+    // messages into the synthetic media line.
+    const insertion = mediaIndex < 0 ? finalized.length : mediaIndex;
+    finalized = [...finalized.slice(0, insertion), line, ...finalized.slice(insertion)];
+  }
   const question = askUserQuestionFromToolDetails(toolName, details, isError);
   const record = askUserRecordFromToolDetails(toolName, details);
   const boundaryIndex = messages.findIndex((line) => line.parts.some((part) => part.type === "toolResultBoundary" && part.toolCallId === toolCallId));
@@ -323,13 +339,13 @@ function updateToolExecution(
 }
 
 function reconcileToolResultPresentation(line: ChatLine, presentation: ToolResultPresentation): ChatLine {
-  const next = { ...line, parts: [...line.parts.filter((part) => part.type !== "image"), ...presentation.images] };
+  const next = { ...line, parts: [...line.parts.filter((part) => part.type !== "image" && part.type !== "media"), ...presentation.images] };
   return presentation.meta === undefined ? next : { ...next, meta: presentation.meta };
 }
 
 function toolResultPresentation(message: unknown): ToolResultPresentation {
   const normalized = normalizeMessage(message);
-  const images = normalized.flatMap((line) => line.parts.filter((part): part is ToolResultImage => part.type === "image"));
+  const images = normalized.filter((line) => line.role === "tool").flatMap((line) => line.parts.filter((part): part is ToolResultImage => part.type === "image" || part.type === "media"));
   const meta = normalized.find((line) => line.meta !== undefined)?.meta;
   const entryId = normalized.find((line) => line.entryId !== undefined)?.entryId;
   return { images, ...(meta === undefined ? {} : { meta }), ...(entryId === undefined ? {} : { entryId }) };

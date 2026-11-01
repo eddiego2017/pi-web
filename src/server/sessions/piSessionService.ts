@@ -30,6 +30,7 @@ import {
   type ExtensionCommandContextActions,
   type ExtensionUIDialogOptions,
   type ExtensionUIContext,
+  type InlineExtension,
   type MarkdownTransformer,
   type ModelRuntime,
   type ProjectTrustContext,
@@ -65,6 +66,9 @@ import { attachmentsToInlineImages, saveAttachmentsToWorkspace } from "./attachm
 import { loadEffectiveProjectAttachmentsConfig } from "../workspaces/projectPiWebConfig.js";
 import type { PiWebConfigService } from "../configRoutes.js";
 import { parsePromptAttachments } from "../../shared/promptAttachments.js";
+import type { MediaStore } from "../media/mediaStore.js";
+import { externalizeInlineImage } from "../media/mediaReferenceExtension.js";
+import { imageMediaReferenceMarkdown } from "../../shared/mediaReferences.js";
 import { ASK_USER_ANSWERS_CUSTOM_TYPE, SESSION_TREE_CUSTOM_INSTRUCTIONS_MAX_LENGTH, SESSION_UNREAD_LIMIT } from "../../shared/apiTypes.js";
 import type {
   AskUserOutcome,
@@ -105,6 +109,7 @@ import { PendingExtensionDialogStore, type ExtensionDialogCancelReason } from ".
 import { ExtensionDialogWaiters, effectiveExtensionDialogTimeoutMs, extensionDialogCancelValue } from "./extensionDialogWaiters.js";
 import { DEFAULT_EXTENSION_DIALOGS_TIMEOUT_MS } from "../../config.js";
 import { createSpawnSessionToolDefinition, type SpawnSessionInvocation, type SpawnSessionResult } from "./spawnSessionTool.js";
+import { createSendMediaToolDefinition } from "./sendMediaTool.js";
 import type { SessionUiMetadata } from "../../shared/pluginApiTypes.js";
 import { readSessionUiMetadata, requireSessionUiMetadata, SESSION_UI_METADATA_CUSTOM_TYPE } from "./sessionMetadata.js";
 import { createSubsessionToolDefinitions, type SpawnSubsessionInvocation, type SpawnSubsessionResult, type SubsessionCheckResult, type SubsessionJoinResult, type SubsessionReadQuery, type SubsessionReadResult, type SubsessionStatus, type SubsessionSummary, type SubsessionToolDeps } from "./spawnSubsessionTool.js";
@@ -1017,6 +1022,8 @@ function createDefaultRuntimeFactory(
   askUserEnabled = false,
   appendSystemPromptSections: readonly string[] = [],
   messaging?: SendSessionMessageToolDeps,
+  extensionFactories: InlineExtension[] = [],
+  mediaStore?: MediaStore,
 ): PiWebCreateAgentSessionRuntimeFactory {
   return async ({ cwd, agentDir, sessionManager, sessionStartEvent, initialModel, initialThinkingLevel, delegationToolsEnabled }) => {
     const parentSessionFile = sessionManager.getHeader()?.parentSession;
@@ -1057,7 +1064,7 @@ function createDefaultRuntimeFactory(
       settingsManager,
       resourceLoaderOptions: {
         ...resourceLoaderOptions, eventBus,
-        extensionFactories: [...builtinFactories, sessionDispatch, ...(subsessions === undefined ? [] : [createSubsessionCompletionDelivery(subsessions)])],
+        extensionFactories: [...builtinFactories, sessionDispatch, ...(subsessions === undefined ? [] : [createSubsessionCompletionDelivery(subsessions)]), ...extensionFactories],
       },
       ...(projectTrustRequiring
         ? {
@@ -1084,7 +1091,10 @@ function createDefaultRuntimeFactory(
     const resolvedDelegationToolsEnabled = delegationToolsEnabled
       ?? await sessionAllowsDelegationTools(sessionManager, sessionManagers);
     dispatchEnabled = resolvedDelegationToolsEnabled;
-    const customTools = createPiWebCustomToolDefinitions(cwd, resolvedDelegationToolsEnabled, spawn, subsessions, askUserEnabled, messaging);
+    const customTools = [
+      ...createPiWebCustomToolDefinitions(cwd, resolvedDelegationToolsEnabled, spawn, subsessions, askUserEnabled, messaging),
+      createSendMediaToolDefinition(cwd, mediaStore),
+    ];
     const result = await createAgentSessionFromServices({
       services,
       sessionManager,
@@ -1169,6 +1179,10 @@ export interface PiSessionServiceDependencies {
    * knob, not a gate: extension dialogs are always on.
    */
   extensionDialogsTimeoutMs?: number;
+  /** PI WEB-only inline extensions injected into every session runtime. */
+  extensionFactories?: InlineExtension[];
+  /** Durable media store shared by PI WEB tools and runtime extensions. */
+  mediaStore?: MediaStore;
   /** Structured logger for notable runtime events (e.g. spawns). */
   logger?: PiSessionLogger;
   /** Authoritative daemon-owned pins; required when cleanup requests skipPinned. */
@@ -1280,6 +1294,7 @@ export class PiSessionService implements SessionRouteService {
   private readonly modelRuntime: ModelRuntime;
   private readonly workspaceActivity: Pick<WorkspaceActivityService, "applySessionStatus" | "applySessionActivity" | "removeSession" | "reconcileSessionActivity"> | undefined;
   private readonly spawnTargets: SpawnTargetResolver | undefined;
+  private readonly mediaStore: MediaStore | undefined;
   private readonly messageTargets: SpawnTargetResolver | undefined;
   private readonly logger: PiSessionLogger;
   private readonly queueCompatibility = new QueueCompatibilityGuard<PiAgentSession>((session, err) => {
@@ -1318,6 +1333,7 @@ export class PiSessionService implements SessionRouteService {
     this.sessionManager = deps.sessionManager;
     this.modelRuntime = deps.modelRuntime;
     this.spawnTargets = deps.spawnTargets;
+    this.mediaStore = deps.mediaStore;
     this.messageTargets = deps.sessionMessagesEnabled === false ? undefined : deps.messageTargets ?? deps.spawnTargets;
     this.logger = deps.logger ?? noopLogger;
     this.now = deps.now ?? (() => new Date());
@@ -1360,6 +1376,8 @@ export class PiSessionService implements SessionRouteService {
       deps.askUserEnabled === true,
       deps.appendSystemPromptSections ?? [],
       this.messageTargets === undefined ? undefined : { send: (input) => this.sendSessionMessage(input) },
+      deps.extensionFactories,
+      deps.mediaStore,
     );
     this.createAgentRuntime = deps.createAgentRuntime ?? defaultCreateAgentRuntime;
     this.workspaceActivity = deps.workspaceActivity;
@@ -3125,24 +3143,37 @@ export class PiSessionService implements SessionRouteService {
     // as a transient line that vanishes on reload.
     const echoUserMessage = options?.echoUserMessage !== false;
     const requestedBehavior = parsePromptStreamingBehavior(streamingBehavior);
-    const parsedAttachments = parsePromptAttachments(attachments, { enforceInlineSizeLimit: false });
-    const images = (await attachmentsToInlineImages(parsedAttachments)).map((entry) => entry.image);
     await this.assertWritable(ref);
+    const parsedAttachments = parsePromptAttachments(attachments, { enforceInlineSizeLimit: false });
+    const inlineImages = await attachmentsToInlineImages(parsedAttachments);
+    const prepared = await this.preparePromptImages(promptText, inlineImages);
+    const images = prepared.images;
     const session = await this.getOrOpen(ref);
     this.assertTreeNavigationInactive(session, "send a prompt");
     this.maybeGenerateSessionName(session, promptText);
     const isQueued = session.isStreaming || session.isCompacting;
     const behavior = isQueued ? requestedBehavior ?? "followUp" : undefined;
-    if (isQueued && images.length === 0 && this.hasQueuedMessageText(session, promptText)) {
+    if (isQueued && images.length === 0 && this.hasQueuedMessageText(session, prepared.text)) {
       this.publishActivity(session, { kind: "duplicateQueuedMessage" }, "active");
       this.publishStatus(session);
       return;
     }
     if (session.isCompacting) {
-      this.enqueuePromptDuringCompaction(session, promptText, behavior ?? "followUp", images, echoUserMessage);
+      this.enqueuePromptDuringCompaction(session, prepared.text, behavior ?? "followUp", images, echoUserMessage);
       return;
     }
-    void this.submitPrompt(session, promptText, behavior, images, echoUserMessage);
+    void this.submitPrompt(session, prepared.text, behavior, images, echoUserMessage);
+  }
+
+  private async preparePromptImages(text: string, inlineImages: Awaited<ReturnType<typeof attachmentsToInlineImages>>): Promise<{ text: string; images: ImageContent[] }> {
+    const mediaStore = this.mediaStore;
+    if (inlineImages.length === 0 || mediaStore === undefined) return { text, images: inlineImages.map((entry) => entry.image) };
+    const references: string[] = [];
+    for (const entry of inlineImages) {
+      const externalized = await externalizeInlineImage(entry.image, mediaStore, { originalName: entry.originalName, createdAt: this.now() });
+      references.push(imageMediaReferenceMarkdown(externalized.reference));
+    }
+    return { text: [text, ...references].filter((part) => part !== "").join("\n\n"), images: [] };
   }
 
   private submitPrompt(session: PiAgentSession, text: string, behavior: QueuedPromptKind | undefined, images: ImageContent[] = [], echoUserMessage = true): Promise<void> {

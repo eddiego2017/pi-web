@@ -679,6 +679,98 @@ describe("applyTranscriptEvent", () => {
     expect(visibleImageMeta(liveGroups)).toEqual({ timestamp });
   });
 
+  it("appends one media bubble line per pi_web_send_media call during live streaming", () => {
+    const media = [{ path: "cards/audio.mp3", kind: "audio", mimeType: "audio/mpeg", size: 5 }];
+    let messages: ChatLine[] = [];
+    messages = applyTranscriptEvent(messages, { type: "tool.start", toolName: "pi_web_send_media", toolCallId: "media-1", summary: "cards/audio.mp3", args: { paths: ["cards/audio.mp3"] } }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "tool.end", toolName: "pi_web_send_media", toolCallId: "media-1", text: "sent", isError: false, content: [{ type: "text", text: "sent" }], details: { media } }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "message.end", message: { role: "toolResult", toolCallId: "media-1", toolName: "pi_web_send_media", content: [{ type: "text", text: "sent" }], details: { media }, isError: false } }) ?? messages;
+
+    expect(messages).toHaveLength(2);
+    expect(messages[0]?.parts[0]).toMatchObject({ type: "toolExecution", toolName: "pi_web_send_media", status: "success" });
+    expect(messages[1]).toMatchObject({
+      role: "assistant",
+      mediaToolCallIds: ["media-1"],
+      parts: [{ type: "media", kind: "audio", path: "cards/audio.mp3", mimeType: "audio/mpeg", size: 5 }],
+    });
+  });
+
+  it("keeps committed media in order alongside independently identified assistant streams", () => {
+    const firstMedia = [{ path: "cards/front.png", kind: "image", mimeType: "image/png", size: 4 }];
+    const secondMedia = [{ path: "cards/back.png", kind: "image", mimeType: "image/png", size: 5 }];
+    let messages: ChatLine[] = [textMessage("user", "show both")];
+    messages = applyTranscriptEvent(messages, { type: "assistant.delta", text: "Front", streamId: "front" }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "tool.start", toolName: "pi_web_send_media", toolCallId: "media-1", summary: "front", args: {} }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "tool.end", toolName: "pi_web_send_media", toolCallId: "media-1", text: "sent", isError: false, content: [], details: { media: firstMedia } }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "message.end", message: { role: "toolResult", toolName: "pi_web_send_media", toolCallId: "media-1", content: [], details: { media: firstMedia }, isError: false } }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "assistant.delta", text: "Back", streamId: "back" }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "tool.start", toolName: "pi_web_send_media", toolCallId: "media-2", summary: "back", args: {} }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "tool.end", toolName: "pi_web_send_media", toolCallId: "media-2", text: "sent", isError: false, content: [], details: { media: secondMedia } }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "message.end", message: { role: "toolResult", toolName: "pi_web_send_media", toolCallId: "media-2", content: [], details: { media: secondMedia }, isError: false } }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "assistant.delta", text: "Done", streamId: "done" }) ?? messages;
+
+    expect(messages.filter((line) => line.role === "assistant").flatMap((line) => line.parts)).toEqual([
+      { type: "text", text: "Front" },
+      { type: "media", kind: "image", path: "cards/front.png", mimeType: "image/png", size: 4 },
+      { type: "text", text: "Back" },
+      { type: "media", kind: "image", path: "cards/back.png", mimeType: "image/png", size: 5 },
+      { type: "text", text: "Done" },
+    ]);
+    expect(messages.filter((line) => line.role === "tool")).toHaveLength(2);
+  });
+
+  it("does not replace a committed media line with a later assistant message", () => {
+    const streamed: ChatLine[] = [
+      textMessage("user", "show it"),
+      {
+        role: "assistant",
+        mediaToolCallIds: ["media-1"],
+        parts: [
+          { type: "media", kind: "image", path: "cards/front.png", mimeType: "image/png", size: 4 },
+        ],
+      },
+    ];
+
+    expect(applyTranscriptEvent(streamed, {
+      type: "message.end",
+      message: { role: "assistant", content: [{ type: "text", text: "Final after" }], timestamp: "2026-05-09T12:00:00.000Z" },
+    })).toEqual([
+      textMessage("user", "show it"),
+      {
+        role: "assistant",
+        mediaToolCallIds: ["media-1"],
+        parts: [
+          { type: "media", kind: "image", path: "cards/front.png", mimeType: "image/png", size: 4 },
+        ],
+      },
+      {
+        role: "assistant", parts: [{ type: "text", text: "Final after" }],
+        meta: { timestamp: "2026-05-09T12:00:00.000Z" },
+      },
+    ]);
+  });
+
+  it("waits for committed media, reconciles replay, and removes invalidated provisional details", () => {
+    const media = [{ kind: "audio", ref: `sha256:${"a".repeat(64)}`, name: "clip.mp3", mimeType: "audio/mpeg", size: 3 }];
+    const result = { role: "toolResult", toolCallId: "media-commit", toolName: "pi_web_send_media", content: [], details: { media }, isError: false, entryId: "saved-media" };
+    let lines = applyTranscriptEvent([], { type: "tool.end", toolName: "pi_web_send_media", toolCallId: "media-commit", text: "sent", content: [], details: { media }, isError: false }) ?? [];
+    expect(lines.flatMap((line) => line.parts).some((part) => part.type === "media")).toBe(false);
+    lines = applyTranscriptEvent(lines, { type: "message.end", message: result }) ?? lines;
+    expect(lines.filter((line) => line.mediaToolCallIds !== undefined)).toHaveLength(1);
+    expect(applyTranscriptEvent(lines, { type: "message.end", message: result })).toEqual(lines);
+    lines = applyTranscriptEvent(lines, { type: "message.end", message: { ...result, details: undefined } }) ?? lines;
+    expect(lines.flatMap((line) => line.parts).some((part) => part.type === "media")).toBe(false);
+  });
+
+  it("does not append media bubbles for failed pi_web_send_media calls", () => {
+    let messages: ChatLine[] = [];
+    messages = applyTranscriptEvent(messages, { type: "tool.start", toolName: "pi_web_send_media", toolCallId: "media-2", summary: "x", args: {} }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "tool.end", toolName: "pi_web_send_media", toolCallId: "media-2", text: "Path does not exist", isError: true, content: [], details: undefined }) ?? messages;
+
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.parts[0]).toMatchObject({ type: "toolExecution", status: "error" });
+  });
+
   it("does not merge consecutive streamed skill reads", () => {
     let messages: ChatLine[] = [];
     messages = applyTranscriptEvent(messages, { type: "tool.start", toolName: "read", toolCallId: "1", summary: "", args: { path: "/skills/playwright/SKILL.md" } }) ?? messages;

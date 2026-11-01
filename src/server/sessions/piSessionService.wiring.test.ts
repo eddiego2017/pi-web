@@ -40,12 +40,14 @@ describe("PiSessionService builtin extension factory wiring", () => {
   ])("preserves factories, event bus, and prompt options $label", async ({ sections, parentId }) => {
     const directory = await mkdtemp(join(tmpdir(), "pi-web-wiring-"));
     const modelRuntime = await createTestModelRuntime();
+    const mediaFactory: InlineExtension = { name: "__wiring-test-media__", factory: () => undefined };
     const service = new PiSessionService(new CapturingSessionEventHub(), {
       agentDir: directory,
       modelRuntime,
       sessionManager: createPiSessionManagerGateway({ agentDir: directory, env: {} }),
       heartbeatIntervalMs: 60_000,
       appendSystemPromptSections: sections,
+      extensionFactories: [mediaFactory],
     });
 
     try {
@@ -56,7 +58,7 @@ describe("PiSessionService builtin extension factory wiring", () => {
       await expect(service.start(directory, parentSession === undefined ? {} : { parentSession })).rejects.toThrow("capture-only session services");
       expect(captureServices).toHaveBeenCalledTimes(1);
       const options = captureServices.mock.calls[0]?.[0].resourceLoaderOptions;
-      expect(options?.extensionFactories).toEqual(expect.arrayContaining(builtinFactories));
+      expect(options?.extensionFactories).toEqual(expect.arrayContaining([...builtinFactories, mediaFactory]));
       expect(options?.eventBus).toBeDefined();
       if (sections.length === 0 && parentId === undefined) {
         expect(options?.appendSystemPromptOverride).toBeUndefined();

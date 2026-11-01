@@ -111,6 +111,7 @@ describe("config routes", () => {
       plugins: { info: { enabled: false, settings: { note: "hidden" } } },
       pathAccess: { allowedPaths: ["/tmp"] },
       uploads: { defaultFolder: "uploads\\manual" },
+      media: { maxImageBytes: 9_000_000, maxAudioBytes: 45_000_000, orphanGraceDays: 30 },
       attachments: { defaultFolder: "attachments\\saved" },
       maxUploadBytes: 1234,
       sessionArchive: { directory: "/external/archives" },
@@ -310,6 +311,18 @@ describe("config routes", () => {
     expect(service.write).not.toHaveBeenCalled();
   });
 
+  it("rejects invalid media grace before writing", async () => {
+    const response = await app.inject({
+      method: "PUT",
+      url: "/api/config",
+      payload: { config: { media: { orphanGraceDays: 0 } } },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json<{ error: string }>().error).toContain("media.orphanGraceDays must be a positive integer");
+    expect(service.write).not.toHaveBeenCalled();
+  });
+
   it("rejects invalid upload defaults before writing", async () => {
     const response = await app.inject({
       method: "PUT",
@@ -393,6 +406,7 @@ describe("config routes", () => {
       plugins: { info: { enabled: false } },
       pathAccess: { allowedPaths: ["/srv/repos"] },
       uploads: { defaultFolder: "uploads/manual" },
+      media: fullConfig().media,
       attachments: { defaultFolder: "attachments/saved" },
       maxUploadBytes: 1024,
       spawnSessions: true,
@@ -468,6 +482,7 @@ function fullConfig(): PiWebConfigValues {
     plugins: { info: { enabled: true, settings: { note: "visible" } } },
     pathAccess: { allowedPaths: ["/srv/repos"] },
     uploads: { defaultFolder: "uploads" },
+    media: { maxImageBytes: 9_000_000, maxAudioBytes: 45_000_000, orphanGraceDays: 30 },
     attachments: { defaultFolder: "attachments" },
     maxUploadBytes: 1024,
     spawnSessions: false,
@@ -481,6 +496,7 @@ function selectedMachineConfig(): PiWebConfigValues {
     plugins: { info: { enabled: true, settings: { note: "visible" } } },
     pathAccess: { allowedPaths: ["/srv/repos"] },
     uploads: { defaultFolder: "uploads" },
+    media: { maxImageBytes: 9_000_000, maxAudioBytes: 45_000_000, orphanGraceDays: 30 },
     attachments: { defaultFolder: "attachments" },
     maxUploadBytes: 1024,
     spawnSessions: false,

@@ -82,7 +82,7 @@ export function canonicalEntryActionHeaders(groups: readonly ChatGroup[]): Reado
       // A normal reply wins over attached events. Conversation headers also
       // outrank skill-only slices, so thinking retains history when no reply exists.
       const conversation = message.role === "user" || message.role === "assistant";
-      const reply = group.kind !== "group" && message.parts.some((part) => part.type === "text" || part.type === "image");
+      const reply = group.kind !== "group" && message.parts.some((part) => part.type === "text" || part.type === "image" || part.type === "media");
       const priority = conversation ? (reply ? 3 : 2) : (group.kind !== "group" ? 1 : 0);
       const previous = entries.get(message.entryId);
       if (previous === undefined || priority > previous.priority) entries.set(message.entryId, { message, priority });
@@ -130,6 +130,6 @@ function toolNameFromParts(parts: ChatPart[]): string | undefined {
 
 function isReadablePart(message: ChatLine, part: ChatPart): boolean {
   if (message.source === "compaction" || message.source === "branch_summary") return false;
-  if (part.type === "skillInvocation" || part.type === "image" || part.type === "askUserQuestion" || part.type === "askUserRecord") return true;
+  if (part.type === "skillInvocation" || part.type === "image" || part.type === "media" || part.type === "askUserQuestion" || part.type === "askUserRecord") return true;
   return part.type === "text" && (message.role === "user" || message.role === "assistant" || message.role === "system" || message.role === "bash");
 }

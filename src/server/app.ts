@@ -45,6 +45,9 @@ import { MachineService } from "./machines/machineService.js";
 import { registerMachineRoutes } from "./machines/machineRoutes.js";
 import { installationDisplayName } from "../shared/installationName.js";
 import { registerMachineProxyRoutes } from "./machines/machineProxyRoutes.js";
+import { effectivePiWebConfig } from "../config.js";
+import { createConfiguredMediaStore } from "./media/configuredMediaStore.js";
+import { registerMediaRoutes, type LocalMediaResolver } from "./media/mediaRoutes.js";
 import { registerPluginBackendChannelProxyRoutes } from "./plugins/pluginBackendChannelProxyRoutes.js";
 import { installPluginBackendChannelWebSocketPayloadLimit } from "./webSocketBridge.js";
 import { registerPluginBackendResourceProxyRoutes } from "./plugins/pluginBackendResourceProxyRoutes.js";
@@ -64,6 +67,7 @@ export interface AppDependencies {
   piPackages?: PiPackageService;
   piWebStatusCache?: PiWebStatusCache;
   config?: PiWebConfigService;
+  mediaStore?: LocalMediaResolver;
   clientDist?: string | false;
   /** Overrides deployment-flavor detection (dev/stable asset identity) in tests. */
   deploymentFlavor?: () => Promise<PiWebDeploymentFlavor>;
@@ -195,6 +199,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     recoveryProvider: () => loadServerPluginRecoveryConfig(),
   });
   const piPackages = deps.piPackages ?? createActiveProfilePiPackageService(agentProfileProvider);
+  const mediaStore = deps.mediaStore ?? createConfiguredMediaStore(effectivePiWebConfig().config);
   const piWebStatusCache = deps.piWebStatusCache ?? createPiWebStatusCache(
     async ({ force }) => {
       const activeAgentProfile = await agentProfileProvider.getActiveAgentProfile();
@@ -254,6 +259,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   const invalidatingConfigService = invalidatePiWebStatusOnWrite(configService, piWebStatusCache);
   registerConfigRoutes(app, invalidatingConfigService);
   registerLocalMachineConfigRoutes(app, invalidatingConfigService);
+  registerMediaRoutes(app, mediaStore);
+  registerMediaRoutes(app, mediaStore, "/api/machines/local");
 
   const navigationPreferences = deps.navigationPreferences ?? new NavigationPreferenceStore();
   registerNavigationPreferenceRoutes(app, navigationPreferences);

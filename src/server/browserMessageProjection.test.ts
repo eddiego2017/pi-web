@@ -35,6 +35,32 @@ describe("browser message projection", () => {
     expect(normalizeMessage(projected)).toEqual(normalizeMessage(message));
   });
 
+  it("keeps session-scoped image projection even when legacy CAS details are present", () => {
+    const sha256 = "a".repeat(64);
+    const message = {
+      role: "toolResult",
+      content: [{ type: "text", text: "Read image" }, { type: "image", mimeType: "image/png", data: "QUJD" }],
+      details: { media: [{ kind: "image", ref: `sha256:${sha256}`, name: "photo.png", mimeType: "image/png", size: 3 }] },
+    };
+
+    const index = new SessionMediaIndex();
+    const images = (block: Record<string, unknown>) => index.reference({ id: "s1", cwd: "/workspace" }, block);
+    const projected = projectBrowserMessage(message, images);
+    const reference = images({ type: "image", mimeType: "image/png", data: "QUJD" });
+
+    expect(reference).toMatchObject({ type: "image", mimeType: "image/png", byteSize: 3 });
+    expect(reference?.mediaId).toMatch(/^[0-9a-f]{64}$/u);
+    expect(JSON.stringify(projected)).not.toContain("QUJD");
+    expect(projected).toEqual({
+      ...message,
+      content: [
+        { type: "text", text: "Read image" },
+        reference,
+      ],
+    });
+    expect(message.content[1]).toHaveProperty("data", "QUJD");
+  });
+
   it("projects paged history responses", () => {
     const message = signedAssistantMessage();
     const page: MessagePage = { messages: [message], start: 4, total: 5 };
@@ -58,6 +84,7 @@ describe("browser message projection", () => {
     });
     expect(projectBrowserSessionEvent(appendEvent)).toEqual({ ...appendEvent, message: projectBrowserMessage(message) });
     expect(finalEvent.message).toBe(message);
+    expect(appendEvent.message).toBe(message);
   });
 
   it("projects images in pages, snapshot partials, and every image-carrying event without URLs or mutation", () => {

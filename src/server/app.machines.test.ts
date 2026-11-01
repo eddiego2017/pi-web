@@ -204,6 +204,7 @@ describe("buildApp machine routes", () => {
       plugins: { info: { enabled: false } },
       pathAccess: { allowedPaths: ["/srv/remote"] },
       uploads: { defaultFolder: "remote/uploads" },
+      media: { maxImageBytes: 9_000_000, maxAudioBytes: 45_000_000, orphanGraceDays: 30 },
       maxUploadBytes: 4096,
       spawnSessions: true,
       subsessions: false,

@@ -284,7 +284,7 @@ async function smokeInstalledTypebox(packageRoot, host) {
     'const schema = Type.Object({ value: Type.String() });',
     'assert.equal(Check(schema, { value: "standalone" }), true);',
     'assert.equal(Check(schema, { value: 42 }), false);',
-    ...["spawnSessionTool", "spawnSubsessionTool", "askUserTool"]
+    ...["spawnSessionTool", "spawnSubsessionTool", "askUserTool", "sendMediaTool"]
       .map((name) => `await import("./dist/server/sessions/${name}.js");`),
   ].join("\n"));
   await runFixture(runtimePath, packageRoot, host);

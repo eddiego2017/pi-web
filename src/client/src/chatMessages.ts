@@ -1,5 +1,7 @@
 import { argumentSummaryPresentation, summarizeArgs } from "./chatPresentation";
 import { ASK_USER_ANSWERS_CUSTOM_TYPE } from "../../shared/apiTypes";
+import { chatMediaFromToolDetails } from "../../shared/chatMedia";
+import { parseImageMediaReferences } from "../../shared/mediaReferences";
 import { parseAskUserOutcome, parseAskUserRequest } from "./api/parsers";
 import { isSessionMediaId, validImageDimensions } from "../../shared/sessionMedia";
 import type { ChatLine, ChatPart, ToolExecutionPart, ToolPreview } from "./chatTypes";
@@ -85,13 +87,20 @@ export function normalizeMessage(message: unknown): ChatLine[] {
   // Every tool result needs a result part, even when its output is empty or
   // image-only, so coalescing can finish the call without losing chronology.
   const resultParts = rawRole === "toolResult" && !contentParts.some((part) => part.type === "toolResult")
-    ? [toolResultPartFromText(contentParts.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n"), message), ...contentParts.filter((part) => part.type === "image")]
+    ? [toolResultPartFromText(contentParts.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n"), message), ...contentParts.filter((part) => part.type === "image" || part.type === "media")]
     : contentParts;
   const parts = [...resultParts, ...(supersededRecord === undefined ? [] : [supersededRecord]), ...(question === undefined ? [] : [question])];
   const skillLines = role === "user" ? normalizeSkillInvocation(parts) : undefined;
   if (skillLines !== undefined) return skillLines.map((line) => withMessageMeta(line, message));
   const source = normalizeSource(message);
-  if (role === "tool") return [withMessageMeta({ role, parts, ...(source === undefined ? {} : { source }) }, message)];
+  if (role === "tool") {
+    const mediaLine = chatMediaLineFromToolResult(getString(message, "toolName") ?? "", getProperty(message, "details"), getBoolean(message, "isError") === true);
+    const toolCallId = getString(message, "toolCallId");
+    return [
+      withMessageMeta({ role, parts, ...(source === undefined ? {} : { source }) }, message),
+      ...(mediaLine === undefined ? [] : [withMessageMeta({ ...mediaLine, ...(toolCallId === undefined ? {} : { mediaToolCallIds: [toolCallId] }) }, message)]),
+    ];
+  }
 
   const visible = parts.filter((part) => part.type !== "empty");
   const displayRole = role === "assistant" && visible.length > 0 && visible.every((part) => part.type === "skillRead") ? "skill" : role;
@@ -205,7 +214,7 @@ function normalizeContent(content: unknown, message: unknown): ChatPart[] {
   if (askUserRecord !== undefined) return [askUserRecord];
   if (typeof content === "string") {
     const displayText = getString(message, "displayText");
-    return content !== "" ? [{ type: "text", text: content, ...(displayText === undefined ? {} : { displayText }) }] : [];
+    return content === "" ? [] : referenceTextParts(content, displayText);
   }
   if (!Array.isArray(content)) return objectFallback(content);
 
@@ -214,7 +223,7 @@ function normalizeContent(content: unknown, message: unknown): ChatPart[] {
     const text = getString(part, "text");
     const displayText = getString(part, "displayText");
     const display = displayText === undefined ? {} : { displayText };
-    if (type === "text") return text !== undefined && text !== "" ? [{ type: "text", text, ...display }] : [];
+    if (type === "text") return text !== undefined && text !== "" ? referenceTextParts(text, displayText) : [];
     if (type === "thinking") {
       const thinking = getString(part, "thinking") ?? text;
       return thinking !== undefined && thinking !== "" ? [{ type: "thinking", text: thinking, ...display }] : [];
@@ -284,6 +293,22 @@ function parsedAskUserRecord(value: unknown): Extract<ChatPart, { type: "askUser
   }
 }
 
+function referenceTextParts(text: string, displayText?: string): ChatPart[] {
+  const references = parseImageMediaReferences(text);
+  if (references.length === 0) return [{ type: "text", text, ...(displayText === undefined ? {} : { displayText }) }];
+  const parts: ChatPart[] = [];
+  let cursor = 0;
+  for (const reference of references) {
+    const before = text.slice(cursor, reference.start);
+    if (before !== "") parts.push({ type: "text", text: before });
+    parts.push({ type: "media", kind: "image", ref: reference.ref, name: reference.name, mimeType: reference.mimeType, size: reference.size });
+    cursor = reference.end;
+  }
+  const after = text.slice(cursor);
+  if (after !== "") parts.push({ type: "text", text: after });
+  return parts;
+}
+
 function toolResultPartFromText(text: string, message: unknown): Extract<ChatPart, { type: "toolResult" }> {
   const toolCallId = getString(message, "toolCallId");
   const content = getProperty(message, "content");
@@ -316,6 +341,7 @@ function coalesceToolExecutions(lines: ChatLine[]): ChatLine[] {
     let passthroughParts: ChatPart[] = [];
     const metadata = {
       ...(line.streamId === undefined ? {} : { streamId: line.streamId }),
+      ...(line.mediaToolCallIds === undefined ? {} : { mediaToolCallIds: line.mediaToolCallIds }),
       ...(line.entryId === undefined ? {} : { entryId: line.entryId }),
       ...(line.source === undefined ? {} : { source: line.source }),
       ...(line.meta === undefined ? {} : { meta: line.meta }),
@@ -391,6 +417,24 @@ function mergeToolResultInto(lines: ChatLine[], target: { lineIndex: number; par
   };
   lines[target.lineIndex] = { ...line, parts: [...line.parts.slice(0, target.partIndex), next, ...line.parts.slice(target.partIndex + 1)], ...(meta === undefined ? {} : { meta }) };
   return true;
+}
+
+export function chatMediaLineFromToolResult(toolName: string, details: unknown, isError: boolean): ChatLine | undefined {
+  if (isError) return undefined;
+  const media = chatMediaFromToolDetails(toolName, details);
+  if (media === undefined) return undefined;
+  return {
+    role: "assistant",
+    parts: media.map((item) => ({
+      type: "media",
+      kind: item.kind,
+      ...(item.path === undefined ? {} : { path: item.path }),
+      ...(item.ref === undefined ? {} : { ref: item.ref }),
+      ...(item.name === undefined ? {} : { name: item.name }),
+      mimeType: item.mimeType,
+      size: item.size,
+    })),
+  };
 }
 
 export function previewFromDetails(details: unknown): ToolPreview | undefined {
