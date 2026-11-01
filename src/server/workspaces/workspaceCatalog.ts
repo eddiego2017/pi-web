@@ -1,4 +1,5 @@
 import type { ServerPluginSafeStart } from "../../serverPluginRecovery.js";
+import { terminalPluginModeForSafeStart, type TerminalPluginMode } from "../../shared/requiredTerminalPlugin.js";
 import type { WorkspaceListing, WorkspaceProviderAuthorityResolution } from "../../shared/apiTypes.js";
 import type {
   ServerPluginHealthInspection,
@@ -6,7 +7,7 @@ import type {
 } from "../plugins/serverPluginRuntime.js";
 import type { PiWebPluginCatalogDiagnostic } from "../piWebPluginCatalog.js";
 
-export const WORKSPACE_PROVIDER_RUNTIME_PROTOCOL_VERSION = 1;
+export const WORKSPACE_PROVIDER_RUNTIME_PROTOCOL_VERSION = 2;
 
 /** Web-side port for sessiond's authoritative, live workspace catalog. */
 export interface WorkspaceCatalog {
@@ -20,6 +21,7 @@ export interface WorkspaceCatalog {
 /** Immutable sessiond startup snapshot used to reconcile desired web plugins. */
 export interface WorkspaceProviderRuntimeSnapshot {
   protocolVersion: typeof WORKSPACE_PROVIDER_RUNTIME_PROTOCOL_VERSION;
+  terminalMode: TerminalPluginMode;
   safeStart?: ServerPluginSafeStart;
   records: readonly ServerPluginRuntimeRecord[];
   health: readonly ServerPluginHealthInspection[];
@@ -38,6 +40,7 @@ export function createWorkspaceProviderRuntimeSnapshot(
 ): WorkspaceProviderRuntimeSnapshot {
   return Object.freeze({
     protocolVersion: WORKSPACE_PROVIDER_RUNTIME_PROTOCOL_VERSION,
+    terminalMode: terminalPluginModeForSafeStart(safeStart),
     ...(safeStart === undefined ? {} : { safeStart }),
     records: Object.freeze(records.map((record) => Object.freeze({ ...record }))),
     health: Object.freeze(health.map((inspection) => Object.freeze({
@@ -73,20 +76,4 @@ export function workspaceCatalogHttpStatus(error: unknown, fallbackStatus: numbe
     if (error.statusCode >= 500) return 502;
   }
   return fallbackStatus;
-}
-
-/**
- * Browser plugin v1 expects a top-level branch label. During the migration, an
- * owner may publish that deprecated value as public metadata; core does not
- * branch on provider identity and replacements are not required to publish it.
- */
-export function withBrowserV1WorkspaceCompatibility(workspace: WorkspaceListing): WorkspaceListing {
-  const metadata = workspace.provider?.metadata;
-  if (metadata === undefined) return workspace;
-
-  const branch = metadata["branch"];
-  return {
-    ...workspace,
-    ...(typeof branch === "string" ? { branch } : {}),
-  };
 }
