@@ -316,6 +316,7 @@ export class PiWebApp extends LitElement {
     {
       navigateToMachine: (machine, options) => this.navigateToMachineFromController(machine, options),
       captureNavigation: () => navigationSelectionFromState(this.state),
+      onMachineForgotten: (machineId) => { this.workspaces.forgetMachine(machineId); },
     },
   );
   private readonly piWebStatusController = new PiWebStatusController(

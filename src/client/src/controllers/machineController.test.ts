@@ -441,11 +441,13 @@ describe("MachineController", () => {
     vi.spyOn(api, "health").mockResolvedValue({ machineId: "local", ok: true, checkedAt: "2026-05-26T00:00:01.000Z", status: "online" });
     vi.spyOn(api, "runtime").mockResolvedValue({ machineId: "local", ok: true, checkedAt: "2026-05-26T00:00:02.000Z" });
 
-    const controller = new MachineController(() => state, setState, vi.fn(), { loadProjects: vi.fn() });
+    const onMachineForgotten = vi.fn();
+    const controller = new MachineController(() => state, setState, vi.fn(), { loadProjects: vi.fn() }, { onMachineForgotten });
 
     await controller.loadMachines();
 
     expect(state.machineStatusSnapshots).toEqual({ local: localSnapshot });
+    expect(onMachineForgotten).toHaveBeenCalledExactlyOnceWith(remoteMachine.id);
   });
 
   it("discards scoped errors for machines no longer configured", async () => {
@@ -493,15 +495,28 @@ describe("MachineController", () => {
 
     vi.spyOn(api, "deleteMachine").mockResolvedValue({ deleted: true });
 
-    const controller = new MachineController(() => state, setState, updateUrl, projects);
+    const onMachineForgotten = vi.fn();
+    const controller = new MachineController(() => state, setState, updateUrl, projects, { onMachineForgotten });
 
     const fallback = await controller.deleteMachine(remoteMachine, { selectFallback: false });
+    expect(onMachineForgotten).toHaveBeenCalledExactlyOnceWith(remoteMachine.id);
 
     expect(fallback).toEqual(localMachine);
     expect(state.machines).toEqual([localMachine]);
     expect(state.selectedMachine).toEqual(remoteMachine);
     expect(projects.loadProjects).not.toHaveBeenCalled();
     expect(updateUrl).not.toHaveBeenCalled();
+  });
+
+  it("does not forget cached machine state when removal fails or targets the local machine", async () => {
+    let state: AppState = { ...initialAppState(), machines: [localMachine, remoteMachine], selectedMachine: localMachine };
+    const onMachineForgotten = vi.fn();
+    vi.spyOn(api, "deleteMachine").mockRejectedValue(new Error("Removal failed"));
+    const controller = new MachineController(() => state, (patch) => { state = { ...state, ...patch }; }, vi.fn(), { loadProjects: vi.fn() }, { onMachineForgotten });
+    await controller.deleteMachine(remoteMachine);
+    await controller.deleteMachine(localMachine);
+    expect(onMachineForgotten).not.toHaveBeenCalled();
+    expect(state.machines).toEqual([localMachine, remoteMachine]);
   });
 
   it("does not let an older runtime response overwrite a newer capability negotiation", async () => {

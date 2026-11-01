@@ -87,6 +87,34 @@ describe("SessionController deferred chat loading", () => {
     expect(test.updateUrl).toHaveBeenCalledOnce();
   });
 
+  it("restores a cached workspace row immediately without joining or parsing Chat again on revalidation", async () => {
+    const test = harness(true);
+    const workspaces = new WorkspaceController(test.state, test.setState, test.updateUrl, test.controller, undefined, { api: test.api });
+    await workspaces.selectWorkspace(workspace);
+    workspaces.clearSelection({ updateUrl: false });
+    test.setState({ selectedProject: { id: workspace.projectId, name: "Project", path: workspace.path, createdAt: "now" } });
+    const pending = deferred<SessionInfo[]>();
+    const loadSessions = vi.mocked(test.api.sessions).mockReturnValueOnce(pending.promise);
+    const selectSession = vi.spyOn(test.controller, "selectSession");
+
+    const restoring = workspaces.selectWorkspace(workspace, { sessionId: oldSession.id, updateUrl: false });
+    expect(test.state().sessions).toEqual([oldSession, replacementSession]);
+    expect(test.state().selectedSession).toEqual(oldSession);
+    expect(selectSession).toHaveBeenCalledOnce();
+    expect(loadSessions).toHaveBeenCalledTimes(2);
+    const fresh = { ...oldSession, name: "Fresh name" };
+    pending.resolve([fresh, replacementSession]);
+    await restoring;
+
+    expect(test.state().selectedSession).toEqual(fresh);
+    expect(selectSession).toHaveBeenCalledOnce();
+    expect(test.controller.isChatLoadDeferred).toBe(true);
+    expect(test.cache.read).not.toHaveBeenCalled();
+    expect(test.api.transcriptSnapshot).not.toHaveBeenCalled();
+    expect(test.notifications.prepareSelectedSession).not.toHaveBeenCalled();
+    expect(test.socket.connectedSessionIds).toEqual([]);
+  });
+
   it("loads only the latest hidden selection and does not retain a completed route's freshness token", async () => {
     const test = harness();
     let current = true;

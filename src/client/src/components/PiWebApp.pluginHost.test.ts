@@ -1701,9 +1701,6 @@ describe("PiWebApp plugin host", () => {
     const session: SessionInfo = { ...runtimeRecoverySession(workspace), id: "conversation-full" };
     const sessions = await installRuntimeRecoveryBoundaries(app, () => Promise.resolve([workspace]), session);
     setAppState(app, { ...initialAppState(), projects: [project] });
-    const workspaces: unknown = Reflect.get(app, "workspaces");
-    if (!(workspaces instanceof WorkspaceController)) throw new Error("Workspace controller unavailable");
-    const selectWorkspace = vi.spyOn(workspaces, "selectWorkspace");
     const firstSnapshot = deferred<Awaited<ReturnType<typeof defaultApi.transcriptSnapshot>>>();
     const status = { sessionId: session.id, isStreaming: false, isCompacting: false, isBashRunning: false,
       pendingMessageCount: 0, queuedMessages: [], tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 };
@@ -1746,10 +1743,20 @@ describe("PiWebApp plugin host", () => {
       firstSnapshot.resolve(snapshot("Initial transcript", 1));
       await Promise.all([restoring, joining, patching]);
       await sessions.loadSelectedSession();
-      expect(selectWorkspace).toHaveBeenCalledTimes(validDestination ? 1 : 2);
     }
 
+    // Loaded ancestors may be reused without entering selectWorkspace. The
+    // destination, transcript and live subscription are the reconciliation contract.
+    expect(appState(app).selectedProject).toEqual(project);
+    expect(appState(app).workspaces).toEqual([workspace]);
+    expect(appState(app).selectedWorkspace).toEqual(workspace);
+    expect(appState(app).sessions).toEqual([session]);
+    expect(appState(app).mainView).toBe("workspace");
+    expect(browser.url.searchParams.get("project")).toBe(project.id);
+    expect(browser.url.searchParams.get("workspace")).toBe(workspace.id);
+    expect(browser.url.searchParams.get("view")).toBe("workspace");
     expect(browser.url.searchParams.get("session")).toBe(nextId);
+    expect(browser.replaced).toEqual([]);
     if (!validDestination) {
       expect(appState(app).selectedSession).toBeUndefined();
       expect(appState(app).messages).toEqual([]);
@@ -1832,7 +1839,7 @@ describe("PiWebApp plugin host", () => {
     expect(browser.url.searchParams.get("workspace")).toBe(secondWorkspace.id);
   });
 
-  it.each(["workspaces", "sessions"] as const)("keeps the newer identical-route restore's %s response", async (phase) => {
+  it("keeps the newer identical-route restore's provider response", async () => {
     const project: Project = { id: "project", name: "Project", path: "/repo", createdAt: "now" };
     const workspace: Workspace = { id: "workspace", projectId: project.id, path: "/repo", label: "Current", isMain: true, effectiveConfig: {} };
     const browser = installBrowserWindow(`http://localhost/app?project=${project.id}&workspace=${workspace.id}&session=missing&view=chat`);
@@ -1842,36 +1849,124 @@ describe("PiWebApp plugin host", () => {
     if (!Reflect.set(app, "refreshWorkspaceDeletionRuns", () => Promise.resolve())) throw new Error("Could not stub workspace deletion refresh");
     const oldWorkspaces = deferred<Workspace[]>();
     const newWorkspaces = deferred<Workspace[]>();
-    const oldSessions = deferred<SessionInfo[]>();
-    const newSessions = deferred<SessionInfo[]>();
-    const loadWorkspaces = phase === "workspaces"
-      ? vi.fn().mockReturnValueOnce(oldWorkspaces.promise).mockReturnValueOnce(newWorkspaces.promise)
-      : vi.fn().mockResolvedValue([workspace]);
-    const loadSessions = phase === "sessions"
-      ? vi.fn().mockReturnValueOnce(oldSessions.promise).mockReturnValueOnce(newSessions.promise)
-      : vi.fn().mockResolvedValue([]);
+    const loadWorkspaces = vi.fn().mockReturnValueOnce(oldWorkspaces.promise).mockReturnValueOnce(newWorkspaces.promise);
+    const loadSessions = vi.fn().mockResolvedValue([]);
     const controller: unknown = Reflect.get(app, "workspaces");
     if (typeof controller !== "object" || controller === null) throw new Error("Workspace controller unavailable");
     if (!Reflect.set(controller, "api", { workspaceResolution: workspaceResolutionLoader(loadWorkspaces), sessions: loadSessions })) throw new Error("Could not stub workspace APIs");
     const route = { projectId: project.id, workspaceId: workspace.id, sessionId: "missing", view: "chat" };
     const first = callAsyncAppMethod(app, "restoreRouteFor", route, false, {}, undefined, "deferred");
-    const pendingLoad = phase === "workspaces" ? loadWorkspaces : loadSessions;
-    await vi.waitFor(() => { expect(pendingLoad).toHaveBeenCalledTimes(1); });
+    await vi.waitFor(() => { expect(loadWorkspaces).toHaveBeenCalledTimes(1); });
     const second = callAsyncAppMethod(app, "restoreRouteFor", route, false, {}, undefined, "deferred");
-    await vi.waitFor(() => { expect(pendingLoad).toHaveBeenCalledTimes(2); });
+    await vi.waitFor(() => { expect(loadWorkspaces).toHaveBeenCalledTimes(2); });
     newWorkspaces.resolve([workspace]);
-    newSessions.resolve([]);
     await second;
     const destination = browser.url.href;
     oldWorkspaces.resolve([{ ...workspace, label: "Obsolete" }]);
-    // An empty newer listing must not be replaced by a stale listing. The explicit
-    // missing session target avoids opening a session as a side effect of this test.
-    oldSessions.resolve([{ id: "obsolete", cwd: workspace.path, path: "/repo/obsolete", created: "now", modified: "now", messageCount: 0, firstMessage: "" }]);
     await first;
+    expect(appState(app).workspaceResolution?.workspaces).toEqual([workspace]);
     expect(appState(app).workspaces).toEqual([workspace]);
     expect(appState(app).selectedWorkspace).toEqual(workspace);
     expect(appState(app).sessions).toEqual([]);
+    expect(callAppMethod(app, "sessionEmptyMessage")).toBe("Session not found: missing");
     expect(browser.url.href).toBe(destination);
+  });
+
+  it.each(["provider first", "sessions first"] as const)("coalesces identical-route session lists while only the newest restore finalizes (%s)", async (order) => {
+    const browser = installBrowserWindow("http://localhost/app?project=project-1&workspace=workspace-1&session=missing&tool=browser-only%3Aworkspace.panel&view=workspace&browser-only.workspace.panel--file=keep.ts#anchor");
+    const destination = browser.url.href;
+    const app = createDetachedApp();
+    setAppState(app, { ...initialAppState(), projects: [project] });
+    await markPluginLoadingReady(app);
+    if (!Reflect.set(app, "refreshWorkspaceDeletionRuns", () => Promise.resolve())) throw new Error("Could not stub workspace deletion refresh");
+    const timeline: (
+      | { type: "invalidate"; context: WorkspacePanelContext }
+      | { type: "finalize"; restoreSeq: number | undefined; workspace: Workspace | undefined; sessions: SessionInfo[] }
+    )[] = [];
+    await appPluginRegistry(app).register({ id: "browser-only", plugin: pluginWithPanel("Browser only", (context) => {
+      timeline.push({ type: "invalidate", context });
+    }) });
+    // Workspace selection also refreshes panels. Observe route finalization
+    // separately, forwarding to its real guards and invalidation dispatch.
+    const finishRouteRestore: unknown = Reflect.get(app, "finishWorkspaceRouteRestore");
+    if (typeof finishRouteRestore !== "function") throw new Error("Route finalizer unavailable");
+    if (!Reflect.set(app, "finishWorkspaceRouteRestore", (restoredSurface: unknown, options: { restoreSeq?: number }): unknown => {
+      timeline.push({ type: "finalize", restoreSeq: options.restoreSeq, workspace: appState(app).selectedWorkspace, sessions: appState(app).sessions });
+      const result: unknown = Reflect.apply(finishRouteRestore, app, [restoredSurface, options]);
+      return result;
+    })) throw new Error("Could not observe route finalization");
+    const finalizations = () => timeline.filter((event) => event.type === "finalize");
+    const provider = deferred<Workspace[]>();
+    const pendingSessions = deferred<SessionInfo[]>();
+    const loadWorkspaces = vi.fn().mockResolvedValueOnce([workspace]).mockReturnValueOnce(provider.promise);
+    const loadSessions = vi.fn().mockReturnValue(pendingSessions.promise);
+    const controller: unknown = Reflect.get(app, "workspaces");
+    if (typeof controller !== "object" || controller === null) throw new Error("Workspace controller unavailable");
+    if (!Reflect.set(controller, "api", { workspaceResolution: workspaceResolutionLoader(loadWorkspaces), sessions: loadSessions })) throw new Error("Could not stub workspace APIs");
+    const route = { projectId: project.id, workspaceId: workspace.id, sessionId: "missing", tool: "browser-only:workspace.panel", view: "workspace" };
+    const surface = { contributionQuery: { "browser-only.workspace.panel--file": "keep.ts" } };
+    const first = callAsyncAppMethod(app, "restoreRouteFor", route, false, surface);
+    await vi.waitFor(() => { expect(loadSessions).toHaveBeenCalledOnce(); });
+    // Current-URL restoration still revalidates the provider. Its optimistic
+    // session-list consumer shares transport, not ownership, with the older restore.
+    const second = callAsyncAppMethod(app, "restoreRouteFor", route, false, surface);
+    const newestRestoreSeq: unknown = Reflect.get(app, "routeRestoreSeq");
+    if (typeof newestRestoreSeq !== "number") throw new Error("Route restore sequence unavailable");
+    await vi.waitFor(() => { expect(loadWorkspaces).toHaveBeenCalledTimes(2); });
+    expect(loadSessions).toHaveBeenCalledExactlyOnceWith(workspace.path, "local");
+    expect(appState(app).selectedWorkspace).toEqual(workspace);
+    expect(finalizations()).toEqual([]);
+    // These are legitimate cache-first selection refreshes, not completed restores.
+    const selectionEvents = [...timeline];
+    expect(selectionEvents.length).toBeGreaterThan(0);
+    for (const event of selectionEvents) {
+      if (event.type !== "invalidate") throw new Error("Route finalized before its reads settled");
+      expect(event.context.machine.id).toBe("local");
+      expect(event.context.workspace).toMatchObject(workspace);
+      expect(event.context.navigation?.query).toEqual({ file: "keep.ts" });
+    }
+    const authoritative = { ...workspace, label: "Newest provider metadata" };
+    const listed = { ...runtimeRecoverySession(workspace), name: "Authoritative list" };
+    if (order === "provider first") {
+      provider.resolve([authoritative]);
+      await vi.waitFor(() => { expect(appState(app).selectedWorkspace).toEqual(authoritative); });
+      expect(finalizations()).toEqual([]);
+      expect(timeline).toEqual(selectionEvents);
+      pendingSessions.resolve([listed]);
+    } else {
+      pendingSessions.resolve([listed]);
+      // The retired restore really settles while the newer provider is pending;
+      // it must not finalize using its older workspace metadata or route surface.
+      await first;
+      await vi.waitFor(() => { expect(appState(app).sessions).toEqual([listed]); });
+      expect(appState(app).selectedWorkspace).toEqual(workspace);
+      expect(finalizations()).toEqual([]);
+      expect(timeline).toEqual(selectionEvents);
+      provider.resolve([authoritative]);
+    }
+    await Promise.all([first, second]);
+
+    expect(loadSessions).toHaveBeenCalledOnce();
+    expect(appState(app).workspaceResolution?.workspaces).toEqual([authoritative]);
+    expect(appState(app).workspaces).toEqual([authoritative]);
+    expect(appState(app).selectedWorkspace).toEqual(authoritative);
+    expect(appState(app).sessions).toEqual([listed]);
+    expect(appState(app).selectedSession).toBeUndefined();
+    expect(callAppMethod(app, "sessionEmptyMessage")).toBe("Session not found: missing");
+    expect(browser.url.href).toBe(destination);
+    const expectedFinalization = { type: "finalize", restoreSeq: newestRestoreSeq, workspace: authoritative, sessions: [listed] };
+    expect(finalizations()).toEqual([expectedFinalization]);
+    const lastEvent = timeline.at(-1);
+    if (lastEvent?.type !== "invalidate") throw new Error("Finalized route did not refresh its panel");
+    // Exactly one route-owned refresh follows the selection lifecycle, using
+    // the newest provider response rather than the optimistic workspace snapshot.
+    expect(timeline.slice(selectionEvents.length)).toEqual([expectedFinalization, lastEvent]);
+    const context = lastEvent.context;
+    expect(context.machine.id).toBe("local");
+    expect(context.workspace).toMatchObject(authoritative);
+    expect(context.navigation?.query).toEqual({ file: "keep.ts" });
+    context.navigation?.set("file", "next.ts");
+    expect(browser.url.searchParams.get("browser-only.workspace.panel--file")).toBe("next.ts");
   });
 
   it("does not hand a stale bootstrap route to reconciliation after project loading", async () => {
