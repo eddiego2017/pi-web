@@ -1,5 +1,5 @@
 import type { ImageContent, JsonObject, JsonValue, TextContent } from "@earendil-works/pi-ai";
-import { resizeImage, type ExtensionAPI, type InlineExtension, type MessageEndEventResult } from "../../piSdk.js";
+import { resizeImage, type BoundaryResult, type BoundaryState, type ContextEditableContent, type ExtensionAPI, type ExtensionContext, type InlineExtension, type LoadExtensionsResult, type MessageEndEventResult, type SessionBoundaryDraft } from "../../piSdk.js";
 import { imageMediaReferenceMarkdown, parseImageMediaReferences, type ImageMediaReference } from "../../shared/mediaReferences.js";
 import { sharedHydratedImageCache, type HydratedImageCache } from "./hydratedImageCache.js";
 import { sharedHydratedImageCoordinator, type HydratedImageCoordinator } from "./hydratedImageCoordinator.js";
@@ -27,10 +27,33 @@ export async function externalizeInlineImage(
   return { reference: storedImageReference(stored), stored };
 }
 
-export function createMediaReferenceExtension(options: MediaReferenceExtensionOptions): InlineExtension {
+type EditableContentPart = Exclude<ContextEditableContent, string>[number];
+
+const MEDIA_EXTENSION_NAME = "pi-web-media-references";
+const PERSISTENCE_EVENTS = ["tool_result", "message_end", "turn_end", "agent_before_settle"] as const;
+
+// These hooks compose rather than veto: a later handler can reintroduce images,
+// and Pi reports handler exceptions without rejecting the drafts. The host must
+// install both the factory and this public loader override, including on reload.
+export function createMediaReferenceResourceLoaderOptions(options: MediaReferenceExtensionOptions): {
+  extensionFactories: InlineExtension[];
+  extensionsOverride: (base: LoadExtensionsResult) => LoadExtensionsResult;
+} {
   return {
-    name: "pi-web-media-references",
-    factory: (pi) => { registerMediaReferenceExtension(pi, options); },
+    extensionFactories: [{
+      name: MEDIA_EXTENSION_NAME,
+      factory: (pi) => { registerMediaReferenceExtension(pi, options); },
+    }],
+    extensionsOverride: (base) => {
+      const guards = base.extensions.filter((extension) => extension.path === `<inline:${MEDIA_EXTENSION_NAME}>`);
+      const guard = guards[0];
+      if (guards.length !== 1 || guard === undefined || PERSISTENCE_EVENTS.some((event) => guard.handlers.get(event)?.length !== 1)) {
+        throw new Error("PI WEB media persistence guard is missing or ambiguous; refusing to load extensions");
+      }
+      // Dispatch snapshots handlers in extension order, so even handlers added
+      // by another extension during session_start remain before this guard.
+      return { ...base, extensions: [...base.extensions.filter((extension) => extension !== guard), guard] };
+    },
   };
 }
 
@@ -49,9 +72,8 @@ function registerMediaReferenceExtension(pi: ExtensionAPI, options: MediaReferen
     };
   });
 
-  // Last line of defense before AgentSession persists the finalized message.
-  // If an earlier hook misses an image, fail closed: externalize it here rather
-  // than allowing ImageContent.data into the session JSONL.
+  // Covers finalized messages, but not the directly appended boundary drafts.
+  // The host loader keeps this extension last in the transformation chain.
   pi.on("message_end", async (event, ctx): Promise<MessageEndEventResult | undefined> => {
     const message = event.message;
     if ((message.role !== "user" && message.role !== "toolResult" && message.role !== "custom") || !hasImageContent(message.content)) return;
@@ -61,6 +83,32 @@ function registerMediaReferenceExtension(pi: ExtensionAPI, options: MediaReferen
     }
     return { message: { ...message, content: externalized.content } };
   });
+
+  const externalizeBoundary = async (event: BoundaryState, ctx: ExtensionContext): Promise<BoundaryResult> => {
+    try {
+      const entries: SessionBoundaryDraft[] = [];
+      for (const draft of event.entries) {
+        if (draft.type === "custom_message" && hasImageContent(draft.content)) {
+          const externalized = await externalizeContent(draft.content, options.mediaStore, now(), ctx.signal);
+          entries.push({ ...draft, content: externalized.content });
+        } else if (draft.type === "context_edit" && draft.replacement !== null && hasImageContent(draft.replacement.content)) {
+          const externalized = await externalizeContent<EditableContentPart>(draft.replacement.content, options.mediaStore, now(), ctx.signal);
+          entries.push({ ...draft, replacement: replaceMessageContent(draft.replacement, externalized.content) });
+        } else entries.push(draft);
+      }
+      return { entries };
+    } catch {
+      // Throwing here would let Pi commit the unsanitized proposals. Reject the
+      // entire batch explicitly and leave an observable, image-free notice.
+      return {
+        entries: [{ type: "custom_message", customType: "pi-web-media-error", display: true,
+          content: "[PI WEB boundary entries were not persisted: image externalization failed]" }],
+        continue: false,
+      };
+    }
+  };
+  pi.on("turn_end", externalizeBoundary);
+  pi.on("agent_before_settle", externalizeBoundary);
 
   pi.on("context", async (event, ctx) => {
     const contents = event.messages.map((message) => {
@@ -214,8 +262,8 @@ async function hydratedImage(
 }
 
 function replaceMessageContent<T extends { content: unknown }>(message: T, content: readonly unknown[]): T {
-  // Content hydration preserves the concrete AgentMessage variant; the context
-  // hook operates on a cloned message and never persists this replacement.
+  // Replacing content preserves the concrete message/replacement variant and
+  // its metadata; neither hydration nor externalization mutates the source.
   return { ...message, content };
 }
 
