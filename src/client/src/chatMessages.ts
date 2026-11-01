@@ -338,7 +338,7 @@ function coalesceToolExecutions(lines: ChatLine[]): ChatLine[] {
 
       if (part.type === "toolResult") {
         const target = part.toolCallId === undefined ? undefined : pendingTools.get(part.toolCallId);
-        if (target !== undefined && mergeToolResultInto(result, target, part, line.meta)) {
+        if (target !== undefined && mergeToolResultInto(result, target, part, line.meta, line.entryId)) {
           pendingTools.delete(part.toolCallId ?? "");
           // Coalescing must not erase a later conversation entry and reopen an
           // earlier question. The question itself always stays at result position.
@@ -376,7 +376,7 @@ function toolExecutionFromCall(part: Extract<ChatPart, { type: "toolCall" }>): T
   };
 }
 
-function mergeToolResultInto(lines: ChatLine[], target: { lineIndex: number; partIndex: number }, result: Extract<ChatPart, { type: "toolResult" }>, meta: ChatLine["meta"]): boolean {
+function mergeToolResultInto(lines: ChatLine[], target: { lineIndex: number; partIndex: number }, result: Extract<ChatPart, { type: "toolResult" }>, meta: ChatLine["meta"], entryId: string | undefined): boolean {
   const line = lines[target.lineIndex];
   const current = line?.parts[target.partIndex];
   if (line === undefined || current?.type !== "toolExecution") return false;
@@ -389,7 +389,8 @@ function mergeToolResultInto(lines: ChatLine[], target: { lineIndex: number; par
     ...(result.details === undefined ? {} : { details: result.details }),
     ...(preview === undefined ? {} : { preview }),
   };
-  lines[target.lineIndex] = { ...line, parts: [...line.parts.slice(0, target.partIndex), next, ...line.parts.slice(target.partIndex + 1)], ...(meta === undefined ? {} : { meta }) };
+  lines[target.lineIndex] = { ...line, parts: [...line.parts.slice(0, target.partIndex), next, ...line.parts.slice(target.partIndex + 1)],
+    ...(entryId === undefined ? {} : { toolResultEntryId: entryId }), ...(meta === undefined ? {} : { meta }) };
   return true;
 }
 

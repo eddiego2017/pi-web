@@ -68,7 +68,9 @@ describe("ChatView message navigation", () => {
     const target = required(messageNavigationEntries(view.messages)[0]);
     expect(view.renderRoot.querySelector("[data-scroll-anchor-id]")).toBeNull();
     const oldArticle = view.renderRoot.querySelector("article.msg");
-    view.messages = applyTranscriptEvent(view.messages, { type: "message.end", message: { role: "assistant", streamId: "media-stream", entryId: "media-entry", content: [{ type: "image", mimeType: "image/png", data: "abc" }] } }) ?? view.messages;
+    view.messages = applyTranscriptEvent(view.messages, { type: "message.end", message: { role: "assistant", streamId: "media-stream", content: [{ type: "image", mimeType: "image/png", data: "abc" }] } }) ?? view.messages;
+    await view.updateComplete;
+    view.messages = applyTranscriptEvent(view.messages, { type: "message.identity", streamId: "media-stream", entryId: "media-entry" }) ?? view.messages;
     await view.updateComplete;
     const article = required(view.renderRoot.querySelector<HTMLElement>("article.msg"));
     expect(article).toBe(oldArticle);
@@ -88,7 +90,19 @@ describe("ChatView message navigation", () => {
     const view = await mount([partial, later]);
     const target = required(messageNavigationEntries(view.messages)[0]);
     view.navigateToMessage(target);
+    view.messages = applyTranscriptEvent(view.messages, { type: "message.end", message: { role: "assistant", streamId: "selected-stream", content: "Saved reply" } }) ?? view.messages;
+    await view.updateComplete;
+    expect(view.currentNavigableMessage()?.streamId).toBe("selected-stream");
+    view.messages = applyTranscriptEvent(view.messages, { type: "message.identity", streamId: "selected-stream", entryId: "saved" }) ?? view.messages;
+    await view.updateComplete;
+    expect(view.currentNavigableMessage()?.entryId).toBe("saved");
+    // A later snapshot need not retain the provisional identity once selection
+    // has acquired its authoritative entry; a captured dialog target still can.
     view.messages = [...normalizeMessages([{ role: "assistant", streamId: "selected-stream", entryId: "saved", content: "Saved reply" }]), later];
+    await view.updateComplete;
+    view.navigateToMessage(target);
+    expect(view.currentNavigableMessage()?.entryId).toBe("saved");
+    view.messages = [...normalizeMessages([{ role: "assistant", entryId: "saved", content: "Saved reply" }]), later];
     await view.updateComplete;
     expect(view.currentNavigableMessage()?.entryId).toBe("saved");
     const highlighted = required(view.renderRoot.querySelector<HTMLElement>(".navigation-highlight"));
@@ -96,6 +110,17 @@ describe("ChatView message navigation", () => {
     await settleDeferredContent(formatted);
     expect(highlighted.dataset["messageNavigationKey"]).toBe(view.currentNavigableMessage()?.key);
     expect(formatted.renderRoot.textContent).toContain("Saved reply");
+  });
+
+  it("resolves a selected stream directly from a reconnect snapshot when its handoff event was missed", async () => {
+    const partial: ChatLine = { role: "assistant", streamId: "reconnect-stream", parts: [{ type: "text", text: "Selected" }] };
+    const later: ChatLine = { role: "user", entryId: "later", parts: [{ type: "text", text: "Later" }] };
+    const view = await mount([partial, later]);
+    const target = required(messageNavigationEntries(view.messages)[0]);
+    view.navigateToMessage(target);
+    view.messages = [...normalizeMessages([{ role: "assistant", entryId: "saved", streamId: "reconnect-stream", content: "Saved reply" }]), later];
+    await view.updateComplete;
+    expect(view.currentNavigableMessage()?.entryId).toBe("saved");
   });
 
   it("does not jump to a different branch reusing the same display offset", async () => {

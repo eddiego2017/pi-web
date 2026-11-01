@@ -848,6 +848,17 @@ describe("API parsers", () => {
     expect(() => parseSessionStatus({ ...statusWire(), suggestedInput: 42 })).toThrow("Expected optional string field: suggestedInput");
   });
 
+  it("validates the exclusive post-persistence message identity contract", () => {
+    for (const target of [{ streamId: "stream" }, { toolCallId: "call" }]) {
+      const event = { type: "message.identity", entryId: "entry", ...target };
+      expect(parseSessionStreamEvent({ ...event, extra: "discard" })).toEqual(event);
+    }
+    for (const target of [{}, { streamId: "stream", toolCallId: "call" }, { streamId: "" }, { streamId: 1 }, { toolCallId: null }]) {
+      expect(() => parseSessionStreamEvent({ type: "message.identity", entryId: "entry", ...target })).toThrow();
+    }
+    expect(() => parseSessionStreamEvent({ type: "message.identity", entryId: "", streamId: "stream" })).toThrow();
+  });
+
   it("rebuilds a payload-free tree invalidation and rejects retired tree result events", () => {
     expect(parseSessionStreamEvent({ type: "session.tree.changed", result: { editorText: "ignored" } })).toEqual({ type: "session.tree.changed" });
     for (const type of ["session.tree.navigated", "session.tree.forked"]) {

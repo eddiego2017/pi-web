@@ -47,6 +47,8 @@ export interface ChatLine {
   streamId?: string;
   /** Durable session-tree entry; absent for optimistic or in-flight messages. */
   entryId?: string;
+  /** A coalesced tool result's media belongs to this entry, not its call entry. */
+  toolResultEntryId?: string;
   role: "user" | "assistant" | "tool" | "system" | "bash" | "skill";
   parts: ChatPart[];
   source?: "compaction" | "branch_summary";

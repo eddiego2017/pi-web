@@ -27,6 +27,12 @@ describe("parseSessionTranscriptSnapshot", () => {
     });
   });
 
+  it("preserves the stream-to-entry handoff in snapshot history", () => {
+    const message = { role: "assistant", entryId: "saved", streamId: "stream", content: "Reply" };
+    const wire = { ...snapshot(), page: { messages: [message], start: 0, total: 1 } };
+    expect(parseSessionTranscriptSnapshot(wire).page.messages).toEqual([message]);
+  });
+
   it("accepts an empty initial snapshot", () => {
     const wire = { ...snapshot(), page: { messages: [], start: 0, total: 0 }, seq: 0 };
     expect(parseSessionTranscriptSnapshot(wire)).toMatchObject({ page: wire.page, seq: 0, partial: null });
@@ -47,6 +53,7 @@ describe("parseSessionTranscriptSnapshot", () => {
     { page: { messages: [], start: "0", total: 0 } },
     { page: { messages: [], start: 0, total: "0" } },
     { page: { messages: [{ entryId: 42 }], start: 0, total: 1 } },
+    { page: { messages: [{ streamId: 42 }], start: 0, total: 1 } },
     { status: null },
     { status: { ...snapshot().status, isStreaming: "true" } },
     { partial: undefined },

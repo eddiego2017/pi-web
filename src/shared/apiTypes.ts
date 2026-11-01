@@ -1422,6 +1422,8 @@ export type SessionTreeForkResult =
 /** Browser transcript payload; entryId identifies the durable session-tree entry, not the provider response. */
 export interface TranscriptMessage {
   entryId?: string;
+  /** Daemon-local assistant identity, retained on history reads after persistence. */
+  streamId?: string;
   [key: string]: unknown;
 }
 
@@ -1480,6 +1482,8 @@ type SessionUiEventBody =
   | { type: "agent.start" }
   | { type: "agent.end" }
   | { type: "message.end"; message?: unknown }
+  /** Post-persistence handoff; exactly one provisional identity names the saved message. */
+  | ({ type: "message.identity"; entryId: string } & ({ streamId: string; toolCallId?: never } | { toolCallId: string; streamId?: never }))
   | { type: "status.update"; status: SessionStatus }
   | { type: "activity.update"; activity: SessionActivity }
   | { type: "command.output"; level: "info" | "success" | "error"; message: string; presentation?: CommandOutputPresentation }

@@ -137,6 +137,39 @@ describe("assistant stream identity", () => {
   });
 });
 
+describe("post-persistence message identity", () => {
+  it("assigns only the named stream and never overwrites a different durable entry", () => {
+    const messages = normalizeMessages([
+      { role: "assistant", streamId: "selected", content: "Same" },
+      { role: "assistant", streamId: "other", content: "Same" },
+      { role: "assistant", streamId: "selected", entryId: "other-branch", content: "Same" },
+    ]);
+    const event = { type: "message.identity" as const, streamId: "selected", entryId: "saved" };
+    const next = applyTranscriptEvent(messages, event) ?? [];
+    expect(next.map((line) => line.entryId)).toEqual(["saved", undefined, "other-branch"]);
+    expect(applyTranscriptEvent(next, event)).toEqual(next);
+    expect(messages[0]?.entryId).toBeUndefined();
+  });
+
+  it("gives live and saved tool-image slices the result entry, not the coalesced call entry", () => {
+    const image = { type: "image" as const, mimeType: "image/png", data: "QUJD" };
+    const call = { role: "assistant", entryId: "call-entry", content: [{ type: "toolCall", id: "capture", name: "capture", arguments: {} }] };
+    const result = { role: "toolResult", entryId: "result-entry", toolCallId: "capture", toolName: "capture", content: [image], isError: false };
+    const initial = normalizeMessages([call]);
+    const live = applyTranscriptEvent(initial, { type: "message.end", message: { ...result, entryId: undefined } }) ?? [];
+    const identified = applyTranscriptEvent(live, { type: "message.identity", toolCallId: "capture", entryId: "result-entry" }) ?? [];
+    const final = applyTranscriptEvent(initial, { type: "message.end", message: result }) ?? [];
+    const saved = normalizeMessages([call, result]);
+    const imageSlices = (lines: ChatLine[]) => groupChatMessages(lines).flatMap((group) => group.kind === "tool-image" ? [group.message] : []);
+    expect(imageSlices(identified)).toEqual(imageSlices(saved));
+    expect(imageSlices(final)).toEqual(imageSlices(saved));
+    expect(imageSlices(identified)[0]?.entryId).toBe("result-entry");
+    expect(saved[0]?.entryId).toBe("call-entry");
+    expect(final[0]?.entryId).toBe("call-entry");
+    expect(identified[0]?.entryId).toBe("call-entry");
+  });
+});
+
 describe("applyTranscriptEvent", () => {
   it("streams thinking and text into one assistant message", () => {
     let messages: ChatLine[] = [];

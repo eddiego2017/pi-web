@@ -58,6 +58,17 @@ export function seedStreamingPartial(messages: ChatLine[], partial: unknown): Ch
 }
 
 export function applyTranscriptEvent(messages: ChatLine[], event: SessionUiEvent): ChatLine[] | undefined {
+  if (event.type === "message.identity") {
+    return messages.map((line) => {
+      const matches = event.streamId !== undefined
+        ? line.streamId === event.streamId && (line.entryId === undefined || line.entryId === event.entryId)
+        : line.role === "tool" && (line.toolResultEntryId === undefined || line.toolResultEntryId === event.entryId)
+          && line.parts.some((part) => (part.type === "toolExecution" || part.type === "toolResultBoundary") && part.toolCallId === event.toolCallId);
+      if (!matches) return line;
+      return event.toolCallId === undefined || !line.parts.some((part) => part.type === "toolExecution")
+        ? { ...line, entryId: event.entryId } : { ...line, toolResultEntryId: event.entryId };
+    });
+  }
   if (event.type === "message.append") return appendNewMessage(messages, event.message);
   if (event.type === "assistant.start") return seedStreamingPartial(messages, event.message);
   if (event.type === "assistant.delta" || event.type === "assistant.thinking.delta") {
@@ -321,7 +332,8 @@ function updateToolExecution(
 }
 
 function reconcileToolResultPresentation(line: ChatLine, presentation: ToolResultPresentation): ChatLine {
-  const next = { ...line, parts: [...line.parts.filter((part) => part.type !== "image"), ...presentation.images] };
+  const next = { ...line, parts: [...line.parts.filter((part) => part.type !== "image"), ...presentation.images],
+    ...(presentation.entryId === undefined ? {} : { toolResultEntryId: presentation.entryId }) };
   return presentation.meta === undefined ? next : { ...next, meta: presentation.meta };
 }
 

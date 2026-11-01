@@ -63,10 +63,10 @@ export function arrayOf<T>(parse: (value: unknown) => T): (value: unknown) => T[
 function parseTranscriptMessages(value: unknown): unknown[] {
   if (!Array.isArray(value)) throw new Error("Expected array response");
   return value.map((message: unknown) => {
-    // SDK payloads remain opaque, but durable identity is part of our API contract.
-    if (typeof message === "object" && message !== null && "entryId" in message
-      && message.entryId !== undefined && typeof message.entryId !== "string") {
-      throw new Error("Expected string field: entryId");
+    // SDK payloads remain opaque, but transcript identities are our API contract.
+    if (typeof message === "object" && message !== null) {
+      if ("entryId" in message && message.entryId !== undefined && typeof message.entryId !== "string") throw new Error("Expected string field: entryId");
+      if ("streamId" in message && message.streamId !== undefined && typeof message.streamId !== "string") throw new Error("Expected string field: streamId");
     }
     return message;
   });
@@ -757,6 +757,13 @@ export function parseSessionStreamEvent(value: unknown): SessionUiEvent {
       return { type: "agent.end" };
     case "message.end":
       return { type: "message.end", ...optionalField("message", record["message"]) };
+    case "message.identity": {
+      const entryId = requireNonEmptyString(record, "entryId");
+      if ((record["streamId"] === undefined) === (record["toolCallId"] === undefined)) throw new Error("Expected exactly one message identity target");
+      return record["streamId"] === undefined
+        ? { type: "message.identity", entryId, toolCallId: requireNonEmptyString(record, "toolCallId") }
+        : { type: "message.identity", entryId, streamId: requireNonEmptyString(record, "streamId") };
+    }
     case "status.update":
       return { type: "status.update", status: parseSessionStatus(record["status"]) };
     case "activity.update":

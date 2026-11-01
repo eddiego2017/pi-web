@@ -55,7 +55,8 @@ export function groupChatMessages(messages: ChatLine[], indexOffset = 0): ChatGr
       const readableMessage = { role: message.role, parts: readableParts, ...metadata };
       if (isToolImageMessage(readableMessage)) {
         const toolName = toolNameFromParts(technicalParts);
-        groups.push({ kind: "tool-image", message: readableMessage, index: absoluteIndex, ...(toolName === undefined ? {} : { toolName }) });
+        const imageMessage = message.toolResultEntryId === undefined ? readableMessage : { ...readableMessage, entryId: message.toolResultEntryId };
+        groups.push({ kind: "tool-image", message: imageMessage, index: absoluteIndex, ...(toolName === undefined ? {} : { toolName }) });
       } else {
         groups.push({ kind: "message", message: readableMessage, index: absoluteIndex });
       }
