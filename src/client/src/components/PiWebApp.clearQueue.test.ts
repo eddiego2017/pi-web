@@ -1,10 +1,11 @@
+// @vitest-environment happy-dom
 import type { TemplateResult } from "lit";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SessionInfo, SessionStatus } from "../api";
 import { initialAppState, type AppState } from "../appState";
 import { SessionController } from "../controllers/sessionController";
-// Template inspection here is the escape hatch for verifying the Clear-queue
-// callback wiring in a node environment (no DOM harness). See
+// Template inspection here is the escape hatch for verifying stable chat
+// inputs and callback wiring in the existing unmounted state harness. See
 // templateInspection.testSupport for the proportionality rationale.
 import { templateValueAfterMarker } from "../templateInspection.testSupport";
 import { PiWebApp } from "./PiWebApp";
@@ -23,8 +24,14 @@ describe("PiWebApp chat wiring", () => {
     const firstRender = renderChatView(app, state);
     const secondRender = renderChatView(app, state);
 
-    expect(templateValueAfterMarker(secondRender, ".clientQueuedMessages=")).toBe(templateValueAfterMarker(firstRender, ".clientQueuedMessages="));
-    expect(templateValueAfterMarker(secondRender, ".onLoadMore=")).toBe(templateValueAfterMarker(firstRender, ".onLoadMore="));
+    const emptyQueue = templateValueAfterMarker(firstRender, ".clientQueuedMessages=");
+    expect(emptyQueue).toEqual([]);
+    expect(templateValueAfterMarker(secondRender, ".clientQueuedMessages=")).toBe(emptyQueue);
+    const firstCallback = templateCallbackAfterMarker(firstRender, ".onLoadMore=");
+    expect(templateCallbackAfterMarker(secondRender, ".onLoadMore=")).toBe(firstCallback);
+    const loadEarlier = vi.spyOn(appSessionController(app), "loadEarlierMessages").mockResolvedValue(undefined);
+    firstCallback();
+    expect(loadEarlier).toHaveBeenCalledOnce();
   });
 
   it("passes a stable clear-queue callback through to SessionController", () => {

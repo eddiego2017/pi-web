@@ -51,7 +51,7 @@
             <a href="machines">Fleet</a>
             <a href="install">Install</a>
             <a href="config">Config</a>
-            <a href="plugins">Plugins</a>
+            <a href="community-plugins">Plugins</a>
             <a href="faq" aria-current="page">FAQ</a>
           </div>
           <div class="nav-actions">
@@ -99,11 +99,17 @@
             <a href="#cannot-open">I cannot open the web UI</a>
             <a href="#public-internet">Can I expose this publicly?</a>
             <a href="#remote-machines">How do remote machines work?</a>
+            <a href="#remote-subscription-login">Subscription login on a remote machine</a>
             <a href="#laptop-or-server">Laptop or server?</a>
             <a href="#plugins">Can I use local plugins?</a>
             <a href="#worktree-list-out-of-date">A worktree I created is missing</a>
+            <a href="#navigation-order">How do I arrange navigation lists?</a>
+            <a href="#session-notices">Where are persistent session warnings?</a>
+            <a href="#chat-images">How do chat images load?</a>
+            <a href="#chat-updates">Chat updates stopped</a>
             <a href="#sessions-stop">Sessions stop unexpectedly</a>
             <a href="#model-response-terminated">Model responses fail with 'terminated'</a>
+            <a href="#provider-extension-no-effect">My provider extension has no effect</a>
             <a href="#logs">Where are logs?</a>
           </aside>
 
@@ -160,18 +166,16 @@
             <article id="doctor-fails" class="faq-item">
               <h2>What does <code>pi-web doctor</code> check?</h2>
               <p>
-                It keeps two kinds of checks separate. General login-shell readiness covers Node 22.19.0 or newer, npm, Pi, and optional
-                ripgrep. Native-service diagnostics validate only the exact prerequisites of the selected service plan in
-                the real systemd user-manager or launchd <code>gui/&lt;uid&gt;</code> context. Development installs follow their
-                installed checkout plan; production checks are clearly labelled prospective when the installed executable
-                strategy cannot be reconstructed safely.
+                Doctor checks whether your login shell can find Node 22.19.0 or newer, npm, Pi, and optional ripgrep.
+                It also checks the tools needed by your services in their service-manager environment, which can differ
+                from your terminal. Follow its login-file guidance when tools are missing.
               </p>
               <p>
-                Missing plan requirements fail doctor and include login-file guidance. Manager, timeout, malformed-output,
-                and cleanup failures are reported as probe infrastructure problems rather than being mislabeled as PATH
-                drift. On unsupported/manual-only platforms, native-service drift checks are skipped. Doctor also checks
-                that the <code>node-pty</code> native module can load, prints installed and running PI WEB versions, and reports
-                systemd lingering when relevant.
+                It also checks terminal support (<code>node-pty</code>), reports installed and running PI WEB versions,
+                and checks Linux user-service lingering when relevant. Read skipped or prospective checks carefully:
+                manual-only platforms skip service-manager checks, and a prospective check is not confirmation that
+                your installed services work. If the service-manager check itself fails, resolve that error before
+                treating the result as a PATH problem.
               </p>
             </article>
 
@@ -263,12 +267,27 @@
               </p>
               <ul>
                 <li>Use NetBird, Tailscale, WireGuard, private LAN, SSH tunnel, or an authenticated reverse proxy.</li>
-                <li>Remote Pi auth, OAuth state, sessions, terminals, repositories, plugin settings, and server providers stay on the target machine.</li>
-                <li>API-key model-provider configuration can be proxied, but OAuth login should be completed by opening the remote PI WEB directly.</li>
-                <li>Remote browser plugins are trusted page code; server entries are trusted in-process target code. Compatible contributions follow the selected machine.</li>
+                <li>Credentials, sessions, terminals, repositories, and plugin settings stay on the target machine.</li>
+                <li>API-key model-provider configuration and subscription (OAuth) login both work from the gateway; a subscription flow that asks for a code or redirect URL needs the full URL pasted back, because its redirect page belongs to the target machine.</li>
+                <li>Plugins follow the selected machine. Only enable plugins you trust: they can run code in your browser or on the target machine. See <a href="plugins#remote-machines">remote-machine plugins</a>.</li>
                 <li>If the remote reports offline, check that the gateway server can reach the remote URL and try <strong>Actions → Refresh Selected Machine</strong>.</li>
               </ul>
               <p><a href="machines">Read the fleet guide →</a></p>
+            </article>
+
+            <article id="remote-subscription-login" class="faq-item">
+              <h2>Subscription login on a remote machine ends on a page that will not load</h2>
+              <p>
+                That is expected. The provider flow runs on the target machine, so its redirect address
+                (<code>http://localhost:&lt;port&gt;/…</code>) points at that machine rather than the device you are
+                browsing from. Approve the login, copy the full URL from your browser's address bar, and paste it into
+                the login dialog, which asks for it whenever a pasted response is expected.
+              </p>
+              <ul>
+                <li>When the provider offers a device-code option, choose it instead; it needs no paste.</li>
+                <li>A flow that offers neither a pasted response nor a device code has to be completed on the target machine: cancel, then use <strong>Actions → Open Selected Machine PI WEB</strong>.</li>
+              </ul>
+              <p><a href="machines#auth-credentials">Read the credential notes →</a></p>
             </article>
 
             <article id="laptop-or-server" class="faq-item">
@@ -291,10 +310,13 @@
                 Yes. Put trusted plugin packages in <code>~/.pi-web/plugins/&lt;plugin-id&gt;/</code>, or symlink a
                 development folder there. If <code>PI_WEB_DATA_DIR</code> is set, use
                 <code>$PI_WEB_DATA_DIR/plugins</code> instead. Browser-only edits need a tab reload. A server-backed edit
-                requires a manual restart of <code>pi-web-sessiond.service</code> followed by the reload; restarting
-                sessiond may interrupt active sessions/runtime ownership.
+                requires a session-daemon restart followed by the reload, which can interrupt active sessions.
               </p>
-              <p><a href="plugins">Read the plugin guide →</a></p>
+              <p>
+                See <a href="plugins#install-and-manage">installing and managing plugins</a> for setup and restart steps.
+                If a plugin prevents PI WEB from starting, use the
+                <a href="plugins#trust-and-recovery">offline disable and safe-start commands</a>.
+              </p>
             </article>
 
             <article id="worktree-list-out-of-date" class="faq-item">
@@ -316,11 +338,63 @@
               </p>
             </article>
 
+            <article id="navigation-order" class="faq-item">
+              <h2>How do I arrange projects, workspaces, and sessions?</h2>
+              <p>
+                Open a project or workspace row’s <strong>⋯</strong> menu and choose <strong>Move up</strong> or
+                <strong>Move down</strong>. PI WEB saves the resulting order on that machine, so it survives reloads
+                and is available from other devices. New items follow the saved items.
+              </p>
+              <p>
+                For sessions, choose <strong>Pin session</strong> on a top-level parent. Its entire tree appears
+                under <strong>Pinned</strong>, while other trees retain their normal recent-first order. Use
+                <strong>Move pin up</strong> and <strong>Move pin down</strong> to arrange pinned parents, or
+                <strong>Unpin session</strong> to return a tree to the recent list. Nested sessions cannot be pinned
+                independently; archived sessions remain in the archive.
+              </p>
+            </article>
+
+            <article id="session-notices" class="faq-item">
+              <h2>Where are persistent session warnings?</h2>
+              <p>Open <strong>Navigation → Notices</strong> for the selected session’s current conditions, such as skill diagnostics, extension load failures, or billing notices. Pin Notices to keep its count visible immediately after Chat, or first when Chat has no tab. Leave it unpinned to open it through Navigation instead.</p>
+              <p>Notices is available only while the selected session has warnings. When they clear, the destination disappears without forgetting its pin preference. An old link or browser-history entry then shows the normal unavailable-panel message.</p>
+              <p>Most conditions remain until their cause is resolved; a dismiss button appears only when the underlying warning supports suppression. Event notifications about work happening in the session remain in the chat, where they can be dismissed.</p>
+            </article>
+
+            <article id="chat-images" class="faq-item">
+              <h2>How do chat images load?</h2>
+              <p>
+                Images load as needed while you browse the conversation. Select an image to enlarge it.
+                Markdown images outside the workspace require <strong>Show image</strong> approval before loading.
+              </p>
+              <p>
+                This changes only what PI WEB sends to the browser; Pi's session files and model inputs stay unchanged.
+                Update and restart the session daemon on each selected machine to enable separate image delivery.
+                A daemon restart can interrupt active sessions, so wait for important work to finish first.
+              </p>
+            </article>
+
+            <article id="chat-updates" class="faq-item">
+              <h2>Chat updates stopped</h2>
+              <p>
+                The session keeps running when you leave the browser. When you return, PI WEB reconnects and checks
+                for new messages without clearing your draft or reading position. While the conversation is visible,
+                it also checks history every 30 seconds. Activity indicators and chat delivery are separate:
+                activity can continue while chat messages are delayed.
+              </p>
+              <p>
+                Routine checks are silent. If the chat may be out of date or could not refresh, a notice above the conversation offers
+                <strong>Refresh messages</strong>. The notice stays until the conversation recovers.
+                Refreshing reconnects the conversation; it does not restart the session or resend your prompt.
+              </p>
+            </article>
+
             <article id="sessions-stop" class="faq-item">
               <h2>Sessions stop unexpectedly</h2>
               <p>
-                Active agent runtimes are owned by the session daemon. Browser disconnects and web/API restarts should
-                not stop them. If they stop anyway, check whether the session daemon service restarted or crashed.
+                Sessions should keep running after browser disconnects and web/API restarts, as long as the host stays
+                awake and the session daemon keeps running. If work stops, check whether the host slept or rebooted,
+                or the session daemon restarted or crashed.
               </p>
               <div class="code-card">
                 <div class="copy-row">
@@ -335,17 +409,18 @@
             <article id="model-response-terminated" class="faq-item">
               <h2>Model responses fail with 'terminated' after about 5 minutes</h2>
               <p>
-                A session transcript line like <code>(SYSTEM) Model response failed: terminated</code> at roughly
+                On Node.js, a session transcript line like <code>(SYSTEM) Model response failed: terminated</code> at roughly
                 the five-minute mark means a model stream stayed idle longer than the HTTP idle timeout governed by
                 Pi's <code>httpIdleTimeoutMs</code> agent setting (five minutes by default). Slow backends such as a
                 local vLLM server that emits one large final chunk can exceed it.
               </p>
+              <p>Bun session daemons do not apply <code>httpIdleTimeoutMs</code>. Startup logs report this limitation; Bun's native timeout and proxy behavior remain unchanged. Use Node.js if you need this setting. The steps below apply to Node.js.</p>
               <p>
                 Raise or disable the timeout in the active agent profile's <code>settings.json</code>
                 (<code>~/.pi/agent/settings.json</code> by default); the
                 <a href="https://pi.dev/docs/latest/settings">Pi settings reference</a> documents the accepted
                 values. The session daemon applies the value once at daemon start, so restart the session daemon
-                afterwards.
+                afterwards. This can interrupt active sessions; wait for important work to finish first.
               </p>
               <div class="code-card">
                 <div class="copy-row">
@@ -358,11 +433,28 @@
               </div>
               <div class="code-card">
                 <div class="copy-row">
-                  <strong>Restart the session daemon</strong>
+                  <strong>Restart the session daemon (Linux systemd)</strong>
                   <button class="copy-button" data-copy="#http-idle-timeout-restart">Copy</button>
                 </div>
                 <pre id="http-idle-timeout-restart"><code><span class="prompt">$</span> systemctl --user restart pi-web-sessiond</code></pre>
               </div>
+            </article>
+
+            <article id="provider-extension-no-effect" class="faq-item">
+              <h2>My provider extension loads but has no effect</h2>
+              <p>
+                Look for <code>PROVIDER_MUTATION_IGNORED</code> in the <a href="#logs">session-daemon logs</a>;
+                each entry includes a reason and recovery guidance.
+              </p>
+              <p>
+                Global extensions must register providers in their factory before the daemon starts. After changing one,
+                manually restart the daemon; <code>/reload</code> is not enough. This interrupts active sessions and
+                terminals, so restart from outside hosted sessions after important work finishes.
+              </p>
+              <p>
+                Restarting does not enable project-only or <code>session_start</code>-only registrations.
+                See the <a href="config#pi-extension-provider-baseline">provider baseline rules</a>.
+              </p>
             </article>
 
             <article id="logs" class="faq-item">
@@ -390,7 +482,7 @@
           <a href="machines">Fleet</a>
           <a href="install">Install</a>
           <a href="config">Config</a>
-          <a href="plugins">Plugins</a>
+          <a href="community-plugins">Plugins</a>
           <a href="https://github.com/jmfederico/pi-web/issues">Issues</a>
           <span class="version-switcher" role="group" aria-label="Documentation version">
             <a class="version-switcher-option" data-version-option="stable" href="https://pi-web.dev/faq" aria-current="true">Stable</a>

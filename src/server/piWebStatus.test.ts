@@ -3,9 +3,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { VERSION as PI_CODING_AGENT_VERSION } from "../piSdk.js";
 import { comparePackageVersions, getPiWebRuntime, getPiWebStatus, getPiWebVersionStatus, updateCommandFor } from "./piWebStatus.js";
 import { SessionDaemonClient } from "../sessiond/sessionDaemonClient.js";
+import { piWebRuntimeIdentity } from "../shared/piWebRuntime.js";
 import type { PiWebRuntimeComponent } from "../shared/apiTypes.js";
+import { WEB_RUNTIME_CAPABILITIES } from "../shared/capabilities.js";
 
 const originalSkipVersionCheck = process.env["PI_WEB_SKIP_VERSION_CHECK"];
 const originalHome = process.env["HOME"];
@@ -15,6 +18,10 @@ const originalDockerMode = process.env["PI_WEB_DOCKER_MODE"];
 const originalDockerInstallDir = process.env["PI_WEB_DOCKER_INSTALL_DIR"];
 const originalDockerDevRepoRoot = process.env["PI_WEB_DOCKER_DEV_REPO_ROOT"];
 const originalAgentDir = process.env["PI_WEB_AGENT_DIR"];
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
 
 afterEach(() => {
   restoreEnv("PI_WEB_SKIP_VERSION_CHECK", originalSkipVersionCheck);
@@ -29,6 +36,23 @@ afterEach(() => {
 });
 
 describe("PI WEB status", () => {
+  it("reports each process's factual engine separately", async () => {
+    const daemon = daemonWithRuntime({ ...runningSessiondRuntime(), runtime: { name: "bun", version: "1.3.99" } });
+    const status = await getPiWebVersionStatus(daemon);
+    const runtime = await getPiWebRuntime(daemon);
+    expect(status.components.web.runtime).toEqual(piWebRuntimeIdentity());
+    expect(runtime.components.web.runtime).toEqual(piWebRuntimeIdentity());
+    expect(status.components.sessiond.runtime).toEqual({ name: "bun", version: "1.3.99" });
+    expect(runtime.components.sessiond.runtime).toEqual({ name: "bun", version: "1.3.99" });
+  });
+
+  it("does not attribute this process's engine to a legacy or unavailable daemon", async () => {
+    const legacy = await getPiWebVersionStatus(daemonWithRuntime(runningSessiondRuntime()));
+    expect(legacy.components.sessiond).not.toHaveProperty("runtime");
+    const unavailable = await getPiWebVersionStatus({ request: () => Promise.reject(new Error("offline")) });
+    expect(unavailable.components.sessiond).not.toHaveProperty("runtime");
+  });
+
   it("compares semver-shaped CalVer versions", () => {
     expect(comparePackageVersions("1.202605.9", "1.202605.8")).toBeGreaterThan(0);
     expect(comparePackageVersions("1.202605.8", "1.202605.8")).toBe(0);
@@ -46,6 +70,26 @@ describe("PI WEB status", () => {
     expect(status).not.toHaveProperty("release");
   });
 
+  it("reports the loaded Pi version for each component, preferring the daemon report", async () => {
+    const daemon = daemonWithRuntime({ ...runningSessiondRuntime(), piVersion: "0.83.0" });
+
+    const status = await getPiWebVersionStatus(daemon);
+    const runtime = await getPiWebRuntime(daemon);
+
+    expect(status.components.web.piVersion).toBe(PI_CODING_AGENT_VERSION);
+    expect(status.components.sessiond.piVersion).toBe("0.83.0");
+    expect(runtime.components.web.piVersion).toBe(PI_CODING_AGENT_VERSION);
+    expect(runtime.components.sessiond.piVersion).toBe("0.83.0");
+  });
+
+  it("falls back to this process's Pi version when the daemon predates Pi version reporting", async () => {
+    const daemon = daemonWithRuntime(runningSessiondRuntime());
+
+    const status = await getPiWebVersionStatus(daemon);
+
+    expect(status.components.sessiond.piVersion).toBe(PI_CODING_AGENT_VERSION);
+  });
+
   it("detects session daemon package installs from the configured agent dir for runtime responses", async () => {
     disableDockerRuntimeEnv();
     const agentDir = await tempHome();
@@ -59,9 +103,31 @@ describe("PI WEB status", () => {
         capabilities: [],
       });
 
-      const status = await getPiWebVersionStatus(daemon, { activeAgentProfile: activeProfile("a", "alt-agent", agentDir) });
+      const status = await getPiWebVersionStatus(daemon, { activeAgentProfile: activeProfile(agentDir) });
 
       expect(status.components.sessiond.installation).toMatchObject({ kind: "pi-package", source: process.cwd(), scope: "user" });
+    } finally {
+      await rm(agentDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a local checkout local when a configured Pi package is vendored inside it", async () => {
+    disableDockerRuntimeEnv();
+    const agentDir = await tempHome();
+    try {
+      await installConfiguredPiWebPackage(agentDir, join(process.cwd(), "dist", "pi-packages", "relays"));
+      const daemon = daemonWithRuntime({
+        component: "sessiond",
+        label: "Session daemon",
+        runtimeVersion: "1.202605.7",
+        available: true,
+        capabilities: [],
+      });
+
+      const status = await getPiWebVersionStatus(daemon, { activeAgentProfile: activeProfile(agentDir) });
+
+      expect(status.components.web.installation?.kind).not.toBe("pi-package");
+      expect(status.components.sessiond.installation?.kind).not.toBe("pi-package");
     } finally {
       await rm(agentDir, { recursive: true, force: true });
     }
@@ -95,18 +161,15 @@ describe("PI WEB status", () => {
 
     const runtime = await getPiWebRuntime(daemon);
 
-    expect(runtime.components.web.capabilities).toEqual(["plugins.lifecycle"]);
+    expect(runtime.components.web.capabilities).toEqual([...WEB_RUNTIME_CAPABILITIES]);
     expect(runtime.components.sessiond.capabilities).toEqual([]);
     expect(runtime.capabilities).toEqual(["plugins.lifecycle"]);
   });
 
   it("carries the daemon-owned active agent profile through the web runtime response", async () => {
     const activeAgentProfile = {
-      schemaVersion: 1 as const,
-      revision: `sha256:${"a".repeat(64)}`,
-      command: "acme-agent",
-      dir: "/opt/acme-agent/state",
-      sessionDirEnvKeys: ["PI_WEB_AGENT_SESSION_DIR"],
+      schemaVersion: 2 as const,
+      dir: "/opt/pi/state",
     };
     const daemon = daemonWithRuntime({
       component: "sessiond",
@@ -121,6 +184,63 @@ describe("PI WEB status", () => {
 
     expect(runtime.components.sessiond.activeAgentProfile).toEqual(activeAgentProfile);
     expect(runtime.components.web.activeAgentProfile).toBeUndefined();
+  });
+
+  it("reports web-process deprecated agent inputs through the runtime response", async () => {
+    const deprecatedAgentInputs = [
+      { source: "environment" as const, name: "PI_WEB_AGENT_DIR", replacement: "PI_CODING_AGENT_DIR" },
+      { source: "config" as const, name: "agent.dir", replacement: "PI_CODING_AGENT_DIR" },
+    ];
+    const daemon = daemonWithRuntime(runningSessiondRuntime());
+
+    const runtime = await getPiWebRuntime(daemon, {
+      loadConfig: () => ({ path: "/tmp/config.json", exists: true, config: {}, deprecatedAgentInputs }),
+    });
+
+    expect(runtime.components.web.deprecatedAgentInputs).toEqual(deprecatedAgentInputs);
+    expect(runtime.components.sessiond.deprecatedAgentInputs).toBeUndefined();
+  });
+
+  it("carries daemon-reported deprecated agent inputs through the session daemon component", async () => {
+    const deprecatedAgentInputs = [
+      { source: "environment" as const, name: "PI_WEB_AGENT_SESSION_DIR", replacement: "PI_CODING_AGENT_SESSION_DIR" },
+      { source: "config" as const, name: "agent.command" },
+    ];
+    const daemon = daemonWithRuntime({ ...runningSessiondRuntime(), deprecatedAgentInputs });
+
+    const runtime = await getPiWebRuntime(daemon, {
+      loadConfig: () => ({ path: "/tmp/config.json", exists: false, config: {}, deprecatedAgentInputs: [] }),
+    });
+
+    expect(runtime.components.sessiond.deprecatedAgentInputs).toEqual(deprecatedAgentInputs);
+  });
+
+  it("omits the deprecated-input report when neither component detects anything", async () => {
+    const daemon = daemonWithRuntime(runningSessiondRuntime());
+
+    const runtime = await getPiWebRuntime(daemon, {
+      loadConfig: () => ({ path: "/tmp/config.json", exists: false, config: {}, deprecatedAgentInputs: [] }),
+    });
+
+    expect(runtime.components.web).not.toHaveProperty("deprecatedAgentInputs");
+    expect(runtime.components.sessiond).not.toHaveProperty("deprecatedAgentInputs");
+  });
+
+  it("keeps the web runtime component well-formed when the config file cannot be loaded", async () => {
+    const daemon = daemonWithRuntime(runningSessiondRuntime());
+
+    const runtime = await getPiWebRuntime(daemon, {
+      loadConfig: () => { throw new Error("PI WEB config agent.dir must be a host-absolute path or start with ~: /tmp/config.json"); },
+    });
+
+    expect(runtime.components.web.available).toBe(true);
+    expect(runtime.components.web.capabilities).toEqual([...WEB_RUNTIME_CAPABILITIES]);
+    expect(runtime.components.web.runtimeVersion).toBeDefined();
+    expect(runtime.components.web).not.toHaveProperty("deprecatedAgentInputs");
+    expect(runtime.components.web.error).toContain("Could not check for deprecated agent configuration inputs");
+    expect(runtime.components.web.error).toContain("agent.dir must be a host-absolute path");
+    expect(runtime.components.sessiond.available).toBe(true);
+    expect(runtime.capabilities).toEqual(["plugins.lifecycle"]);
   });
 
   it("bypasses cached npm release data for a forced check", async () => {
@@ -185,7 +305,9 @@ describe("PI WEB status", () => {
 
       expect(status.components.sessiond.available).toBe(false);
       expect(status.components.sessiond.error).toBe("runtime check returned HTTP 500");
-      expect(status.messages.map((message) => message.id)).toContain("sessiond-unavailable");
+      const notice = status.messages.find((message) => message.id === "sessiond-unavailable");
+      expect(notice).toMatchObject({ severity: "info", title: "Session daemon version unknown" });
+      expect(notice?.body).toContain("The last check could not determine the session daemon version.");
     } finally {
       await rm(home, { recursive: true, force: true });
     }
@@ -216,12 +338,11 @@ describe("PI WEB status", () => {
     }
   });
 
-  it("suppresses Pi package update planning without an active companion command", async () => {
+  it("suppresses Pi package update planning without an active state profile", () => {
     const hasCommand = vi.fn(() => Promise.resolve(true));
 
-    const updateCommand = await updateCommandFor(
+    const updateCommand = updateCommandFor(
       { kind: "pi-package", source: "npm:@jmfederico/pi-web", scope: "user", path: "/tmp/pi-web" },
-      "pi-web restart",
       { activeAgentProfile: undefined, hasCommand },
     );
 
@@ -229,55 +350,70 @@ describe("PI WEB status", () => {
     expect(hasCommand).not.toHaveBeenCalled();
   });
 
-  it("preserves and shell-quotes the active state profile in Pi-package update commands", async () => {
-    const command = "/tmp/agent's/pi";
+  it("preserves and shell-quotes the active state profile in Pi-package update commands", () => {
     const dir = "/tmp/profile's/state";
-    const updateCommand = await updateCommandFor(
+    const updateCommand = updateCommandFor(
       { kind: "pi-package", source: "npm:@jmfederico/pi-web", scope: "user", path: "/tmp/pi-web" },
-      "pi-web restart",
       {
-        activeAgentProfile: activeProfile("a", command, dir),
-        hasCommand: (candidate) => Promise.resolve(candidate === command),
+        activeAgentProfile: activeProfile(dir),
+        hasCommand: () => Promise.resolve(false),
       },
     );
 
-    expect(updateCommand).toBe("PI_CODING_AGENT_DIR='/tmp/profile'\\''s/state' '/tmp/agent'\\''s/pi' update 'npm:@jmfederico/pi-web' && pi-web restart");
+    expect(updateCommand).toBe(`PI_CODING_AGENT_DIR=${shellQuote(dir)} ${shellQuote(process.execPath)} ${shellQuote(join("/tmp/pi-web", "dist", "cli.js"))} update`);
   });
 
-  it("scopes node-pty script approval in npm-global update commands", async () => {
-    const updateCommand = await updateCommandFor(
+  it("delegates npm-global updates to the interactive shared CLI", () => {
+    const updateCommand = updateCommandFor(
       { kind: "npm-global", path: "/opt/npm/@jmfederico/pi-web" },
-      "pi-web restart",
-      { activeAgentProfile: undefined, hasCommand: () => Promise.resolve(true) },
+      { activeAgentProfile: undefined, hasCommand: (candidate) => Promise.resolve(candidate === "pi-web") },
     );
 
-    expect(updateCommand).toBe("npm install -g @jmfederico/pi-web --allow-scripts=node-pty && pi-web restart");
+    expect(updateCommand).toBe(`${shellQuote(process.execPath)} ${shellQuote(join("/opt/npm/@jmfederico/pi-web", "dist", "cli.js"))} update`);
   });
 
-  it("suppresses npm-global update commands when npm is unavailable", async () => {
-    const updateCommand = await updateCommandFor(
+  it("targets the same npm installation even when pi-web is unavailable on PATH", () => {
+    const updateCommand = updateCommandFor(
       { kind: "npm-global", path: "/opt/npm/@jmfederico/pi-web" },
-      "pi-web restart",
       { activeAgentProfile: undefined, hasCommand: () => Promise.resolve(false) },
     );
 
-    expect(updateCommand).toBeUndefined();
+    expect(updateCommand).toBe(`${shellQuote(process.execPath)} ${shellQuote(join("/opt/npm/@jmfederico/pi-web", "dist", "cli.js"))} update`);
   });
 
-  it.each([
-    activeProfile("a", "acme-agent", "/opt/acme/state"),
-    activeProfile("b", "pi", "relative/state"),
-  ])("suppresses Pi-package updates when the active companion profile cannot be represented safely", async (profile) => {
+  it("suppresses Pi-package updates when the active state profile cannot be represented safely", () => {
     const hasCommand = vi.fn(() => Promise.resolve(true));
 
-    const updateCommand = await updateCommandFor(
+    const updateCommand = updateCommandFor(
       { kind: "pi-package", source: "npm:@jmfederico/pi-web", scope: "user", path: "/tmp/pi-web" },
-      "pi-web restart",
-      { activeAgentProfile: profile, hasCommand },
+      { activeAgentProfile: activeProfile("relative/state"), hasCommand },
     );
 
     expect(updateCommand).toBeUndefined();
     expect(hasCommand).not.toHaveBeenCalled();
+  });
+
+  it("routes local checkouts to their CLI without PATH dependencies", () => {
+    const updateCommand = updateCommandFor(
+      { kind: "local", path: "/tmp/pi web's checkout" },
+      { activeAgentProfile: activeProfile("/opt/pi/state"), hasCommand: () => Promise.resolve(false) },
+    );
+
+    expect(updateCommand).toBe(`PI_CODING_AGENT_DIR=${shellQuote("/opt/pi/state")} ${shellQuote(process.execPath)} ${shellQuote(join("/tmp/pi web's checkout", "dist", "cli.js"))} update`);
+  });
+
+  it.each([undefined, "relative/pi-web"])("suppresses Pi-package commands without an absolute installation path: %s", (path) => {
+    expect(updateCommandFor(
+      { kind: "pi-package", ...(path === undefined ? {} : { path }) },
+      { activeAgentProfile: activeProfile("/opt/pi/state"), hasCommand: () => Promise.resolve(true) },
+    )).toBeUndefined();
+  });
+
+  it("preserves the active profile for npm-global updates too", () => {
+    expect(updateCommandFor(
+      { kind: "npm-global", path: "/opt/pi-web" },
+      { activeAgentProfile: activeProfile("/opt/pi/state"), hasCommand: () => Promise.resolve(true) },
+    )).toBe(`PI_CODING_AGENT_DIR=${shellQuote("/opt/pi/state")} ${shellQuote(process.execPath)} ${shellQuote(join("/opt/pi-web", "dist", "cli.js"))} update`);
   });
 
   it.skipIf(process.platform !== "linux")("suggests native systemd commands for local development services", async () => {
@@ -318,7 +454,7 @@ describe("PI WEB status", () => {
 
     expect(status.components.web.installation).toEqual({ kind: "docker", path: "/srv/pi-web-docker", dockerMode: "runtime" });
     expect(status.commands).toEqual({
-      update: "pi-web-docker update",
+      update: `'${process.execPath}' '${fileURLToPath(new URL("../../dist/cli.js", import.meta.url))}' update`,
       restart: "pi-web-docker restart",
       restartWeb: "pi-web-docker restart-web",
       restartSessiond: "pi-web-docker restart-sessiond",
@@ -339,7 +475,7 @@ describe("PI WEB status", () => {
     const status = await getPiWebStatus(daemon);
 
     expect(status.commands).toEqual({
-      update: "pi-web-docker --dev update",
+      update: `'${process.execPath}' '${fileURLToPath(new URL("../../dist/cli.js", import.meta.url))}' update`,
       restart: "pi-web-docker --dev restart",
       restartWeb: "pi-web-docker --dev restart-web",
       restartSessiond: "pi-web-docker --dev restart-sessiond",
@@ -358,7 +494,7 @@ describe("PI WEB status", () => {
     const status = await getPiWebStatus(daemon);
 
     expect(status.components.web.installation).toEqual({ kind: "docker", path: "/workspace/pi-web", dockerMode: "dev" });
-    expect(status.commands.update).toBe("pi-web-docker --dev update");
+    expect(status.commands.update).toBe(`'${process.execPath}' '${fileURLToPath(new URL("../../dist/cli.js", import.meta.url))}' update`);
     expect(status.commands.status).toBe("pi-web-docker --dev status");
   });
 
@@ -381,13 +517,10 @@ describe("PI WEB status", () => {
   });
 });
 
-function activeProfile(revisionCharacter: string, command: string, dir: string) {
+function activeProfile(dir: string) {
   return {
-    schemaVersion: 1 as const,
-    revision: `sha256:${revisionCharacter.repeat(64)}`,
-    command,
+    schemaVersion: 2 as const,
     dir,
-    sessionDirEnvKeys: ["PI_WEB_AGENT_SESSION_DIR"],
   };
 }
 
@@ -438,8 +571,8 @@ async function installSystemdServiceFiles(home: string, names: string[]): Promis
   await Promise.all(names.map((name) => writeFile(join(dir, name), "")));
 }
 
-async function installConfiguredPiWebPackage(agentDir: string): Promise<void> {
-  await writeFile(join(agentDir, "settings.json"), `${JSON.stringify({ packages: [process.cwd()] }, null, 2)}\n`, "utf8");
+async function installConfiguredPiWebPackage(agentDir: string, packagePath: string = process.cwd()): Promise<void> {
+  await writeFile(join(agentDir, "settings.json"), `${JSON.stringify({ packages: [packagePath] }, null, 2)}\n`, "utf8");
 }
 
 async function installExecutable(dir: string, name: string): Promise<void> {

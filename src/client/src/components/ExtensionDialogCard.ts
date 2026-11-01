@@ -1,6 +1,13 @@
-import { LitElement, css, html, type PropertyValues, type TemplateResult } from "lit";
+import { LocalizationController } from "../localization/browser";
+import { extensionDialogMessages as messages } from "../extensionDialogMessages";
+import { stylesheetIntegrationCapability } from "../plugins/styles";
+import { LitElement, css, html, svg, type PropertyValues, type TemplateResult } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { ifDefined } from "lit/directives/if-defined.js";
+import { uiButtonStyles } from "./ui/controlStyles";
+import { uiTranscriptStyles } from "./ui/transcriptStyles";
+import { uiTranscriptCardStyles } from "./ui/transcriptCardStyles";
+import { uiFormStyles } from "./ui/formStyles";
 import {
   EXTENSION_DIALOG_INPUT_MAX_LENGTH,
   type ExtensionDialogAnswer,
@@ -17,30 +24,25 @@ const COUNTDOWN_TICK_MS = 1_000;
 
 /** Header status label for a closed extension dialog. */
 export function extensionDialogCloseLabel(reason: ExtensionDialogCloseReason): string {
-  switch (reason) {
-    case "answered": return "Answered";
-    case "cancelled": return "Cancelled";
-    case "timeout": return "Timed out";
-    case "aborted": return "Aborted";
-    case "session-ended": return "Session ended";
-  }
+  return messages.t(reason);
 }
 
-/** One-line summary of what a closed dialog resolved to, for the outcome card. */
-export function extensionDialogCloseSummary(closed: ClosedExtensionDialog): string {
+/** Input answers stay hidden unless the user explicitly reveals this card's answer. */
+export function extensionDialogCloseSummary(closed: ClosedExtensionDialog, revealInputAnswer = false): string {
   switch (closed.reason) {
     case "answered": {
       const answer = closed.answer;
       // An answered close without an answer value breaks the wire contract;
       // the card still renders rather than crashing the transcript.
-      if (answer === undefined) return "Closed without an answer.";
-      if (typeof answer === "boolean") return `Answered: ${answer ? "Yes" : "No"}`;
-      return answer === "" ? "Answered with an empty response." : `Answered: ${answer}`;
+      if (answer === undefined) return messages.t("missingAnswer");
+      if (closed.dialog.kind === "input" && !revealInputAnswer) return messages.t("hiddenAnswer");
+      if (typeof answer === "boolean") return messages.t("booleanAnswer", { answer: answer ? "yes" : "no" });
+      return answer === "" ? messages.t("emptyAnswer") : messages.t("textAnswer", { answer });
     }
-    case "cancelled": return "Dismissed without an answer.";
-    case "timeout": return "No answer was given before the dialog timed out.";
-    case "aborted": return "The run ended before this dialog was answered.";
-    case "session-ended": return "The session ended before this dialog was answered.";
+    case "cancelled": return messages.t("cancelledSummary");
+    case "timeout": return messages.t("timeoutSummary");
+    case "aborted": return messages.t("abortedSummary");
+    case "session-ended": return messages.t("sessionEndedSummary");
   }
 }
 
@@ -54,19 +56,19 @@ export function extensionDialogCountdownText(timeoutAt: string | undefined, nowM
   const deadline = Date.parse(timeoutAt);
   if (!Number.isFinite(deadline)) return undefined;
   const remainingMs = deadline - nowMs;
-  if (remainingMs <= 0) return "Auto-cancel imminent";
+  if (remainingMs <= 0) return messages.t("imminent");
   const seconds = Math.ceil(remainingMs / 1000);
   if (seconds >= 3600) {
     const hours = Math.floor(seconds / 3600);
     // Floor, not round: rounding yields "1h 60m" in the last half-minute of an hour.
     const minutes = Math.floor((seconds % 3600) / 60);
-    return `Auto-cancels in ${String(hours)}h ${String(minutes)}m`;
+    return messages.t("hours", { hours, minutes });
   }
   if (seconds >= 60) {
     const minutes = Math.floor(seconds / 60);
-    return `Auto-cancels in ${String(minutes)}m ${String(seconds % 60)}s`;
+    return messages.t("minutes", { minutes, seconds: seconds % 60 });
   }
-  return `Auto-cancels in ${String(seconds)}s`;
+  return messages.t("seconds", { seconds });
 }
 
 /**
@@ -81,6 +83,12 @@ export function extensionDialogCountdownText(timeoutAt: string | undefined, nowM
  */
 @customElement("extension-dialog-card")
 export class ExtensionDialogCard extends LitElement {
+  constructor() {
+    super();
+    stylesheetIntegrationCapability.createController(this);
+    new LocalizationController(this);
+  }
+
   @property({ attribute: false }) dialog?: PendingExtensionDialog;
   @property({ attribute: false }) outcome?: ClosedExtensionDialog;
   @property({ attribute: false }) onAnswer?: ExtensionDialogAnswerCallback;
@@ -89,6 +97,7 @@ export class ExtensionDialogCard extends LitElement {
 
   @state() private inputValue = "";
   @state() private closing = false;
+  @state() private answerVisible = false;
   @state() private countdownNow = 0;
   private dialogIdentity: string | undefined;
   private countdownTimer: number | undefined;
@@ -99,6 +108,7 @@ export class ExtensionDialogCard extends LitElement {
   }
 
   override disconnectedCallback(): void {
+    this.answerVisible = false;
     this.stopCountdownTimer();
     super.disconnectedCallback();
   }
@@ -113,6 +123,7 @@ export class ExtensionDialogCard extends LitElement {
       this.dialogIdentity = identity;
       this.inputValue = "";
       this.closing = false;
+      this.answerVisible = false;
     }
     this.syncCountdownTimer();
   }
@@ -126,15 +137,15 @@ export class ExtensionDialogCard extends LitElement {
   private renderOpen(dialog: PendingExtensionDialog): TemplateResult {
     const countdown = extensionDialogCountdownText(dialog.timeoutAt, this.countdownNow === 0 ? Date.now() : this.countdownNow);
     return html`
-      <article class="card open-card" aria-labelledby="extension-dialog-heading">
-        <header class="card-header">
-          <h2 id="extension-dialog-heading">${dialog.title}</h2>
+      <article class="ui-transcript-surface card open-card" aria-labelledby="extension-dialog-heading">
+        <header class="ui-transcript-card-header card-header">
+          <h2 id="extension-dialog-heading" dir="auto">${dialog.title}</h2>
           ${countdown === undefined
             ? null
             // Decorative only — no live region: a polite region would queue one
             // announcement per second. The daemon-owned dialog.closed event is
             // the real signal, and the settled card announces the outcome.
-            : html`<span class="header-status countdown">${countdown}</span>`}
+            : html`<span class="ui-transcript-card-status header-status countdown">${countdown}</span>`}
         </header>
         ${this.renderOpenBody(dialog)}
       </article>
@@ -149,24 +160,24 @@ export class ExtensionDialogCard extends LitElement {
 
   private renderConfirmBody(dialog: PendingExtensionDialog): TemplateResult {
     return html`
-      ${dialog.message === undefined ? null : html`<p class="dialog-message">${dialog.message}</p>`}
+      ${dialog.message === undefined ? null : html`<p class="dialog-message" dir="auto">${dialog.message}</p>`}
       <footer class="dialog-footer">
-        <button class="secondary-action" type="button" ?disabled=${this.closing} @click=${() => { this.cancelDialog(dialog); }}>Cancel</button>
-        <button class="secondary-action" type="button" ?disabled=${this.closing} @click=${() => { this.answerDialog(dialog, false); }}>No</button>
-        <button class="primary-action" type="button" ?disabled=${this.closing} @click=${() => { this.answerDialog(dialog, true); }}>Yes</button>
+        <button class="ui-button ui-button--compact secondary-action" type="button" ?disabled=${this.closing} @click=${() => { this.cancelDialog(dialog); }}>${messages.t("cancel")}</button>
+        <button class="ui-button ui-button--compact secondary-action" type="button" ?disabled=${this.closing} @click=${() => { this.answerDialog(dialog, false); }}>${messages.t("no")}</button>
+        <button class="ui-button ui-button--primary primary-action" type="button" ?disabled=${this.closing} @click=${() => { this.answerDialog(dialog, true); }}>${messages.t("yes")}</button>
       </footer>
     `;
   }
 
   private renderSelectBody(dialog: PendingExtensionDialog): TemplateResult {
     return html`
-      <div class="dialog-options" role="group" aria-label="Choices">
+      <div class="dialog-options" role="group" aria-label=${messages.t("choices")}>
         ${(dialog.options ?? []).map((option) => html`
-          <button class="option-button" type="button" ?disabled=${this.closing} @click=${() => { this.answerDialog(dialog, option); }}>${option}</button>
+          <button class="ui-button option-button" dir="auto" type="button" ?disabled=${this.closing} @click=${() => { this.answerDialog(dialog, option); }}>${option}</button>
         `)}
       </div>
       <footer class="dialog-footer">
-        <button class="secondary-action" type="button" ?disabled=${this.closing} @click=${() => { this.cancelDialog(dialog); }}>Cancel</button>
+        <button class="ui-button ui-button--compact secondary-action" type="button" ?disabled=${this.closing} @click=${() => { this.cancelDialog(dialog); }}>${messages.t("cancel")}</button>
       </footer>
     `;
   }
@@ -175,10 +186,11 @@ export class ExtensionDialogCard extends LitElement {
     return html`
       <form class="dialog-input-form" @submit=${(event: SubmitEvent) => { this.submitInput(event, dialog); }}>
         <input
-          class="dialog-input"
+          class="ui-input dialog-input"
           type="text"
           name="dialog-answer"
-          aria-label="Your answer"
+          dir="auto"
+          aria-label=${messages.t("yourAnswer")}
           placeholder=${ifDefined(dialog.placeholder)}
           maxlength=${String(EXTENSION_DIALOG_INPUT_MAX_LENGTH)}
           .value=${this.inputValue}
@@ -186,24 +198,43 @@ export class ExtensionDialogCard extends LitElement {
           @input=${(event: Event) => { this.changeInput(event); }}
         />
         <footer class="dialog-footer">
-          <button class="secondary-action" type="button" ?disabled=${this.closing} @click=${() => { this.cancelDialog(dialog); }}>Cancel</button>
-          <button class="primary-action" type="submit" ?disabled=${this.closing}>${this.closing ? "Sending…" : "Send"}</button>
+          <button class="ui-button ui-button--compact secondary-action" type="button" ?disabled=${this.closing} @click=${() => { this.cancelDialog(dialog); }}>${messages.t("cancel")}</button>
+          <button class="ui-button ui-button--primary primary-action" type="submit" ?disabled=${this.closing}>${messages.t(this.closing ? "sending" : "send")}</button>
         </footer>
       </form>
     `;
   }
 
   private renderClosed(closed: ClosedExtensionDialog): TemplateResult {
+    const canReveal = closed.reason === "answered" && closed.dialog.kind === "input" && closed.answer !== undefined;
+    const visibilityLabel = messages.t(this.answerVisible ? "hideAnswer" : "seeAnswer");
     return html`
-      <article class="card closed-card" aria-labelledby="extension-dialog-closed-heading">
-        <header class="card-header">
-          <h2 id="extension-dialog-closed-heading">${closed.dialog.title}</h2>
-          <span class=${`header-status ${closed.reason}`}>${extensionDialogCloseLabel(closed.reason)}</span>
+      <article class="ui-transcript-surface card closed-card" aria-labelledby="extension-dialog-closed-heading">
+        <header class="ui-transcript-card-header card-header">
+          <h2 id="extension-dialog-closed-heading" dir="auto">${closed.dialog.title}</h2>
+          <span class=${`ui-transcript-card-status header-status ${closed.reason} ${closed.reason === "answered" ? "ui-transcript-card-status--success" : closed.reason === "cancelled" ? "" : "ui-transcript-card-status--warning"}`}>${extensionDialogCloseLabel(closed.reason)}</span>
+          <div class="closed-actions">
+            ${canReveal ? html`
+              <button
+                class="ui-button ui-button--compact ui-button--icon answer-visibility"
+                type="button"
+                aria-label=${visibilityLabel}
+                title=${visibilityLabel}
+                aria-expanded=${String(this.answerVisible)}
+                aria-controls="extension-dialog-answer"
+                @click=${() => { this.answerVisible = !this.answerVisible; }}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  ${this.answerVisible
+                    ? svg`<path d="m3 3 18 18M10.6 10.6a2 2 0 0 0 2.8 2.8M9.9 5.2A10 10 0 0 1 12 5c6 0 10 7 10 7a18 18 0 0 1-3 3.8M6.2 6.2A18 18 0 0 0 2 12s4 7 10 7a10 10 0 0 0 5.8-1.8" />`
+                    : svg`<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z" /><circle cx="12" cy="12" r="3" />`}
+                </svg>
+              </button>
+            ` : null}
+            <button class="ui-button ui-button--compact secondary-action" type="button" @click=${() => { this.dismissClosed(closed); }}>${messages.t("dismiss")}</button>
+          </div>
         </header>
-        <p class="closed-summary">${extensionDialogCloseSummary(closed)}</p>
-        <footer class="dialog-footer">
-          <button class="secondary-action" type="button" @click=${() => { this.dismissClosed(closed); }}>Dismiss</button>
-        </footer>
+        <p id="extension-dialog-answer" class="closed-summary" dir="auto">${extensionDialogCloseSummary(closed, this.answerVisible)}</p>
       </article>
     `;
   }
@@ -269,38 +300,19 @@ export class ExtensionDialogCard extends LitElement {
     this.countdownTimer = undefined;
   }
 
-  static override styles = css`
+  static override styles = [uiButtonStyles, uiFormStyles, uiTranscriptStyles, uiTranscriptCardStyles, css`
     :host {
       display: block;
       box-sizing: border-box;
       width: 100%;
       margin: 0 0 14px;
       color: var(--pi-text);
-      font: 14px system-ui, sans-serif;
+      font: 14px var(--pi-font, system-ui, sans-serif);
       container-type: inline-size;
-    }
-    .card {
-      border: 1px solid var(--pi-border);
-      border-radius: 10px;
-      background: var(--pi-surface);
-    }
-    .card-header {
-      position: sticky;
-      top: var(--pi-chat-sticky-top, 0px);
-      z-index: 6;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      min-height: 22px;
-      padding: 8px 16px 7px;
-      border-bottom: 1px solid var(--pi-border-muted);
-      border-radius: 9px 9px 0 0;
-      background: var(--pi-surface);
-      box-shadow: 0 8px 18px var(--pi-shadow-soft);
     }
     h2, p { margin-top: 0; }
     h2 {
+      flex: 1 1 0;
       min-width: 0;
       margin-bottom: 0;
       font-size: 14px;
@@ -308,60 +320,41 @@ export class ExtensionDialogCard extends LitElement {
       line-height: 1.35;
       overflow-wrap: anywhere;
     }
-    .header-status { flex: 0 0 auto; color: var(--pi-muted); font-size: 11px; text-align: end; }
-    .header-status.answered { color: var(--pi-success); }
-    .header-status.timeout, .header-status.aborted, .header-status.session-ended { color: var(--pi-warning); }
+    .header-status { min-width: 0; max-inline-size: 50%; overflow-wrap: anywhere; }
+    .closed-card .card-header { gap: 8px; padding-block: 6px; }
+    .closed-actions { display: flex; flex: 0 1 auto; min-width: 0; }
+    .closed-actions .secondary-action { overflow-wrap: anywhere; }
+    .answer-visibility { flex: 0 0 auto; }
     .dialog-message {
       margin: 0;
       padding: 12px 16px;
       line-height: 1.4;
       overflow-wrap: anywhere;
     }
-    .dialog-options { display: grid; gap: 7px; padding: 12px 16px; }
+    .dialog-options { display: grid; gap: 0; padding: 12px 16px; }
     .option-button {
       display: block;
       width: 100%;
+      color: var(--pi-text);
       text-align: start;
       line-height: 1.35;
       overflow-wrap: anywhere;
     }
-    .option-button:hover:not(:disabled) { border-color: var(--pi-accent); background: var(--pi-surface-hover); }
     .dialog-input-form { display: grid; }
     .dialog-input {
-      box-sizing: border-box;
       width: calc(100% - 32px);
       margin: 12px 16px 0;
-      border: 1px solid var(--pi-border);
-      border-radius: 8px;
-      background: var(--pi-bg);
-      color: var(--pi-text);
-      padding: 8px;
-      font: var(--pi-control-font-size, 16px)/1.4 var(--pi-control-font-family, system-ui, sans-serif);
     }
     .dialog-footer {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: flex-end;
-      gap: 8px;
+      gap: 0;
       border-top: 1px solid var(--pi-border-muted);
       padding: 12px 16px;
     }
     .dialog-message + .dialog-footer, .dialog-options + .dialog-footer { border-top: 0; }
-    button {
-      border: 1px solid var(--pi-border);
-      border-radius: 8px;
-      background: var(--pi-surface);
-      color: var(--pi-text);
-      padding: 7px 12px;
-      font: inherit;
-      cursor: pointer;
-    }
-    button:hover:not(:disabled) { background: var(--pi-surface-hover); }
-    button:disabled { cursor: wait; opacity: .65; }
-    button:focus-visible, .dialog-input:focus-visible { outline: 2px solid var(--pi-accent); outline-offset: 2px; }
-    .primary-action { border-color: var(--pi-accent); background: var(--pi-accent); color: var(--pi-accent-contrast, white); font-weight: 650; }
-    .primary-action:hover:not(:disabled) { background: color-mix(in srgb, var(--pi-accent) 86%, white); }
     .closed-summary {
       margin: 0;
       padding: 12px 16px;
@@ -371,10 +364,7 @@ export class ExtensionDialogCard extends LitElement {
       white-space: pre-wrap;
       overflow-wrap: anywhere;
     }
-    @container (max-width: 580px) {
-      .primary-action { min-height: 42px; }
-    }
-  `;
+  `];
 }
 
 declare global {
