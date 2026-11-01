@@ -1,16 +1,29 @@
+// @vitest-environment happy-dom
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppTab, AppTabLocation, AppTabsState } from "../openSessionTabs";
+import { PluginRegistry } from "../plugins/registry";
 import { PiWebApp } from "./PiWebApp";
 
-afterEach(() => {
+const apps = new Set<PiWebApp>();
+
+afterEach(async () => {
+  for (const app of apps) {
+    const plugins: unknown = Reflect.get(app, "plugins");
+    if (!(plugins instanceof PluginRegistry)) throw new Error("PiWebApp plugin registry was unavailable");
+    await plugins.dispose();
+  }
+  apps.clear();
+  document.body.replaceChildren();
+  localStorage.clear();
+  sessionStorage.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
 describe("PiWebApp cross-device app-tab wiring", () => {
   it("selects the neighboring tab when a remote update closes the active tab", async () => {
-    installBrowserGlobals();
-    const app = new PiWebApp();
+    const app = await createApp();
     const active = tab("active", "one");
     const neighbor = tab("neighbor", "two");
     applyAppTabsState(app, { tabs: [active, neighbor], activeTabId: active.id });
@@ -23,8 +36,7 @@ describe("PiWebApp cross-device app-tab wiring", () => {
   });
 
   it("does not write a replacement tab when a remote update removes every tab", async () => {
-    installBrowserGlobals();
-    const app = new PiWebApp();
+    const app = await createApp();
     const active = tab("active", "one");
     applyAppTabsState(app, { tabs: [active], activeTabId: active.id });
     const replaceAllAppTabsWithBlank = vi.fn();
@@ -40,17 +52,14 @@ describe("PiWebApp cross-device app-tab wiring", () => {
   });
 });
 
-function installBrowserGlobals(): void {
-  const storage = { getItem: () => null, setItem: () => undefined, removeItem: () => undefined };
-  vi.stubGlobal("window", {
-    location: { href: "https://pi.example.test/", search: "" },
-    history: { replaceState: () => undefined, pushState: () => undefined },
-    localStorage: storage,
-    sessionStorage: storage,
-    matchMedia: () => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }),
-  });
-  vi.stubGlobal("localStorage", storage);
-  vi.stubGlobal("sessionStorage", storage);
+async function createApp(): Promise<PiWebApp> {
+  // Keep module-relative assets on the browser HTTP(S) boundary, not Node file URLs.
+  const app = new PiWebApp();
+  apps.add(app);
+  const ready: unknown = Reflect.get(app, "builtInPluginsReady");
+  if (!(ready instanceof Promise)) throw new Error("PiWebApp built-in plugin readiness was unavailable");
+  await ready;
+  return app;
 }
 
 function applyAppTabsState(app: PiWebApp, state: AppTabsState): void {

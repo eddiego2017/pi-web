@@ -30,6 +30,37 @@ describe("AppTabStore", () => {
     expect(store.state()).toMatchObject({ activeTabId: "server-tab", tabs: [{ id: "server-tab", sessionId: "one" }] });
   });
 
+  it("rejects a late older snapshot without changing the window's active tab", async () => {
+    let finishOlder: ((snapshot: AppTabsSnapshot) => void) | undefined;
+    const older = new Promise<AppTabsSnapshot>((resolve) => { finishOlder = resolve; });
+    let reads = 0;
+    const api: AppTabsApi = {
+      snapshot: () => ++reads === 1 ? older : Promise.resolve({ revision: 2, tabs: [appTab("newer", location("two"))] }),
+      replace: () => Promise.reject(new Error("Unexpected mutation")),
+    };
+    const store = new AppTabStore({ api });
+    const staleRefresh = store.refresh();
+    await store.refresh();
+    finishOlder?.({ revision: 1, tabs: [appTab("older", location("one"))] });
+    await staleRefresh;
+    expect(store.state()).toMatchObject({ activeTabId: "newer", tabs: [{ id: "newer", sessionId: "two" }] });
+  });
+
+  it("retains repeated contribution query values across server projection and detached reads", async () => {
+    const candidate = appTab("tab", location("one"));
+    candidate.navigation.surface.contributionQuery = {
+      "pi-web.files.workspace.files--file": "src/main.ts",
+      "pi-web.terminal.workspace.terminal--terminal": "terminal-1",
+      "git.workspace.git--diff": ["one.ts", "two.ts"],
+    };
+    const store = new AppTabStore({ api: controlledApi({ revision: 1, tabs: [candidate] }) });
+    await store.refresh();
+    const values = store.state().tabs[0]?.navigation.surface.contributionQuery?.["git.workspace.git--diff"];
+    if (!Array.isArray(values)) throw new Error("Expected repeated query values");
+    values.push("mutated.ts");
+    expect(store.state().tabs[0]?.navigation.surface).toEqual(candidate.navigation.surface);
+  });
+
   it("rebases pending local mutations after losing a compare-and-set race", async () => {
     let attempts = 0;
     const requests: AppTabsReplaceRequest[] = [];
@@ -147,9 +178,9 @@ describe("app tab presentation", () => {
   it("opens a switched tab in chat while retaining its workspace surface", () => {
     const candidate = appTab("tab", {
       ...location("one"),
-      navigation: { ...location("one").navigation, tool: "core:workspace.files", view: "core:workspace.files", surface: { selectedFilePath: "src/main.ts" } },
+      navigation: { ...location("one").navigation, tool: "pi-web.files:workspace.files", view: "workspace", surface: { contributionQuery: { "pi-web.files.workspace.files--file": "src/main.ts" } } },
     });
-    expect(navigationForAppTab(candidate)).toMatchObject({ tool: "core:workspace.files", view: "chat", surface: { selectedFilePath: "src/main.ts" } });
+    expect(navigationForAppTab(candidate)).toMatchObject({ tool: "pi-web.files:workspace.files", view: "chat", surface: { contributionQuery: { "pi-web.files.workspace.files--file": "src/main.ts" } } });
   });
 });
 
@@ -161,12 +192,12 @@ describe("appTabLocationFromState", () => {
       selectedProject: project("project"),
       selectedWorkspace: workspace("workspace", "project"),
       selectedSession: session("session"),
-      mainView: "core:workspace.git",
-      workspaceTool: "core:workspace.git",
-      selectedFilePath: "src/main.ts",
+      mainView: "workspace",
+      workspaceTool: "git:workspace.git",
     };
-    expect(appTabLocationFromState(state)).toMatchObject({ machineId: "remote", projectId: "project", workspaceId: "workspace", sessionId: "session", navigation: { sessionId: "session", surface: { selectedFilePath: "src/main.ts" } } });
-    expect(blankAppTabLocationFromState(state)).toMatchObject({ machineId: "remote", projectId: "project", workspaceId: "workspace", sessionId: undefined, navigation: { sessionId: undefined, view: "chat" } });
+    expect(appTabLocationFromState(state, state.selectedSession, { "pi-web.files.workspace.files--file": "src/main.ts" })).toMatchObject({ machineId: "remote", projectId: "project", workspaceId: "workspace", sessionId: "session", navigation: { sessionId: "session", surface: { contributionQuery: { "pi-web.files.workspace.files--file": "src/main.ts" } } } });
+    const query = { "pi-web.files.workspace.files--file": "src/main.ts", "pi-web.terminal.workspace.terminal--terminal": "terminal-1" };
+    expect(blankAppTabLocationFromState(state, query)).toMatchObject({ machineId: "remote", projectId: "project", workspaceId: "workspace", sessionId: undefined, navigation: { sessionId: undefined, sessionSpecified: true, view: "chat", surface: { contributionQuery: query } } });
   });
 });
 
@@ -200,7 +231,7 @@ function location(sessionId: string, machineId = "local"): AppTabLocation {
     sessionPath: `/tmp/project/.pi/sessions/${sessionId}`,
     sessionName: sessionId,
     firstMessage: "",
-    navigation: { machineId, projectId: "project", workspaceId: "workspace", sessionId, tool: "core:workspace.files", view: "chat", surface: {} },
+    navigation: { machineId, projectId: "project", workspaceId: "workspace", sessionId, tool: "pi-web.files:workspace.files", view: "chat", surface: {} },
   };
 }
 

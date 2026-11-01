@@ -1,62 +1,83 @@
 import { resolveAppUrl } from "../appUrl";
 
-export interface RequestOptions {
-  signal?: AbortSignal;
-  timeoutMs?: number;
-}
+/** A response-backed API failure, retaining the status needed at an ownership boundary. */
+export class HttpRequestError extends Error {
+  override name = "HttpRequestError";
 
-export async function request<T>(url: string, parse: (value: unknown) => T, init?: RequestInit, options?: RequestOptions): Promise<T> {
-  const headers = new Headers(init?.headers);
-  if (init?.body !== undefined && !headers.has("content-type")) headers.set("content-type", "application/json");
-  const timeout = requestTimeout(options);
-  try {
-    const response = await fetch(resolveAppUrl(url), { ...init, ...(timeout.signal === undefined ? {} : { signal: timeout.signal }), headers });
-    if (!response.ok) {
-      const body: unknown = await response.json().catch((): unknown => ({}));
-      throw new Error(errorMessage(body) ?? response.statusText);
-    }
-    const body: unknown = await response.json();
-    return parse(body);
-  } catch (error) {
-    if (timeout.didExpire()) throw new Error(`Request timed out after ${formatDuration(options?.timeoutMs ?? 0)}`, { cause: error });
-    throw error;
-  } finally {
-    timeout.dispose();
+  constructor(message: string, readonly status: number, options: ErrorOptions = {}) {
+    super(message, options);
   }
 }
 
-interface RequestTimeout {
-  signal?: AbortSignal;
-  didExpire: () => boolean;
-  dispose: () => void;
+/** A browser transport failure, distinct from HTTP, cancellation, and parsing failures. */
+export class NetworkRequestError extends Error {
+  override name = "NetworkRequestError";
+
+  constructor(message: string, options: ErrorOptions = {}) {
+    super(message, options);
+  }
 }
 
-function requestTimeout(options: RequestOptions | undefined): RequestTimeout {
-  const timeoutMs = options?.timeoutMs;
-  const sourceSignal = options?.signal;
-  if (timeoutMs === undefined) return { ...(sourceSignal === undefined ? {} : { signal: sourceSignal }), didExpire: () => false, dispose: () => undefined };
-
-  const controller = new AbortController();
-  let expired = false;
-  const abortFromSource = () => { controller.abort(sourceSignal?.reason); };
-  if (sourceSignal?.aborted === true) abortFromSource();
-  else sourceSignal?.addEventListener("abort", abortFromSource, { once: true });
-  const timer = globalThis.setTimeout(() => {
-    expired = true;
-    controller.abort();
-  }, timeoutMs);
-  return {
-    signal: controller.signal,
-    didExpire: () => expired,
-    dispose: () => {
-      globalThis.clearTimeout(timer);
-      sourceSignal?.removeEventListener("abort", abortFromSource);
-    },
-  };
+export interface RequestOptions extends RequestInit {
+  /** Opt-in transport deadline, including response body reads. No retries. */
+  timeoutMs?: number;
 }
 
-function formatDuration(milliseconds: number): string {
-  return milliseconds % 1000 === 0 ? `${String(milliseconds / 1000)} seconds` : `${String(milliseconds)} ms`;
+export async function request<T>(url: string, parse: (value: unknown) => T, options?: RequestOptions): Promise<T> {
+  const { timeoutMs, ...init } = options ?? {};
+  const controller = timeoutMs === undefined ? undefined : new AbortController();
+  const signal = controller?.signal ?? init.signal ?? undefined;
+  const abort = () => controller?.abort(init.signal?.reason);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const headers = new Headers(init.headers);
+  if (init.body !== undefined && !headers.has("content-type")) headers.set("content-type", "application/json");
+  const requestUrl = resolveAppUrl(url);
+  let body: unknown;
+  try {
+    if (controller !== undefined && timeoutMs !== undefined) {
+      if (init.signal?.aborted === true) abort();
+      else init.signal?.addEventListener("abort", abort, { once: true });
+      timer = setTimeout(() => {
+        controller.abort(new NetworkRequestError(`Request timed out after ${String(timeoutMs)}ms: ${url}`));
+      }, timeoutMs);
+    }
+    signal?.throwIfAborted();
+    const transport = (async () => {
+      const response = await fetch(requestUrl, { ...init, headers, ...(signal === undefined ? {} : { signal }) });
+      if (!response.ok) {
+        const errorBody: unknown = await response.json().catch((): unknown => ({}));
+        throw new HttpRequestError(errorMessage(errorBody) ?? response.statusText, response.status);
+      }
+      const body: unknown = await response.json();
+      return body;
+    })();
+    // Racing also bounds transports that do not promptly settle after abort.
+    body = signal === undefined ? await transport : await Promise.race([
+      transport,
+      new Promise<never>((_resolve, reject) => {
+        onAbort = () => {
+          // AbortSignal reasons may be arbitrary caller-provided values.
+          // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+          reject(signal.reason);
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        if (signal.aborted) onAbort();
+      }),
+    ]);
+  } catch (error) {
+    if (signal?.aborted === true) throw signal.reason;
+    if (error instanceof TypeError && error.name !== "AbortError") {
+      throw new NetworkRequestError(error.message, { cause: error });
+    }
+    throw error;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    init.signal?.removeEventListener("abort", abort);
+    if (onAbort !== undefined) signal?.removeEventListener("abort", onAbort);
+  }
+  // Parser TypeErrors are not transport failures and must never become retryable.
+  return parse(body);
 }
 
 function errorMessage(value: unknown): string | undefined {

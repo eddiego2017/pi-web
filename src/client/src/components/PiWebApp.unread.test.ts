@@ -1,11 +1,11 @@
+// @vitest-environment happy-dom
 import type { TemplateResult } from "lit";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Machine, Project, SessionInfo, SessionUnreadEvent, SessionUnreadSummary, Workspace } from "../api";
+import type { Machine, SessionInfo, SessionStatus, SessionUnreadEvent, SessionUnreadSummary } from "../api";
 import { initialAppState, type AppState } from "../appState";
 import type { BrowserRealtimeEvent } from "../sessionSocket";
-import type { UnreadPresence } from "../unreadPresence";
 import type { AppMobileMainTab } from "./appShell/AppMobileMainTabs";
-// Template inspection is proportionate here because this node-environment test
+// Template inspection is retained here because the existing unmounted harness
 // verifies only PiWebApp's unread-state property wiring into navigation.
 import { templateValueAfterMarker } from "../templateInspection.testSupport";
 import { PiWebApp } from "./PiWebApp";
@@ -35,6 +35,7 @@ describe("PiWebApp session unread wiring", () => {
     expect([...navigationUnreadSessionIds(app)]).toEqual([background.id]);
     expect(fetchMock).not.toHaveBeenCalled();
     exposeSelectedChat(app);
+    await incorporateSelectedCompletion(app, background);
     await vi.waitFor(() => { expect(navigationUnreadSessionIds(app).size).toBe(0); });
     expect(mobileNavigationTab(app)).not.toHaveProperty("badge");
 
@@ -66,6 +67,7 @@ describe("PiWebApp session unread wiring", () => {
     expect([...navigationUnreadSessionIds(app)]).toEqual([selected.id]);
     expect(fetchMock).not.toHaveBeenCalled();
 
+    await incorporateSelectedCompletion(app, selected);
     documentState.visible = true;
     documentState.focused = true;
     setState(app, { error: "refresh" });
@@ -86,6 +88,7 @@ describe("PiWebApp session unread wiring", () => {
     expect([...navigationUnreadSessionIds(app)]).toEqual([selected.id]);
     expect(fetchMock).not.toHaveBeenCalled();
 
+    await incorporateSelectedCompletion(app, selected);
     setMobileNavigationLayout(app, false);
     invokeUpdated(app);
     await vi.waitFor(() => { expect(navigationUnreadSessionIds(app).size).toBe(0); });
@@ -106,30 +109,81 @@ describe("PiWebApp session unread wiring", () => {
     expect([...navigationUnreadSessionIds(app)]).toEqual([selected.id]);
     expect(fetchMock).not.toHaveBeenCalled();
 
+    await incorporateSelectedCompletion(app, selected);
     modalOpen = false;
     invokeUpdated(app);
     await vi.waitFor(() => { expect(navigationUnreadSessionIds(app).size).toBe(0); });
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
-  it("does not acknowledge a selected chat hidden behind the open-tabs dialog", async () => {
+  it("does not clear a new completion using the original join readiness", async () => {
     const fetchMock = stubJsonFetch({ catalogId: "catalog-a", catalogRevision: 2, sessions: [] });
     const app = createApp();
     enableUnread(app);
     const selected = session("selected");
     setAppState(app, { ...initialAppState(), sessions: [selected], selectedSession: selected, mainView: "chat" });
     exposeSelectedChat(app);
-    if (!Reflect.set(app, "isRenderedModalOpen", () => Reflect.get(app, "openSessionsDialogOpen") === true)) throw new Error("Could not control the rendered-modal boundary");
-    if (!Reflect.set(app, "openSessionsDialogOpen", true)) throw new Error("Could not open the tabs dialog");
-
     handleRealtimeEvent(app, unreadEvent(1, unreadSummary(selected, 1)));
-    expect([...navigationUnreadSessionIds(app)]).toEqual([selected.id]);
-    expect(fetchMock).not.toHaveBeenCalled();
-
-    if (!Reflect.set(app, "openSessionsDialogOpen", false)) throw new Error("Could not close the tabs dialog");
     invokeUpdated(app);
-    await vi.waitFor(() => { expect(navigationUnreadSessionIds(app).size).toBe(0); });
+    expect(fetchMock).not.toHaveBeenCalled();
+    const controller = sessionController(app);
+    expect(Reflect.get(controller, "refreshSelectedSession")).toHaveBeenCalledOnce();
+    await incorporateSelectedCompletion(app, selected);
     expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("does not clear a completion arriving while the snapshot is in flight", async () => {
+    const fetchMock = stubJsonFetch({});
+    const app = createApp();
+    enableUnread(app);
+    const selected = session("selected");
+    setAppState(app, { ...initialAppState(), sessions: [selected], selectedSession: selected, mainView: "chat" });
+    exposeSelectedChat(app);
+    handleRealtimeEvent(app, unreadEvent(1, unreadSummary(selected, 1)));
+    const commit = captureSelectedSnapshot(app, selected);
+    handleRealtimeEvent(app, unreadEvent(2, unreadSummary(selected, 2)));
+    commit();
+    await Promise.resolve();
+    invokeUpdated(app);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect([...navigationUnreadSessionIds(app)]).toEqual([selected.id]);
+  });
+
+  it("waits for render and discards a pending boundary after switching away and back", async () => {
+    const fetchMock = stubJsonFetch({});
+    const app = createApp();
+    enableUnread(app);
+    const selected = session("selected");
+    const other = session("other");
+    setAppState(app, { ...initialAppState(), sessions: [selected, other], selectedSession: selected, mainView: "chat" });
+    exposeSelectedChat(app);
+    handleRealtimeEvent(app, unreadEvent(1, unreadSummary(selected, 1)));
+    const rendered = deferred<boolean>();
+    Object.defineProperty(app, "updateComplete", { value: rendered.promise });
+    captureSelectedSnapshot(app, selected)();
+    expect(fetchMock).not.toHaveBeenCalled();
+    setState(app, { selectedSession: other });
+    setState(app, { selectedSession: selected });
+    exposeSelectedChat(app);
+    rendered.resolve(true);
+    await Promise.resolve();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect([...navigationUnreadSessionIds(app)]).toEqual([selected.id]);
+  });
+
+  it("rejects a snapshot whose messages are replaced before render", async () => {
+    const fetchMock = stubJsonFetch({});
+    const app = createApp();
+    enableUnread(app);
+    const selected = session("selected");
+    setAppState(app, { ...initialAppState(), sessions: [selected], selectedSession: selected, mainView: "chat" });
+    exposeSelectedChat(app);
+    handleRealtimeEvent(app, unreadEvent(1, unreadSummary(selected, 1)));
+    captureSelectedSnapshot(app, selected)();
+    setState(app, { messages: [] });
+    await Promise.resolve();
+    invokeUpdated(app);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("applies another client's authoritative clear without issuing a redundant acknowledgement", () => {
@@ -206,6 +260,40 @@ describe("PiWebApp session unread wiring", () => {
     expect(navigationUnreadSessionIds(app).size).toBe(0);
   });
 
+  it("keeps a manually unread selected chat unread until leaving and returning", async () => {
+    const selected = session("selected");
+    const other = session("other");
+    const marked = { catalogId: "catalog-a", catalogRevision: 1, sessions: [unreadSummary(selected, 1)] };
+    const response = deferred<typeof marked>();
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockImplementationOnce(async () => new Response(JSON.stringify(await response.promise), { status: 200 }))
+      .mockResolvedValue(new Response(JSON.stringify({ catalogId: "catalog-a", catalogRevision: 2, sessions: [] }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const app = createApp();
+    enableUnread(app);
+    setAppState(app, { ...initialAppState(), sessions: [selected, other], selectedSession: selected, mainView: "chat" });
+    exposeSelectedChat(app);
+    const mark = navigationPanelValue(app, ".onMarkSessionUnread=");
+    if (!isMarkSessionRead(mark)) throw new Error("Expected mark-unread callback");
+    mark(selected);
+    // Socket delivery precedes the HTTP response and must not trigger auto-read.
+    handleRealtimeEvent(app, unreadEvent(1, unreadSummary(selected, 1)));
+    await incorporateSelectedCompletion(app, selected);
+    response.resolve(marked);
+    await vi.waitFor(() => { expect([...navigationUnreadSessionIds(app)]).toEqual([selected.id]); });
+    invokeUpdated(app);
+    await Promise.resolve();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://pi.example.test/api/machines/local/sessions/selected/unread");
+    setState(app, { selectedSession: other });
+    setState(app, { selectedSession: selected });
+    exposeSelectedChat(app);
+    await incorporateSelectedCompletion(app, selected);
+    await vi.waitFor(() => { expect(fetchMock).toHaveBeenCalledTimes(2); });
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("https://pi.example.test/api/machines/local/sessions/selected/unread/acknowledge");
+    await vi.waitFor(() => { expect(navigationUnreadSessionIds(app).size).toBe(0); });
+  });
+
   it("acknowledges a session explicitly marked as read from navigation", async () => {
     const fetchMock = stubJsonFetch({ catalogId: "catalog-a", catalogRevision: 2, sessions: [] });
     const app = createApp();
@@ -251,92 +339,11 @@ describe("PiWebApp session unread wiring", () => {
     expect(requests).toContain("https://pi.example.test/api/machines/local/sessions/beta/unread/acknowledge");
     await vi.waitFor(() => { expect(navigationUnreadSessionIds(app).size).toBe(0); });
   });
-
-  it("derives bubble-up unread presence for selected and background machines", () => {
-    stubJsonFetch({ catalogId: "catalog-a", catalogRevision: 2, sessions: [] });
-    const app = createApp();
-    enableUnread(app);
-    const selected = session("selected");
-    setAppState(app, {
-      ...initialAppState(),
-      machines: [machine("local"), machine("remote")],
-      selectedMachine: machine("local"),
-      projects: [project("project-1")],
-      workspaces: [workspace("ws-1", "project-1", "/repo")],
-      workspacesByProjectId: { "project-1": [workspace("ws-1", "project-1", "/repo")] },
-      sessions: [selected],
-      selectedSession: selected,
-      mainView: "chat",
-    });
-
-    handleRealtimeEvent(app, unreadEvent(1, unreadSummary(selected, 1)));
-    expect([...unreadPresence(app).machines]).toEqual(["local"]);
-    expect([...unreadPresence(app).projects]).toEqual(["project-1"]);
-    expect([...unreadPresence(app).workspaces]).toEqual(["ws-1"]);
-
-    const remoteSession = { ...session("remote-session"), cwd: "/unmapped" };
-    handleMachineActivityEvent(app, "remote", unreadEvent(1, unreadSummary(remoteSession, 1)));
-    expect([...unreadPresence(app).machines].sort()).toEqual(["local", "remote"]);
-    // Background cwds never leak into the selected machine's workspace/project rows.
-    expect([...unreadPresence(app).projects]).toEqual(["project-1"]);
-    expect([...unreadPresence(app).workspaces]).toEqual(["ws-1"]);
-  });
-
-  it("recomputes bubble-up presence when workspace data loads after the unread event", () => {
-    stubJsonFetch({ catalogId: "catalog-a", catalogRevision: 2, sessions: [] });
-    const app = createApp();
-    enableUnread(app);
-    const selected = session("selected");
-    setAppState(app, {
-      ...initialAppState(),
-      machines: [machine("local")],
-      selectedMachine: machine("local"),
-      sessions: [selected],
-      selectedSession: selected,
-      mainView: "chat",
-    });
-
-    handleRealtimeEvent(app, unreadEvent(1, unreadSummary(selected, 1)));
-    expect([...unreadPresence(app).machines]).toEqual(["local"]);
-    expect(unreadPresence(app).projects.size).toBe(0);
-    expect(unreadPresence(app).workspaces.size).toBe(0);
-
-    setState(app, {
-      projects: [project("project-1")],
-      workspaces: [workspace("ws-1", "project-1", "/repo")],
-      workspacesByProjectId: { "project-1": [workspace("ws-1", "project-1", "/repo")] },
-    });
-    expect([...unreadPresence(app).projects]).toEqual(["project-1"]);
-    expect([...unreadPresence(app).workspaces]).toEqual(["ws-1"]);
-  });
-
-  it("binds the derived unread presence into the navigation panel", () => {
-    stubJsonFetch({ catalogId: "catalog-a", catalogRevision: 2, sessions: [] });
-    const app = createApp();
-    enableUnread(app);
-    const selected = session("selected");
-    setAppState(app, {
-      ...initialAppState(),
-      machines: [machine("local")],
-      selectedMachine: machine("local"),
-      sessions: [selected],
-      selectedSession: selected,
-      mainView: "chat",
-    });
-
-    handleRealtimeEvent(app, unreadEvent(1, unreadSummary(selected, 1)));
-
-    const bound = navigationPanelValue(app, ".unreadPresence=");
-    if (!isUnreadPresence(bound)) throw new Error("Expected unread presence in navigation");
-    expect(bound).toBe(unreadPresence(app));
-    expect([...bound.machines]).toEqual(["local"]);
-  });
 });
 
 type RenderNavigationPanel = (this: PiWebApp) => TemplateResult;
 type SetAppState = (this: PiWebApp, patch: Partial<AppState>) => void;
 type HandleRealtimeEvent = (this: PiWebApp, machineId: string, event: BrowserRealtimeEvent) => void;
-type HandleMachineActivityEvent = (this: PiWebApp, machineId: string, event: BrowserRealtimeEvent) => void;
 type MobileMainTabs = (this: PiWebApp) => AppMobileMainTab[];
 type UpdatedHook = (this: PiWebApp) => void;
 type DisconnectedHook = (this: PiWebApp) => void;
@@ -366,7 +373,7 @@ function createApp(storedValues: Record<string, string> = {}, mobileNavigation =
     clearInterval: () => undefined,
     clearTimeout: () => undefined,
   });
-  if (typeof document === "undefined") {
+  if (typeof document === "undefined" || "createElement" in document) {
     vi.stubGlobal("document", { baseURI: "https://pi.example.test/", visibilityState: "visible", hasFocus: () => true });
   }
   vi.stubGlobal("requestAnimationFrame", () => 1);
@@ -389,13 +396,11 @@ function handleRealtimeEvent(app: PiWebApp, event: BrowserRealtimeEvent): void {
   method.call(app, "local", event);
 }
 
-function handleMachineActivityEvent(app: PiWebApp, machineId: string, event: BrowserRealtimeEvent): void {
-  const method: unknown = Reflect.get(app, "handleMachineActivityEvent");
-  if (!isHandleMachineActivityEvent(method)) throw new Error("PiWebApp.handleMachineActivityEvent is not callable");
-  method.call(app, machineId, event);
-}
-
 function enableUnread(app: PiWebApp): void {
+  Object.defineProperty(app, "updateComplete", { configurable: true, value: Promise.resolve(true) });
+  const controller: unknown = Reflect.get(app, "sessions");
+  if (typeof controller !== "object" || controller === null) throw new Error("Missing sessions");
+  Reflect.set(controller, "refreshSelectedSession", vi.fn().mockResolvedValue(undefined));
   if (!Reflect.set(app, "unreadConnected", true)) throw new Error("Could not connect PiWebApp unread state");
 }
 
@@ -415,6 +420,39 @@ function exposeSelectedChat(app: PiWebApp): void {
     throw new Error("Could not mark selected chat ready");
   }
   invokeUpdated(app);
+}
+
+function sessionController(app: PiWebApp): object {
+  const controller: unknown = Reflect.get(app, "sessions");
+  if (typeof controller !== "object" || controller === null) throw new Error("Missing session controller");
+  return controller;
+}
+
+function isSnapshotObserver(value: unknown): value is (machineId: string, sessionId: string) => unknown {
+  return typeof value === "function";
+}
+
+function isSnapshotContinuation(value: unknown): value is (status: SessionStatus) => void {
+  return typeof value === "function";
+}
+
+function captureSelectedSnapshot(app: PiWebApp, selected: SessionInfo): () => void {
+  const controller = sessionController(app);
+  const observe: unknown = Reflect.get(controller, "observeSessionSnapshot");
+  if (!isSnapshotObserver(observe)) throw new Error("Missing snapshot observer");
+  const commit: unknown = observe("local", selected.id);
+  if (!isSnapshotContinuation(commit)) throw new Error("Missing snapshot continuation");
+  const status: SessionStatus = {
+    sessionId: selected.id, isStreaming: false, isCompacting: false, isBashRunning: false,
+    pendingMessageCount: 0, queuedMessages: [], cost: 0,
+    tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+  return () => { commit(status); };
+}
+
+async function incorporateSelectedCompletion(app: PiWebApp, selected: SessionInfo): Promise<void> {
+  captureSelectedSnapshot(app, selected)();
+  await Promise.resolve();
 }
 
 function setMobileNavigationLayout(app: PiWebApp, mobile: boolean): void {
@@ -478,19 +516,6 @@ function navigationPanelValue(app: PiWebApp, marker: string): unknown {
   return templateValueAfterMarker(method.call(app), marker);
 }
 
-function unreadPresence(app: PiWebApp): UnreadPresence {
-  const value: unknown = Reflect.get(app, "unreadPresence");
-  if (!isUnreadPresence(value)) throw new Error("Expected derived unread presence on PiWebApp");
-  return value;
-}
-
-function isUnreadPresence(value: unknown): value is UnreadPresence {
-  if (typeof value !== "object" || value === null) return false;
-  return Reflect.get(value, "machines") instanceof Set
-    && Reflect.get(value, "projects") instanceof Set
-    && Reflect.get(value, "workspaces") instanceof Set;
-}
-
 function machine(id: string): Machine {
   return {
     id,
@@ -499,14 +524,6 @@ function machine(id: string): Machine {
     createdAt: "2026-07-20T00:00:00.000Z",
     updatedAt: "2026-07-20T00:00:00.000Z",
   };
-}
-
-function project(id: string): Project {
-  return { id, name: id, path: "/repo", createdAt: "2026-07-20T00:00:00.000Z" };
-}
-
-function workspace(id: string, projectId: string, path: string): Workspace {
-  return { id, projectId, path, label: id, isMain: true, effectiveConfig: {} };
 }
 
 function session(id: string): SessionInfo {
@@ -579,10 +596,6 @@ function isSetAppState(value: unknown): value is SetAppState {
 }
 
 function isHandleRealtimeEvent(value: unknown): value is HandleRealtimeEvent {
-  return typeof value === "function";
-}
-
-function isHandleMachineActivityEvent(value: unknown): value is HandleMachineActivityEvent {
   return typeof value === "function";
 }
 

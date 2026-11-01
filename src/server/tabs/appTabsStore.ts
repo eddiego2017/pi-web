@@ -101,14 +101,33 @@ function parseSurface(value: unknown): AppTabSurfaceDto {
   if (value === undefined) return {};
   const record = requireRecord(value, "Tab surface must be an object");
   return {
-    selectedFilePath: optionalBoundedString(record, "selectedFilePath"),
-    selectedDiffPath: optionalBoundedString(record, "selectedDiffPath"),
-    selectedTerminalId: optionalBoundedString(record, "selectedTerminalId"),
+    contributionQuery: parseContributionQuery(record["contributionQuery"]),
   };
 }
 
 function cloneTab(tab: AppTabDto): AppTabDto {
-  return { ...tab, navigation: { ...tab.navigation, surface: { ...tab.navigation.surface } } };
+  const surface = tab.navigation.surface;
+  return { ...tab, navigation: { ...tab.navigation, surface: {
+    ...surface,
+    ...(surface.contributionQuery === undefined ? {} : { contributionQuery: parseContributionQuery(surface.contributionQuery) }),
+  } } };
+}
+
+function parseContributionQuery(value: unknown): Record<string, string | string[]> | undefined {
+  if (value === undefined) return undefined;
+  const record = requireRecord(value, "Tab contribution query must be an object");
+  const entries = Object.entries(record);
+  if (entries.length > 64) throw new Error("Tab contribution query exceeds its parameter limit");
+  let length = 0;
+  return Object.fromEntries(entries.map(([key, candidate]) => {
+    if (key.length > 256 || !/^[a-z][a-z0-9.-]*\.[a-z][a-z0-9.-]*--[a-z][a-z0-9.-]*$/u.test(key)) throw new Error("Invalid tab contribution query key");
+    const values = typeof candidate === "string" ? [candidate] : candidate;
+    if (!Array.isArray(values) || values.length === 0 || values.length > 16
+      || !values.every((item: unknown): item is string => typeof item === "string" && item.length <= 4096)) throw new Error("Invalid tab contribution query value");
+    length += key.length + values.reduce((total, item) => total + item.length, 0);
+    if (length > 65536) throw new Error("Tab contribution query exceeds its size limit");
+    return [key, typeof candidate === "string" ? candidate : [...values]];
+  }));
 }
 
 function requireRecord(value: unknown, message: string): Record<string, unknown> {

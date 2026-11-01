@@ -19,9 +19,13 @@ describe("AppTabsStore", () => {
     const requestTab = firstTab(request.tabs);
     const snapshotTab = firstTab(result.snapshot.tabs);
     requestTab.machineName = "mutated request";
-    requestTab.navigation.surface.selectedFilePath = "/mutated-request.ts";
+    requestTab.navigation.surface.contributionQuery = { "pi-web.files.workspace.files--file": "mutated-request.ts" };
     snapshotTab.machineName = "mutated snapshot";
-    snapshotTab.navigation.surface.selectedFilePath = "/mutated-snapshot.ts";
+    const snapshotQuery = snapshotTab.navigation.surface.contributionQuery;
+    if (snapshotQuery === undefined) throw new Error("Expected contribution query");
+    const tags = snapshotQuery["pi-web.files.workspace.files--tag"];
+    if (!Array.isArray(tags)) throw new Error("Expected repeated contribution query");
+    tags.push("mutated-snapshot");
 
     expect(result.accepted).toBe(true);
     expect(store.snapshot()).toEqual({ revision: 1, tabs: [appTab("tab-1")] });
@@ -46,6 +50,26 @@ describe("AppTabsStore", () => {
 });
 
 describe("parseAppTabsReplaceRequest", () => {
+  it("round-trips contribution-owned file and terminal state without sharing query arrays", () => {
+    const tab = appTab("tab-1");
+    const parsed = parseAppTabsReplaceRequest({ baseRevision: 0, tabs: [tab] });
+    expect(parsed.tabs).toEqual([tab]);
+    expect(firstTab(parsed.tabs).navigation.surface.contributionQuery?.["pi-web.files.workspace.files--tag"])
+      .not.toBe(tab.navigation.surface.contributionQuery?.["pi-web.files.workspace.files--tag"]);
+  });
+
+  it.each([
+    { "file": "src/main.ts" },
+    { "pi-web.files.workspace.files--file": ["one", 2] },
+    { "pi-web.files.workspace.files--file": "x".repeat(4097) },
+  ])("rejects invalid contribution query state: %j", (contributionQuery) => {
+    const tab = appTab("tab-1");
+    expect(() => parseAppTabsReplaceRequest({
+      baseRevision: 0,
+      tabs: [{ ...tab, navigation: { ...tab.navigation, surface: { contributionQuery } } }],
+    })).toThrow();
+  });
+
   it("rejects duplicate tab ids", () => {
     expect(() => parseAppTabsReplaceRequest({
       baseRevision: 0,
@@ -135,9 +159,13 @@ function appTab(id: string): AppTabDto {
       projectId: "project-1",
       workspaceId: "workspace-1",
       sessionId: "session-1",
-      tool: "chat",
-      view: "session",
-      surface: { selectedFilePath: "/repo/src/index.ts" },
+      tool: "pi-web.files:workspace.files",
+      view: "chat",
+      surface: { contributionQuery: {
+        "pi-web.files.workspace.files--file": "src/index.ts",
+        "pi-web.files.workspace.files--tag": ["one", "two"],
+        "pi-web.terminal.workspace.terminal--terminal": "terminal-1",
+      } },
     },
   };
 }

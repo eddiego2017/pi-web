@@ -107,9 +107,9 @@ function appTab(id: string): AppTabDto {
       projectId: "project-1",
       workspaceId: "workspace-1",
       sessionId: "session-1",
-      tool: "chat",
-      view: "session",
-      surface: { selectedFilePath: "/repo/src/index.ts" },
+      tool: "pi-web.files:workspace.files",
+      view: "chat",
+      surface: { contributionQuery: { "pi-web.files.workspace.files--file": "src/index.ts", "pi-web.terminal.workspace.terminal--terminal": "terminal-1" } },
     },
   };
 }

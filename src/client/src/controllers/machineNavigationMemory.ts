@@ -1,11 +1,14 @@
 import type { AppState } from "../appState";
 import { LOCAL_MACHINE_ID } from "../machineKeys";
-import type { AppRoute } from "../route";
+import { normalizeContributionQueryRecord, type ContributionQueryRecord } from "../namespacedQueryArgs";
+import { parseMainView, type AppRoute } from "../route";
 import { browserSessionStorage, PersistentValueMap, type KeyValueStorage } from "./sessionStorageMemory";
 
+const LEGACY_FILES_QUERY_PARAMETER = "core.workspace.files--file";
+const LEGACY_TERMINAL_QUERY_PARAMETER = "core.workspace.terminal--terminal";
+
 export interface WorkspaceRouteSurface {
-  selectedFilePath?: string | undefined;
-  selectedTerminalId?: string | undefined;
+  contributionQuery?: ContributionQueryRecord | undefined;
 }
 
 export interface MachineNavigationSnapshot {
@@ -13,8 +16,9 @@ export interface MachineNavigationSnapshot {
   projectId?: string | undefined;
   workspaceId?: string | undefined;
   sessionId?: string | undefined;
+  sessionSpecified?: boolean | undefined;
   tool?: AppRoute["tool"];
-  view?: AppState["mainView"] | undefined;
+  view?: AppRoute["view"];
   surface: WorkspaceRouteSurface;
 }
 
@@ -68,18 +72,23 @@ export function emptyMachineNavigationSnapshot(machineId: string): MachineNaviga
   return { machineId, surface: {} };
 }
 
-export function machineNavigationSnapshotFromState(state: AppState): MachineNavigationSnapshot {
+export function machineNavigationSnapshotFromState(
+  state: AppState,
+  contributionQuery: Readonly<ContributionQueryRecord> = {},
+): MachineNavigationSnapshot {
   const hasWorkspace = state.selectedWorkspace !== undefined;
+  const boundedQuery = hasWorkspace ? normalizeContributionQueryRecord(contributionQuery) : {};
+  const selectedSessionId = state.selectedSession?.id;
   return {
     machineId: state.selectedMachine?.id ?? LOCAL_MACHINE_ID,
     projectId: state.selectedProject?.id,
     workspaceId: state.selectedWorkspace?.id,
-    sessionId: state.selectedSession?.id,
+    sessionId: selectedSessionId,
+    sessionSpecified: true,
     tool: state.workspaceTool,
     view: state.mainView,
     surface: {
-      selectedFilePath: hasWorkspace ? state.selectedFilePath : undefined,
-      selectedTerminalId: hasWorkspace ? state.selectedTerminalId : undefined,
+      ...(Object.keys(boundedQuery).length === 0 ? {} : { contributionQuery: boundedQuery }),
     },
   };
 }
@@ -90,16 +99,20 @@ export function routeFromMachineNavigationSnapshot(snapshot: MachineNavigationSn
     projectId: snapshot.projectId,
     workspaceId: snapshot.workspaceId,
     sessionId: snapshot.sessionId,
-    sessionSpecified: true,
+    sessionSpecified: snapshot.sessionSpecified,
     tool: snapshot.tool,
-    view: snapshot.view === "navigation" ? undefined : snapshot.view,
+    view: snapshot.view,
   };
 }
 
 function cloneSnapshot(snapshot: MachineNavigationSnapshot): MachineNavigationSnapshot {
+  const contributionQuery = snapshot.surface.contributionQuery;
   return {
     ...snapshot,
-    surface: { ...snapshot.surface },
+    surface: {
+      ...snapshot.surface,
+      ...(contributionQuery === undefined ? {} : { contributionQuery: normalizeContributionQueryRecord(contributionQuery) }),
+    },
   };
 }
 
@@ -114,6 +127,7 @@ function parseMachineNavigationSnapshot(value: unknown): MachineNavigationSnapsh
     projectId: optionalStringField(value, "projectId"),
     workspaceId: optionalStringField(value, "workspaceId"),
     sessionId: optionalStringField(value, "sessionId"),
+    ...(typeof value["sessionSpecified"] === "boolean" ? { sessionSpecified: value["sessionSpecified"] } : {}),
     ...(tool === undefined ? {} : { tool }),
     ...(view === undefined ? {} : { view }),
     surface: parseWorkspaceRouteSurface(value["surface"]),
@@ -122,15 +136,17 @@ function parseMachineNavigationSnapshot(value: unknown): MachineNavigationSnapsh
 
 function parseWorkspaceRouteSurface(value: unknown): WorkspaceRouteSurface {
   if (!isRecord(value)) return {};
+  const storedContributionQuery = isRecord(value["contributionQuery"]) ? value["contributionQuery"] : {};
+  const legacySelectedFilePath = optionalStringField(value, "selectedFilePath");
+  const legacySelectedTerminalId = optionalStringField(value, "selectedTerminalId");
+  const contributionQuery = normalizeContributionQueryRecord({
+    ...(legacySelectedFilePath === undefined ? {} : { [LEGACY_FILES_QUERY_PARAMETER]: legacySelectedFilePath }),
+    ...(legacySelectedTerminalId === undefined ? {} : { [LEGACY_TERMINAL_QUERY_PARAMETER]: legacySelectedTerminalId }),
+    ...storedContributionQuery,
+  });
   return {
-    selectedFilePath: optionalStringField(value, "selectedFilePath"),
-    selectedTerminalId: optionalStringField(value, "selectedTerminalId"),
+    ...(Object.keys(contributionQuery).length === 0 ? {} : { contributionQuery }),
   };
-}
-
-function parseMainView(value: string | undefined): AppState["mainView"] | undefined {
-  if (value === "navigation" || value === "chat") return value;
-  return parseQualifiedId(value);
 }
 
 type QualifiedRouteId = NonNullable<AppRoute["tool"]>;

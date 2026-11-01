@@ -2,9 +2,16 @@ import { LitElement, css, html } from "lit";
 import { customElement, property } from "lit/decorators.js";
 import type { SessionActivity, SessionStatus } from "../api";
 import { appTabContext, appTabLabel, appTabSignal, type AppTab } from "../openSessionTabs";
+import { stylesheetIntegrationCapability } from "../plugins/styles";
+import "./ModalSurface";
 
 @customElement("open-sessions-dialog")
 export class OpenSessionsDialog extends LitElement {
+  constructor() {
+    super();
+    stylesheetIntegrationCapability.createController(this);
+  }
+
   @property({ attribute: false }) tabs: AppTab[] = [];
   @property() activeTabId = "";
   @property() currentMachineId = "local";
@@ -17,21 +24,10 @@ export class OpenSessionsDialog extends LitElement {
   @property({ attribute: false }) onCloseAll?: () => void;
   @property({ attribute: false }) onCancel?: () => void;
 
-  override connectedCallback(): void {
-    super.connectedCallback();
-    window.addEventListener("keydown", this.onKeyDown);
-  }
-
-  override disconnectedCallback(): void {
-    window.removeEventListener("keydown", this.onKeyDown);
-    super.disconnectedCallback();
-  }
-
   override render() {
     const showMachine = new Set(this.tabs.map((tab) => tab.machineId)).size > 1;
     return html`
-      <div class="backdrop" @mousedown=${() => { this.onCancel?.(); }}>
-        <section role="dialog" aria-modal="true" aria-label="Open tabs" @mousedown=${(event: MouseEvent) => { event.stopPropagation(); }}>
+      <modal-surface .label=${"Open tabs"} .initialFocus=${this.tabs.some((tab) => tab.id === this.activeTabId) ? ".session-row.selected .session-main" : ".new-tab"} .onClose=${this.onCancel}>
           <header>
             <div><h2>Open tabs</h2><small>${this.tabs.length} open</small></div>
             <div class="header-actions">
@@ -65,21 +61,13 @@ export class OpenSessionsDialog extends LitElement {
             })}
           </div>
           <footer><button class="close-all" ?disabled=${this.tabs.length === 0} @click=${() => { this.onCloseAll?.(); }}>Close all tabs</button></footer>
-        </section>
-      </div>
+      </modal-surface>
     `;
   }
 
-  private readonly onKeyDown = (event: KeyboardEvent): void => {
-    if (event.key !== "Escape") return;
-    event.preventDefault();
-    this.onCancel?.();
-  };
-
   static override styles = css`
-    :host { position: fixed; inset: 0; z-index: 110; color: var(--pi-text); font: 14px system-ui, sans-serif; }
-    .backdrop { box-sizing: border-box; width: 100%; height: 100%; display: grid; place-items: center; padding: 16px; background: var(--pi-overlay); }
-    section { box-sizing: border-box; width: min(520px, 100%); max-height: min(680px, calc(100dvh - 32px)); display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--pi-border); border-radius: 12px; background: var(--pi-bg); box-shadow: 0 18px 60px var(--pi-shadow); }
+    :host { position: fixed; inset: 0; color: var(--pi-text); font: 14px system-ui, sans-serif; }
+    modal-surface { --modal-surface-backdrop-padding: 16px; --modal-surface-width: min(520px, 100%); --modal-surface-max-height: min(680px, calc(100dvh - 32px)); --modal-surface-shadow: 0 18px 60px var(--pi-shadow); }
     header { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--pi-border); }
     header > div:first-child { min-width: 0; }
     h2 { margin: 0; font-size: 17px; }
@@ -110,8 +98,8 @@ export class OpenSessionsDialog extends LitElement {
     footer .close-all { color: var(--pi-muted); }
     footer .close-all:hover, footer .close-all:focus-visible { color: var(--pi-text); }
     @media (max-width: 760px) {
-      .backdrop { place-items: end stretch; padding: 0; }
-      section { width: 100%; max-height: min(78dvh, 680px); border-right: 0; border-bottom: 0; border-left: 0; border-radius: 16px 16px 0 0; padding-bottom: var(--pi-app-safe-area-bottom, env(safe-area-inset-bottom)); }
+      modal-surface { --modal-surface-place-items: end stretch; --modal-surface-backdrop-padding: 0; --modal-surface-width: 100%; --modal-surface-max-height: min(78dvh, 680px); --modal-surface-border: 0; --modal-surface-radius: 16px 16px 0 0; }
+      footer { padding-bottom: max(10px, var(--pi-app-safe-area-bottom, env(safe-area-inset-bottom))); }
       .session-main { min-height: 58px; }
     }
   `;

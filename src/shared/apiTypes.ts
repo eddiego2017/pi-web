@@ -1,4 +1,81 @@
-export type MachineKind = "local" | "remote";
+import type { ServerNoticePresentation } from "./serverNoticePresentation.js";
+import type { CommandResultPresentation } from "./commandResultPresentation.js";
+import type { CommandOutputPresentation } from "./commandOutputPresentation.js";
+import type { SessionNotificationPresentation } from "./sessionNotificationPresentation.js";
+import type { RuntimeActivityPresentation } from "./sessionActivityPresentation.js";
+import type { MachineStatusUiEvent } from "./machineStatus.js";
+import type { TerminalPluginMode } from "./requiredTerminalPlugin.js";
+import type { ThinkingLevel } from "./thinkingLevels.js";
+import type { PiWebDefaultLocalization } from "./defaultLocalization.js";
+export type { PiWebDefaultLocalization, LocalizationHourCycle } from "./defaultLocalization.js";
+import type {
+  DeleteWorkspaceFileResponse,
+  FileContentMediaType,
+  FileContentResponse,
+  FileTreeEntry,
+  FileTreeResponse,
+  JsonObject,
+  JsonPrimitive,
+  JsonValue,
+  MachineKind,
+  MoveWorkspaceFileOptions,
+  MoveWorkspaceFileResponse,
+  PiWebComponentStatus,
+  PiWebDockerMode,
+  PiWebInstallationInfo,
+  PiWebInstallationKind,
+  PiWebReleaseStatus,
+  PiWebServiceComponent,
+  PiWebStatusMessage,
+  PiWebStatusResponse,
+  PiWebStatusSeverity,
+  PiWebVersionResponse,
+  AnyTerminalCommandRun,
+  MaintenanceTerminalCommandRun,
+  TerminalCommandRun,
+  TerminalCommandRunHandle,
+  TerminalCommandRunStatus,
+  WorkspaceProviderCapabilities,
+  WorkspaceProviderMetadata,
+  WorkspaceRemovalPresentation,
+  WriteWorkspaceFileOptions,
+  WriteWorkspaceFileResponse,
+} from "./pluginApiTypes.js";
+
+export type {
+  DeleteWorkspaceFileResponse,
+  FileContentMediaType,
+  FileContentResponse,
+  FileTreeEntry,
+  FileTreeResponse,
+  JsonObject,
+  JsonPrimitive,
+  JsonValue,
+  MachineKind,
+  MoveWorkspaceFileOptions,
+  MoveWorkspaceFileResponse,
+  PiWebComponentStatus,
+  PiWebDockerMode,
+  PiWebInstallationInfo,
+  PiWebInstallationKind,
+  PiWebReleaseStatus,
+  PiWebServiceComponent,
+  PiWebStatusMessage,
+  PiWebStatusResponse,
+  PiWebStatusSeverity,
+  PiWebVersionResponse,
+  AnyTerminalCommandRun,
+  MaintenanceTerminalCommandRun,
+  TerminalCommandRun,
+  TerminalCommandRunHandle,
+  TerminalCommandRunStatus,
+  WorkspaceProviderCapabilities,
+  WorkspaceProviderMetadata,
+  WorkspaceRemovalPresentation,
+  WriteWorkspaceFileOptions,
+  WriteWorkspaceFileResponse,
+};
+
 export type MachineStatus = "unknown" | "online" | "offline" | "error";
 
 /**
@@ -8,11 +85,17 @@ export type MachineStatus = "unknown" | "online" | "offline" | "error";
  */
 export const PI_WEB_CAPABILITIES = {
   pluginLifecycle: "plugins.lifecycle",
+  sessionCleanupPinnedExclusions: "sessions.cleanup.pinnedExclusions",
+  sessionPinsDaemonOwned: "sessions.pins.daemonOwned",
 } as const;
 
 export type PiWebCapability = typeof PI_WEB_CAPABILITIES[keyof typeof PI_WEB_CAPABILITIES];
 
 export interface Machine {
+  /** Explicit remote display-name override; absent when following the remote installation. */
+  nameOverride?: string;
+  /** Last discovered remote installation name, when available. */
+  reportedName?: string;
   id: string;
   name: string;
   kind: MachineKind;
@@ -41,6 +124,8 @@ export interface MachineRuntime {
   generatedAt?: string;
   components?: PiWebRuntimeResponse["components"];
   capabilities?: PiWebCapability[];
+  /** Deprecated agent-configuration inputs detected on this machine (union of the web and session daemon reports, deduplicated); omitted when none. */
+  deprecatedAgentInputs?: readonly PiWebDeprecatedAgentInput[];
   error?: string;
 }
 
@@ -62,32 +147,86 @@ export interface PiWebUploadsConfig {
   defaultFolder?: string;
 }
 
+export interface PiWebAttachmentsConfig {
+  defaultFolder?: string;
+}
+
 export interface PiWebAgentConfig {
-  /** Pi-compatible companion CLI used for diagnostics and safe package-managed updates. */
+  /** Deprecated and ignored: the multi-implementation CLI abstraction was removed; sessions always run on the bundled pi SDK. Detected for the deprecation warning. */
   command?: string;
-  /** Pi-compatible profile directory containing auth.json, models.json, settings.json, and sessions/. */
+  /** Deprecated alias for the PI_CODING_AGENT_DIR env var: pi agent state directory containing auth.json, models.json, settings.json, and sessions/. */
   dir?: string;
 }
 
+/**
+ * A deprecated agent-configuration input detected on one machine, as reported
+ * over the runtime/status pipeline. Values from the legacy PI_WEB_AGENT_* env
+ * vars and the agent.* config keys are still honored (or, for the removed
+ * command concept, ignored) during the deprecation window; every detected
+ * input is surfaced as a non-dismissable UI warning until the input is removed.
+ */
+export interface PiWebDeprecatedAgentInput {
+  /** Where the input was found: the process environment or the config file. */
+  readonly source: "environment" | "config";
+  /** The deprecated input as the user set it: an env var name or a config key path. */
+  readonly name: string;
+  /** The replacement input; absent when the concept was removed and the input should simply be deleted. */
+  readonly replacement?: string;
+}
+
+export interface PiWebThemePreference {
+  themeId: string;
+  auto: boolean;
+}
+
 export interface PiWebConfigValues {
+  /** Installation identity shared with federated gateways and the PWA manifest. */
+  installationName?: string;
+  /** App-wide theme default; browser-local theme preferences take precedence. */
+  defaultTheme?: PiWebThemePreference;
+  /** Gateway-wide localization defaults; browser-local preferences take precedence. */
+  defaultLocalization?: PiWebDefaultLocalization;
+  /** Gateway-wide send behavior while streaming; defaults to steer. */
+  defaultStreamingBehavior?: "steer" | "followUp";
+  /**
+   * Collapse transcript event groups (tool calls, thinking, results) into one
+   * summary line by default, including the growing live group. Off by default.
+   */
+  quietMode?: boolean;
   host?: string;
   port?: number;
   allowedHosts?: string[] | true;
   shortcuts?: PiWebShortcutConfig;
   plugins?: PiWebPluginConfigMap;
-  /** External filesystem roots PI WEB may expose outside a workspace. */
+  /** Deployment base roots; combined with independently configurable path additions. */
+  basePaths?: string[];
+  /** Additional external filesystem roots PI WEB may expose outside a workspace. */
   pathAccess?: PiWebPathAccessConfig;
   /** Workspace-relative defaults for manual file uploads. */
   uploads?: PiWebUploadsConfig;
+  /** Workspace-relative defaults for prompt attachments saved into the workspace. */
+  attachments?: PiWebAttachmentsConfig;
   /** Maximum accepted HTTP request body size in bytes (uploads/attachments). */
   maxUploadBytes?: number;
+  /** Destination for newly archived transcripts; the index remains in the PI WEB data directory. */
+  sessionArchive?: { directory?: string };
+  /** Machine-wide naming overrides; defaults are the session model, 24 tokens, and minimal thinking. */
+  sessionNaming?: {
+    model?: string;
+    maxTokens?: number;
+    thinkingLevel?: ThinkingLevel;
+    /** Total wall time in milliseconds; defaults to 10000 when omitted. */
+    timeoutMs?: number;
+  };
   /** When true, LLMs can start new sessions via the spawn_session tool. */
   spawnSessions?: boolean;
+  /** When true, LLMs can send messages to other sessions. On by default; independent of spawning. */
+  sessionMessages?: boolean;
   /**
-   * Beta: when true, LLMs can start tracked child sessions via the
-   * spawn_subsession / list_subsessions / check_subsession / read_subsession
-   * tools. Off by default
-   * while the capability stabilizes. Requires spawnSessions to be enabled.
+   * When true, LLMs can start, inspect, stop, resume, and archive tracked
+   * child sessions through the subsession tools.
+   * On by default; set to `false` to disable. Requires spawnSessions
+   * to be enabled.
    */
   subsessions?: boolean;
   /**
@@ -96,9 +235,9 @@ export interface PiWebConfigValues {
    */
   askUser?: boolean;
   /**
-   * When true, PI WEB appends deployment environment facts to session system
-   * prompts. On by default. Only Docker deployments have facts to add today, so
-   * the value has no effect elsewhere.
+   * When true, PI WEB appends environment facts to session system prompts:
+   * the pi-web session nesting every session runs in, plus container facts in
+   * Docker deployments. On by default.
    */
   environmentFacts?: boolean;
   /**
@@ -108,16 +247,16 @@ export interface PiWebConfigValues {
    * Tuning knob only — extension dialogs are always enabled.
    */
   extensionDialogsTimeoutMs?: number;
-  /** Desired Pi-compatible agent profile and companion CLI (Pi by default). */
+  /** Deprecated agent-configuration keys, still honored as aliases during the deprecation window and detected for the deprecation warning (see PiWebAgentConfig). */
   agent?: PiWebAgentConfig;
 }
 
 export type PiWebPluginScope = "bundled" | "local" | "user" | "project";
 
-export const PI_WEB_PLUGIN_LIFECYCLE_VERSION = 1;
+export const PI_WEB_PLUGIN_LIFECYCLE_VERSION = 2;
 
 export type PiWebPluginServerState = "active" | "failed" | "incompatible" | "disabled" | "missing" | "unknown";
-export type PiWebPluginLifecyclePhase = "import" | "activate" | "validate" | "start" | "health" | "stop";
+export type PiWebPluginLifecyclePhase = "import" | "activate" | "validate" | "start" | "health" | "dispose";
 export type PiWebPluginHealthStatus = "healthy" | "degraded" | "unhealthy";
 export type PiWebPluginRuntimeStatus = "available" | "unavailable" | "incompatible";
 export type PiWebPluginSafeStart = "bundled-only" | "none";
@@ -140,6 +279,8 @@ export interface PiWebPluginServerInfo {
 
 export interface PiWebPluginInfo {
   id: string;
+  /** The bundled Terminal package is required outside explicit recovery mode. */
+  required?: true;
   /** Browser module URL for the currently discovered package, if any. */
   module?: string;
   source: string;
@@ -171,6 +312,7 @@ export interface PiWebPluginRecoveryCommands {
 
 export interface PiWebPluginRuntimeInfo {
   status: PiWebPluginRuntimeStatus;
+  terminalMode: TerminalPluginMode;
   /** Safe-start level active in sessiond; absence means sessiond started normally. */
   safeStart?: PiWebPluginSafeStart;
   /** Current offline recovery config, including explicit `off` when known. */
@@ -198,6 +340,25 @@ export interface PiPackageInfo {
 
 export interface PiPackagesResponse {
   packages: PiPackageInfo[];
+  /**
+   * Known Pi packages PI WEB ships (including explicit opt-in packages)
+   * that are not currently configured
+   * for the active profile — omitted or empty once every known package is
+   * configured. Lets the Settings UI offer a one-click (re)install with no
+   * path typing for a package the user dismissed or never installed.
+   */
+  installableKnownPackages?: PiPackageInstallableSuggestion[];
+}
+
+export interface PiPackageInstallableSuggestion {
+  /** The package's own declared `name` (e.g. `@jmfederico/pi-relay`). */
+  id: string;
+  /** Short human-friendly name for display. */
+  label: string;
+  /** Short human-friendly description for display. */
+  description: string;
+  /** Shipped local install source for a one-click install; installs at Pi's default (`user`) scope, same as the free-text install form. */
+  source: string;
 }
 
 export interface PiPackageInstallRequest {
@@ -224,20 +385,14 @@ export interface PiPackageMutationResponse extends PiPackagesResponse {
   removed?: boolean;
 }
 
-export type PiWebAgentDirEnvSource = "pi-web" | "pi-compatibility";
-
 export interface PiWebConfigEnvOverrides {
   host: boolean;
   port: boolean;
   allowedHosts: boolean;
   spawnSessions: boolean;
+  sessionMessages: boolean;
   subsessions: boolean;
   askUser: boolean;
-  agentCommand: boolean;
-  agentDir: boolean;
-  /** The configured directory environment source, even when Pi compatibility is inactive for the desired command. */
-  agentDirSource?: PiWebAgentDirEnvSource;
-  agentSessionDir: boolean;
 }
 
 export interface PiWebConfigResponse {
@@ -246,6 +401,13 @@ export interface PiWebConfigResponse {
   config: PiWebConfigValues;
   effectiveConfig: PiWebConfigValues;
   envOverrides: PiWebConfigEnvOverrides;
+  /** JSON-pointer setting identifiers mapped to controlling environment variable names. */
+  enforcedSettings?: Record<string, string>;
+  /** JSON-pointer setting identifiers mapped to their winning configuration source. */
+  configSources?: Record<string, string>;
+  /** Optional deployment-owned defaults, never written by Settings. */
+  defaultsPath?: string;
+  defaultsConfig?: PiWebConfigValues;
 }
 
 export interface Project {
@@ -256,32 +418,27 @@ export interface Project {
 }
 
 export interface WorkspaceEffectiveConfig {
-  uploads?: PiWebUploadsConfig;
+  readonly uploads?: Readonly<PiWebUploadsConfig>;
+  readonly attachments?: Readonly<PiWebAttachmentsConfig>;
 }
 
-export type JsonPrimitive = string | number | boolean | null;
-export type JsonValue = JsonPrimitive | JsonObject | JsonValue[];
-export interface JsonObject {
-  [key: string]: JsonValue;
+/** Host-only removal state carried by PI WEB's browser/sessiond protocol. */
+export interface WorkspaceRemovalHostState extends WorkspaceRemovalPresentation {
+  /** Opaque token binding a removal confirmation to this exact owner snapshot. */
+  readonly precondition: string;
 }
 
-export interface WorkspaceProviderCapabilities {
-  request: boolean;
-  remove: boolean;
-}
-
-/** Public identity and opaque browser data for the plugin that owns a workspace. */
-export interface WorkspaceProviderMetadata {
-  pluginId: string;
-  capabilities: WorkspaceProviderCapabilities;
-  metadata?: JsonObject;
-}
-
-export interface WorkspaceRemovalPresentation {
-  actionLabel: string;
-  confirmation: string;
-  /** Host-issued opaque token binding a removal confirmation to this exact owner snapshot. */
-  precondition: string;
+/**
+ * Per-project Pi trust state for a workspace path, as stored in the agent
+ * directory's `trust.json` (shared with the Pi CLI).
+ */
+export interface WorkspaceTrustResponse {
+  /** The workspace path the decision is keyed on. */
+  path: string;
+  /** Raw stored decision: `true`/`false` for an explicit entry, `null` when unset. */
+  decision: boolean | null;
+  /** Effective trust the toggle reflects: the stored decision, else `defaultProjectTrust === "always"`. */
+  trusted: boolean;
 }
 
 export interface WorkspaceRemovalRequest {
@@ -293,34 +450,33 @@ export type WorkspaceProviderTier = "primary" | "fallback";
 export type WorkspaceProviderDiagnosticCode = "probe-failed" | "claim-conflict" | "list-failed";
 
 export interface WorkspaceProviderDiagnostic {
-  code: WorkspaceProviderDiagnosticCode;
-  message: string;
-  tier: WorkspaceProviderTier;
-  pluginId?: string;
-  pluginIds?: readonly string[];
+  readonly code: WorkspaceProviderDiagnosticCode;
+  readonly message: string;
+  readonly tier: WorkspaceProviderTier;
+  readonly pluginId?: string;
+  readonly pluginIds?: readonly string[];
 }
 
 /** Provider-neutral result of resolving one project's current workspace owner. */
 export interface WorkspaceProviderResolution {
-  status: WorkspaceProviderResolutionStatus;
-  projectId: string;
-  ownerPluginId?: string;
-  workspaces: readonly Workspace[];
-  diagnostics: readonly WorkspaceProviderDiagnostic[];
+  readonly status: WorkspaceProviderResolutionStatus;
+  readonly projectId: string;
+  readonly ownerPluginId?: string;
+  readonly workspaces: readonly Workspace[];
+  readonly diagnostics: readonly WorkspaceProviderDiagnostic[];
 }
 
+/** Host-resolved workspace snapshot. */
 export interface Workspace {
-  id: string;
-  projectId: string;
-  path: string;
-  label: string;
-  /** Legacy browser-v1 Git compatibility field; not required by provider contracts. */
-  branch?: string;
-  isMain: boolean;
-  provider?: WorkspaceProviderMetadata;
-  removal?: WorkspaceRemovalPresentation;
+  readonly id: string;
+  readonly projectId: string;
+  readonly path: string;
+  readonly label: string;
+  readonly isMain: boolean;
+  readonly provider?: WorkspaceProviderMetadata;
+  readonly removal?: WorkspaceRemovalHostState;
   /** Workspace-effective project/global settings needed by workspace UI features. Always present on current server workspace responses. */
-  effectiveConfig: WorkspaceEffectiveConfig;
+  readonly effectiveConfig: WorkspaceEffectiveConfig;
 }
 
 /** Workspace as listed by the workspace authority, before the browser route layer attaches the wire-required effectiveConfig. */
@@ -334,6 +490,48 @@ export type WorkspaceProviderAuthorityResolution = Omit<WorkspaceProviderResolut
 export interface SessionRef {
   id: string;
   cwd: string;
+}
+
+export type ServerNoticeSeverity = "info" | "warning" | "error";
+
+/** Browser-visibility selectors for one server notice. */
+export type ServerNoticeScope =
+  | { projectId: string; workspaceId?: string; sessionId?: string }
+  | { projectId?: string; workspaceId: string; sessionId?: string }
+  | { projectId?: string; workspaceId?: string; sessionId: string };
+
+/** One independent server-created event retained until dismissal, eligible plugin eviction, or daemon end. */
+export interface ServerNotice {
+  /** Optional generated presentation; message remains the English/raw fallback. */
+  presentation?: ServerNoticePresentation;
+  id: string;
+  severity: ServerNoticeSeverity;
+  message: string;
+  createdAt: string;
+  source?: string;
+  /** Omitted for global visibility. */
+  scope?: ServerNoticeScope;
+  /** Detached diagnostic metadata that never controls visibility. */
+  context?: JsonObject;
+}
+
+/** Current undismissed server notices for one session-daemon instance. */
+export interface ServerNoticeSnapshot {
+  daemonInstanceId: string;
+  /** Monotonic only for this daemon instance's current notice projection. */
+  revision: number;
+  notices: ServerNotice[];
+}
+
+export interface ServerNoticeDismissRequest {
+  daemonInstanceId: string;
+  noticeId: string;
+}
+
+/** Full current notice projection published on the existing global realtime socket. */
+export interface ServerNoticeEvent {
+  type: "notices.updated";
+  snapshot: ServerNoticeSnapshot;
 }
 
 export const SESSION_UNREAD_LIMIT = 1_000;
@@ -382,9 +580,7 @@ export const APP_TAB_ID_MAX_LENGTH = 128;
 export const APP_TAB_STRING_MAX_LENGTH = 32 * 1024;
 
 export interface AppTabSurfaceDto {
-  selectedFilePath?: string | undefined;
-  selectedDiffPath?: string | undefined;
-  selectedTerminalId?: string | undefined;
+  contributionQuery?: Record<string, string | string[]> | undefined;
 }
 
 export interface AppTabNavigationDto {
@@ -455,6 +651,8 @@ export type SessionNotificationSeverity = "info" | "warning" | "error";
 export interface SessionNotification {
   id: string;
   message: string;
+  /** Optional PI WEB-owned wording; absent for extension-authored notifications. */
+  presentation?: SessionNotificationPresentation;
   truncated: boolean;
   severity: SessionNotificationSeverity;
   receivedAt: string;
@@ -536,8 +734,12 @@ export interface SessionNotificationSummaryEvent {
 
 export interface SessionInfo extends SessionRef {
   path: string;
+  /** Only true for positively verified tracked agent subsessions; absent otherwise. */
+  agentSubsession?: boolean;
   /** True when the server has verified a backing session file exists; false when known transient. */
   persisted?: boolean;
+  /** Explicitly public, namespaced session data; never arbitrary Pi custom entries. */
+  metadata?: import("./pluginApiTypes.js").SessionUiMetadata;
   name?: string;
   created: string;
   modified: string;
@@ -584,6 +786,8 @@ export interface SessionBulkDeleteArchivedResponse {
 }
 
 export interface SessionCleanupRequest {
+  /** Exclude sessions pinned in navigation preferences. Omit/false to retain existing cleanup behavior. */
+  skipPinned?: boolean;
   /** Archive non-archived sessions whose modified time is older than this many days. Omit/null to disable. */
   archiveIdleDays?: number | null;
   /** Permanently delete archived sessions whose archivedAt time is older than this many days. Omit/null to disable. */
@@ -614,6 +818,7 @@ export interface SessionCleanupPreviewResponse {
   projects: SessionCleanupProjectSummary[];
   totals: SessionCleanupTotals;
   skippedBusySessionIds?: string[];
+  skippedPinnedSessionIds?: string[];
 }
 
 export interface SessionCleanupExecuteResponse extends SessionCleanupPreviewResponse {
@@ -622,6 +827,8 @@ export interface SessionCleanupExecuteResponse extends SessionCleanupPreviewResp
 }
 
 export interface SessionActivity {
+  /** Optional runtime-owned presentation; label/detail stay compatible raw fallbacks. */
+  runtimePresentation?: RuntimeActivityPresentation;
   sessionId: string;
   phase: "active" | "idle" | "error";
   label: string;
@@ -635,16 +842,38 @@ export interface SessionActivity {
    * work to report. `isSessionActive()` reads this to keep the two apart.
    */
   startup?: boolean;
+  /** Optional structured browser presentation; raw label/detail remain the wire fallback.
+   * Independent of `startup`: pending browser rows retain this when re-attributing progress.
+   */
+  startupPresentation?: {
+    intent: "create" | "open";
+    stage: "runtime" | "extensions";
+    catalogRefreshing: boolean;
+  };
+}
+
+export interface SessionQueueMessageMutation {
+  action: "remove" | "edit" | "toggle";
+  index: number;
+  expectedQueue: QueuedSessionMessage[];
+}
+
+export interface SessionQueueMessageMutationRequest extends SessionQueueMessageMutation {
+  cwd: string;
 }
 
 export interface QueuedSessionMessage {
   kind: "steer" | "followUp";
   text: string;
+  /** Inline attachments that cannot be restored by text-only recall. */
+  hasAttachments?: boolean;
+  /** Number of attachments, when available; no attachment payloads are exposed. */
+  attachmentCount?: number;
 }
 
 /**
- * `customType` of the follow-up custom message that carries a closed ask back to
- * the model and into the transcript. Its `details` are an {@link AskUserOutcome}.
+ * `customType` of a conversation entry carrying answers or a skip back to the
+ * model. Its `details` are an {@link AskUserOutcome}.
  */
 export const ASK_USER_ANSWERS_CUSTOM_TYPE = "pi-web.ask.answers";
 
@@ -658,6 +887,8 @@ export const ASK_USER_ID_MAX_LENGTH = 128;
 export const ASK_USER_TEXT_MAX_LENGTH = 1_000;
 /** Length bound for the free text a user types as a custom answer. */
 export const ASK_USER_OTHER_TEXT_MAX_LENGTH = 4_000;
+/** Length bound for the free text a user types alongside a question's selection. */
+export const ASK_USER_COMMENT_MAX_LENGTH = 4_000;
 
 /** One selectable option of an {@link AskUserQuestion}. */
 export interface AskUserQuestionOption {
@@ -688,17 +919,17 @@ export interface AskUserQuestion {
 }
 
 /**
- * The open, unanswered question set of a session. Daemon-owned and reported in
- * {@link SessionStatus}, so a reconnecting or reloading browser rehydrates it
- * without depending on having seen the `ask.opened` event.
+ * A validated question set stored in a successful `ask_user` tool result.
+ * It is actionable only at the active conversation's tail; no runtime state is
+ * needed to render it after a reload or session-daemon restart.
  */
-export interface PendingAskUser {
+export interface AskUserRequest {
   askId: string;
   askedAt: string;
   questions: AskUserQuestion[];
 }
 
-/** Why an ask stopped being the session's open ask. */
+/** The recorded response kind; `superseded` is retained for legacy transcripts. */
 export type AskUserCloseReason = "submitted" | "superseded" | "cancelled";
 
 /**
@@ -707,21 +938,23 @@ export type AskUserCloseReason = "submitted" | "superseded" | "cancelled";
  * same thing.
  */
 export interface AskUserAnswer {
-  /** Matches an {@link AskUserQuestion.id} of the open ask. */
+  /** Matches an {@link AskUserQuestion.id} of the referenced question set. */
   id: string;
   /** Selected {@link AskUserQuestionOption.value} entries; several only when the question allows it. */
   values: string[];
   /** Free text typed as the question's custom answer. */
   otherText?: string;
+  /** Optional context for offered selections; omitted for custom answers. */
+  comment?: string;
 }
 
-/** One submit of the open ask: answers for some or all of its questions. */
+/** Answers for some or all questions of a recorded request. */
 export interface AskUserSubmission {
   answers: AskUserAnswer[];
 }
 
 /**
- * One question of a closed ask paired with what came back for it. Carries the
+ * One question paired with a human response. Carries the
  * question itself so the record renders without the original ask still existing.
  */
 export interface AskUserQuestionRecord {
@@ -730,12 +963,13 @@ export interface AskUserQuestionRecord {
   answered: boolean;
   values: string[];
   otherText?: string;
+  comment?: string;
 }
 
 /**
- * The complete result of an ask, computed when it closes. Shared by the
- * model-facing follow-up message and the browser's read-only record, so both
- * report the same answered and unanswered questions.
+ * One recorded response to a question set. Shared by the model-facing message
+ * and browser rendering, so both report the same answered and unanswered
+ * questions. Multiple responses to the same request remain conversation facts.
  */
 export interface AskUserOutcome {
   askId: string;
@@ -748,21 +982,6 @@ export interface AskUserOutcome {
   unansweredIds: string[];
   /** One line, for example `Answered 3 of 5; unanswered: q2, q5`. */
   summary: string;
-}
-
-/**
- * Result of the browser closing an ask by submitting or cancelling it.
- *
- * `"stale"` is an ordinary race rather than an error: the named ask was already
- * submitted, superseded by a newer one, or gone with its session runtime. The
- * browser drops its card and trusts `sessionStatus`, which is returned in both
- * cases so closing an ask needs no follow-up status request.
- */
-export interface AskUserCloseResponse {
-  result: "closed" | "stale";
-  /** Present only when this call is the one that closed the ask. */
-  outcome?: AskUserOutcome;
-  sessionStatus: SessionStatus;
 }
 
 /** Length bound for extension-dialog ids. */
@@ -855,8 +1074,8 @@ export interface ExtensionDialogCancelRequest {
 }
 
 /**
- * Result of the browser answering or cancelling an extension dialog. Mirrors
- * {@link AskUserCloseResponse}: `"stale"` is an ordinary lost race — another
+ * Result of the browser answering or cancelling an extension dialog.
+ * `"stale"` is an ordinary lost race — another
  * browser, a timeout, or a teardown closed the dialog first — not an error.
  * The browser drops its card and trusts `sessionStatus`, which is returned in
  * both cases so closing a dialog needs no follow-up status request.
@@ -939,6 +1158,40 @@ export interface SessionModel {
   reasoning?: unknown;
 }
 
+/**
+ * One row of a session machine's full available-model catalog: the model plus
+ * its membership in pi's effective enabled-models scope (`enabledModels`
+ * setting). Model scope is selection UX for picking/cycling, never an
+ * authorization boundary. Workspace overrides mark rows non-editable because
+ * PI WEB's picker writes only the global setting.
+ */
+export interface SessionModelCatalogEntry {
+  provider: string;
+  id: string;
+  name?: string;
+  contextWindow?: number;
+  reasoning?: unknown;
+  enabled: boolean;
+  /** False when a workspace `.pi/settings.json` override controls membership and the global picker is read-only. */
+  editable?: boolean;
+  /** Stable zero-based position in the machine's unscoped catalog. Optional for compatibility with older servers. */
+  catalogIndex?: number;
+}
+
+/**
+ * The session machine's full available model catalog with per-model enabled
+ * state. Enabled models come first — in the same set and order as the
+ * session's pickable ("Enabled") model list — followed by the remaining
+ * models in catalog order. Each row's `catalogIndex` preserves its natural
+ * unscoped position independently of this enabled-first response order.
+ */
+export interface SessionModelCatalogResponse {
+  models: SessionModelCatalogEntry[];
+}
+
+/** Canonical model-scope presets exposed by the model picker's bulk toggle. */
+export type SessionModelScopeMode = "all" | "current";
+
 // Domain type is owned by pi and re-exported from the shared thinking-levels
 // module. Wire/data fields below intentionally use `string` so an unknown level
 // from a newer pi runtime parses and renders gracefully instead of failing.
@@ -966,7 +1219,21 @@ export interface AuthProvidersResponse {
   providers: AuthProviderOption[];
 }
 
+export interface McpAuthServerOption {
+  name: string;
+  description?: string;
+}
+
+export interface McpAuthServersResponse {
+  servers: McpAuthServerOption[];
+}
+
 export interface OAuthFlowState {
+  mcpMode?: "login" | "logout";
+  /** MCP completion means the Pi command finished, not that authentication succeeded. */
+  target?: "mcp";
+  /** Cancellation may race credential storage; remains true after command completion. */
+  cancelRequested?: boolean;
   flowId: string;
   providerId: string;
   providerName: string;
@@ -993,6 +1260,18 @@ export interface ModelSelectionResponse {
   models: SessionModel[];
 }
 
+export interface SessionDefaults {
+  defaultProvider?: string;
+  defaultModel?: string;
+  defaultThinkingLevel?: import("./thinkingLevels.js").ThinkingLevel;
+}
+
+export interface SessionDefaultsUpdate {
+  provider?: string;
+  modelId?: string;
+  thinkingLevel?: import("./thinkingLevels.js").ThinkingLevel;
+}
+
 export interface ThinkingLevelsResponse {
   levels: string[];
 }
@@ -1016,6 +1295,8 @@ export type SessionWarningSeverity = "info" | "warning" | "error";
 export interface SessionWarning {
   severity: SessionWarningSeverity;
   message: string;
+  /** Cosmetic provenance for PI WEB-owned notices; message remains the English fallback. */
+  presentation?: { kind: "anthropicSubscriptionAuth" };
   source?: string;
   path?: string;
   dismiss?: { id: string };
@@ -1025,6 +1306,12 @@ export interface SessionStatus {
   sessionId: string;
   /** True when the server has verified a backing session file exists; false when known transient. */
   persisted?: boolean;
+  /**
+   * Best-effort observation of recent activity on this session in another PI WEB
+   * instance, not an ownership lock. Current daemons report both true and false;
+   * optional for older producers. Browsers own acknowledgement and presentation.
+   */
+  recentlyActiveElsewhere?: boolean;
   model?: SessionModel;
   thinkingLevel?: string;
   isStreaming: boolean;
@@ -1032,6 +1319,8 @@ export interface SessionStatus {
   isBashRunning: boolean;
   pendingMessageCount: number;
   queuedMessages: QueuedSessionMessage[];
+  /** Best-effort SDK compatibility failure; public queue clearing remains available. */
+  queueMessageActionsUnavailable?: string;
   messageCount?: number;
   tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
   cost: number;
@@ -1044,33 +1333,26 @@ export interface SessionStatus {
    */
   warnings?: SessionWarning[];
   /**
-   * The session's open `ask_user` question set, when one is waiting for the
-   * user. Daemon-owned, so it survives browser reload and web/API restarts.
-   */
-  pendingAsk?: PendingAskUser;
-  /**
    * The session's open extension dialogs, oldest first, when any are waiting
    * for the user. Daemon-owned, so they survive browser reload and web/API
    * restarts. Several may be open at once; the UI presents them as a queue.
    */
   pendingDialogs?: PendingExtensionDialog[];
-}
-
-export interface WorkspaceActivity {
-  cwd: string;
-  hasSessionActivity: boolean;
-  hasTerminalActivity: boolean;
-  updatedAt: string;
-}
-
-export interface WorkspaceActivityResponse {
-  workspaces: WorkspaceActivity[];
-  generatedAt: string;
+  /** Latest tree-generated input, retained while hosted by this daemon. Applying it is a client choice. */
+  suggestedInput?: string;
 }
 
 export interface SlashCommand {
   name: string;
   description?: string;
+  /**
+   * Pi-style argument hint (e.g. `<PR-URL>`, `[instructions]`) shown next to
+   * the command name in autocomplete, using `<angle>` for required and
+   * `[square]` for optional arguments. Sourced from the `argument-hint`
+   * frontmatter of prompt templates; absent when a command takes no arguments
+   * or does not declare them.
+   */
+  argumentHint?: string;
   source: "extension" | "prompt" | "skill" | "builtin";
 }
 
@@ -1079,183 +1361,27 @@ export interface FileSuggestion {
   kind: "tracked" | "untracked" | "other";
 }
 
-export interface FileTreeEntry {
-  name: string;
-  path: string;
-  type: "file" | "directory" | "symlink";
-  size?: number;
-  modifiedAt?: string;
-}
-
-export interface FileTreeResponse {
-  path: string;
-  entries: FileTreeEntry[];
-  scannedAt: string;
-  truncated: boolean;
-}
-
-export type FileContentMediaType = "image";
-
-export interface FileContentResponse {
-  path: string;
-  language?: string;
-  mediaType?: FileContentMediaType;
-  mimeType?: string;
-  encoding: "utf8";
-  size: number;
-  modifiedAt: string;
-  content: string;
-  truncated: boolean;
-  binary: boolean;
-}
-
-export interface WriteWorkspaceFileOptions {
-  createDirs?: boolean;     // default: true — mkdir -p equivalent
-  overwrite?: boolean;      // default: true — throw if false and file exists
-}
-
-export interface WriteWorkspaceFileResponse {
-  path: string;
-  size: number;
-  modifiedAt: string;
-  created: boolean;  // true if file was created, false if overwritten
-}
-
-export interface DeleteWorkspaceFileResponse {
-  path: string;
-  existed: boolean;  // true if file existed and was deleted, false if file did not exist
-}
-
-export interface MoveWorkspaceFileOptions {
-  createDirs?: boolean;   // default: true — mkdir -p equivalent for target parent directory
-  overwrite?: boolean;    // default: false — throw if target exists (safer default than writeFile)
-}
-
-export interface MoveWorkspaceFileResponse {
-  fromPath: string;
-  toPath: string;
-  size: number;
-  modifiedAt: string;
-}
-
-export interface TerminalInfo {
-  id: string;
-  cwd: string;
-  name: string;
-  createdAt: string;
-  exited: boolean;
-  exitCode?: number;
-  commandRunId?: string;
-}
-
-export type TerminalCommandRunStatus = "queued" | "running" | "succeeded" | "failed";
-
-export interface TerminalCommandRun {
-  id: string;
-  origin: string;
-  projectId: string;
-  workspaceId: string;
-  terminalId: string;
-  title: string;
-  command: string;
-  status: TerminalCommandRunStatus;
-  exitCode?: number;
-  createdAt: string;
-  startedAt?: string;
-  completedAt?: string;
-  metadata: Record<string, string>;
-}
-
-export interface RunTerminalCommandInput {
-  workspace: Workspace;
-  title: string;
-  command: string;
-  metadata?: Record<string, string>;
-  open?: boolean;
-}
-
-export interface TerminalCommandRunHandle {
-  run: TerminalCommandRun;
-  completed: Promise<TerminalCommandRun>;
-}
-
-export interface TerminalCommandRunFilter {
-  projectId?: string;
-  workspaceId?: string;
-  terminalId?: string;
-  statuses?: TerminalCommandRunStatus[];
-  metadata?: Record<string, string>;
-}
-
-export type PiWebServiceComponent = "web" | "sessiond";
-export type PiWebStatusSeverity = "info" | "warning" | "error";
-export type PiWebInstallationKind = "pi-package" | "npm-global" | "local" | "docker" | "unknown";
-export type PiWebDockerMode = "runtime" | "dev";
-
-export interface PiWebInstallationInfo {
-  kind: PiWebInstallationKind;
-  path?: string;
-  source?: string;
-  scope?: "user" | "project";
-  npmRoot?: string;
-  dockerMode?: PiWebDockerMode;
-}
-
-export interface PiWebComponentStatus {
-  component: PiWebServiceComponent;
-  label: string;
-  runtimeVersion?: string;
-  installedVersion?: string;
-  stale: boolean;
-  available: boolean;
-  installation?: PiWebInstallationInfo;
-  error?: string;
-}
-
-/** Secret-free identity of the Pi-compatible CLI/state profile fixed for one sessiond lifetime. */
+/** Secret-free identity of the pi agent state directory fixed for one sessiond lifetime. */
 export interface ActiveAgentProfileDescriptor {
-  readonly schemaVersion: 1;
-  readonly revision: string;
-  readonly command: string;
+  readonly schemaVersion: 2;
   readonly dir: string;
-  readonly sessionDirEnvKeys: readonly string[];
 }
 
 export interface PiWebRuntimeComponent {
+  /** Actual JavaScript engine of the reporting process, absent on older peers. */
+  runtime?: import("./piWebRuntime.js").PiWebRuntimeIdentity;
   component: PiWebServiceComponent;
   label: string;
   runtimeVersion?: string;
+  /** Version of the Pi coding agent library loaded by this component's process; omitted when the component does not report it. */
+  piVersion?: string;
   available: boolean;
   capabilities: PiWebCapability[];
   /** Present only for a session daemon that supports active-profile reporting. */
   activeAgentProfile?: ActiveAgentProfileDescriptor;
+  /** Deprecated agent-configuration inputs detected in this component's process environment and config file; omitted when none. */
+  deprecatedAgentInputs?: readonly PiWebDeprecatedAgentInput[];
   error?: string;
-}
-
-export interface PiWebReleaseStatus {
-  packageName: string;
-  latestVersion?: string;
-  updateAvailable: boolean;
-  checkedAt?: string;
-  skipped?: boolean;
-  error?: string;
-}
-
-export interface PiWebStatusMessage {
-  id: string;
-  severity: PiWebStatusSeverity;
-  title: string;
-  body: string;
-  command?: string;
-}
-
-export interface PiWebVersionResponse {
-  packageName: string;
-  generatedAt: string;
-  components: {
-    web: PiWebComponentStatus;
-    sessiond: PiWebComponentStatus;
-  };
 }
 
 export interface PiWebRuntimeResponse {
@@ -1266,28 +1392,6 @@ export interface PiWebRuntimeResponse {
     sessiond: PiWebRuntimeComponent;
   };
   capabilities: PiWebCapability[];
-}
-
-export interface PiWebStatusResponse extends PiWebVersionResponse {
-  release: PiWebReleaseStatus;
-  commands: {
-    update?: string;
-    restart?: string;
-    restartWeb?: string;
-    restartSessiond?: string;
-    status?: string;
-  };
-  messages: PiWebStatusMessage[];
-}
-
-export type TerminalUiEvent =
-  | { type: "terminal.created"; terminal: TerminalInfo }
-  | { type: "terminal.exited"; terminal: TerminalInfo }
-  | { type: "terminal.closed"; terminalId: string; cwd: string };
-
-export interface WorkspaceActivityUiEvent {
-  type: "workspace.activity";
-  activity: WorkspaceActivity;
 }
 
 export interface CommandOption {
@@ -1311,11 +1415,28 @@ export type SessionTreeNodeKind =
   | "custom"
   | "other";
 
+/** Safe display provenance; text values are never translation keys. */
+export type SessionTreeSummaryPart = { type: "text"; text: string } | { type: "image" };
+export type SessionTreeSummaryStatus =
+  | "message" | "user-message" | "assistant-response" | "assistant-error" | "assistant-aborted"
+  | "hidden-custom-message" | "compaction-summary" | "branch-summary";
+export type SessionTreeSummaryField = "shell" | "model" | "thinking-level" | "session-name" | "label" | "custom-entry" | "entry";
+export type SessionTreeSummaryPresentation =
+  | { type: "status"; status: SessionTreeSummaryStatus }
+  | { type: "content"; parts: SessionTreeSummaryPart[]; fallback: SessionTreeSummaryStatus }
+  | { type: "named"; field: SessionTreeSummaryField; value?: string }
+  | { type: "assistant-tools"; names: string[] }
+  | { type: "tool-result"; isError: boolean; toolName?: string; parts: SessionTreeSummaryPart[] }
+  | { type: "custom-message"; customType?: string; parts: SessionTreeSummaryPart[] };
+
 export interface SessionTreeNode {
   id: string;
   parentId: string | null;
   kind: SessionTreeNodeKind;
+  /** English compatibility preview for older clients. */
   summary: string;
+  /** Absent on older servers; clients must retain summary as a raw fallback. */
+  summaryPresentation?: SessionTreeSummaryPresentation;
   timestamp?: string;
   label?: string;
 }
@@ -1340,6 +1461,8 @@ export interface SessionTreeNavigateRequest {
   /** Leaf shown when the navigator opened; null is valid for an empty/root position. */
   expectedLeafId: string | null;
   summary: SessionTreeSummaryChoice;
+  /** Message shortcuts retain a complete non-user checkpoint and its intervening history. */
+  retainCheckpoint?: boolean;
 }
 
 export type SessionTreeNavigateResult =
@@ -1350,6 +1473,8 @@ export interface SessionTreeForkRequest {
   entryId: string;
   /** Leaf shown when the navigator opened; null is valid for an empty/root position. */
   expectedLeafId: string | null;
+  /** Message shortcuts retain a complete non-user checkpoint and its intervening history. */
+  retainCheckpoint?: boolean;
 }
 
 /**
@@ -1362,7 +1487,14 @@ export type SessionTreeForkResult =
   | { cancelled: false; session: SessionInfo; promptDraft?: string }
   | { cancelled: true };
 
+/** Browser transcript payload; entryId identifies the durable session-tree entry, not the provider response. */
+export interface TranscriptMessage {
+  entryId?: string;
+  [key: string]: unknown;
+}
+
 export interface MessagePage {
+  /** Opaque SDK payloads, with TranscriptMessage metadata when backed by a durable entry. */
   messages: unknown[];
   start: number;
   total: number;
@@ -1382,11 +1514,17 @@ export interface SessionStreamSnapshot {
   partial: unknown;
 }
 
+/** History, status, and partial captured at one event watermark for refresh/replay. */
+export interface SessionTranscriptSnapshot extends SessionStreamSnapshot {
+  page: MessagePage;
+  status: SessionStatus;
+}
+
 export type CommandResult =
-  | { type: "done"; message?: string; session?: SessionInfo; promptDraft?: string }
-  | { type: "select"; requestId: string; title: string; options: CommandOption[] }
+  | { type: "done"; message?: string; presentation?: CommandResultPresentation; session?: SessionInfo; promptDraft?: string }
+  | { type: "select"; requestId: string; title: string; presentation?: CommandResultPresentation; options: CommandOption[] }
   | { type: "tree"; tree: SessionTreeSnapshot }
-  | { type: "unsupported"; message: string };
+  | { type: "unsupported"; message: string; presentation?: CommandResultPresentation };
 
 /**
  * Transport-level per-session sequence stamp. `SessionEventHub.publish` assigns a
@@ -1398,8 +1536,9 @@ export type SessionUiEvent = SessionUiEventBody & { seq?: number };
 
 type SessionUiEventBody =
   | { type: "message.append"; message: unknown }
-  | { type: "assistant.delta"; text: string }
-  | { type: "assistant.thinking.delta"; text: string }
+  | { type: "assistant.start"; message: unknown }
+  | { type: "assistant.delta"; text: string; streamId?: string }
+  | { type: "assistant.thinking.delta"; text: string; streamId?: string }
   | { type: "tool.start"; toolName: string; toolCallId: string; summary: string; args?: unknown }
   | { type: "tool.update"; toolName: string; toolCallId: string; text: string; content?: unknown; details?: unknown }
   | { type: "tool.end"; toolName: string; toolCallId: string; text: string; isError: boolean; content?: unknown; details?: unknown }
@@ -1411,21 +1550,46 @@ type SessionUiEventBody =
   | { type: "message.end"; message?: unknown }
   | { type: "status.update"; status: SessionStatus }
   | { type: "activity.update"; activity: SessionActivity }
-  | { type: "command.output"; level: "info" | "success" | "error"; message: string }
+  | { type: "command.output"; level: "info" | "success" | "error"; message: string; presentation?: CommandOutputPresentation }
   | SessionNotificationInboxEvent
   | { type: "session.error"; message: string }
-  | { type: "ask.opened"; ask: PendingAskUser }
-  | { type: "ask.closed"; askId: string; reason: AskUserCloseReason }
+  /** Technical details for the browser console, never transcript or notification content. */
+  | { type: "session.diagnostic"; message: string }
   | { type: "dialog.opened"; dialog: PendingExtensionDialog }
   | { type: "dialog.closed"; dialogId: string; reason: ExtensionDialogCloseReason; answer?: ExtensionDialogAnswer }
   | { type: "session.name"; sessionId: string; name?: string }
   | { type: "session.created"; session: SessionInfo }
+  /** The selected branch/runtime changed; clients refresh reads without changing local selection or drafts. */
+  | { type: "session.tree.changed" }
   | { type: "pi.event"; eventType: string };
+
+/** Global invalidation for the daemon-owned enabled-model scope. */
+export interface ModelScopeChangedEvent {
+  type: "models.changed";
+  revision: number;
+}
+
+export interface WorkspaceChangedEvent {
+  type: "workspaces.changed";
+  projectId: string;
+}
+
+/** Scoped invalidation; consumers reload the current daemon-owned pin preference. */
+export interface SessionPinsChangedEvent {
+  type: "session-pins.changed";
+  projectId: string;
+  workspaceId: string;
+  revision: number;
+}
 
 export type GlobalSessionEvent =
   | Extract<SessionUiEventBody, { type: "status.update" | "activity.update" | "session.name" | "session.created" }>
   | SessionNotificationSummaryEvent
   | SessionUnreadEvent
   | SessionStartupProgressEvent
-  | AppTabsUpdatedEvent;
-export type RealtimeEvent = GlobalSessionEvent | TerminalUiEvent | WorkspaceActivityUiEvent;
+  | AppTabsUpdatedEvent
+  | ModelScopeChangedEvent
+  | WorkspaceChangedEvent
+  | SessionPinsChangedEvent
+  | ServerNoticeEvent;
+export type RealtimeEvent = GlobalSessionEvent | MachineStatusUiEvent;

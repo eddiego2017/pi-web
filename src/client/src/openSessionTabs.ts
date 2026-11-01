@@ -3,6 +3,8 @@ import { tabsApi, type AppTabDto, type AppTabsReplaceRequest, type AppTabsReplac
 import { machineNavigationSnapshotFromState, type MachineNavigationSnapshot } from "./controllers/machineNavigationMemory";
 import { LOCAL_MACHINE_ID } from "./machineKeys";
 import { isSessionActive } from "../../shared/activity";
+import { normalizeContributionQueryRecord, type ContributionQueryRecord } from "./namespacedQueryArgs";
+import { parseMainView } from "./route";
 
 export interface AppTab extends Omit<AppTabDto, "navigation"> {
   navigation: MachineNavigationSnapshot;
@@ -244,9 +246,9 @@ export class AppTabStore {
   }
 }
 
-export function appTabLocationFromState(state: AppState, session: SessionInfo | null = state.selectedSession ?? null): AppTabLocation {
+export function appTabLocationFromState(state: AppState, session: SessionInfo | null = state.selectedSession ?? null, contributionQuery: Readonly<ContributionQueryRecord> = {}): AppTabLocation {
   const machineId = state.selectedMachine?.id ?? LOCAL_MACHINE_ID;
-  const navigation = machineNavigationSnapshotFromState(state);
+  const navigation = machineNavigationSnapshotFromState(state, contributionQuery);
   navigation.sessionId = session?.id;
   return {
     machineId,
@@ -265,8 +267,8 @@ export function appTabLocationFromState(state: AppState, session: SessionInfo | 
   };
 }
 
-export function blankAppTabLocationFromState(state: AppState): AppTabLocation {
-  const location = appTabLocationFromState(state, null);
+export function blankAppTabLocationFromState(state: AppState, contributionQuery: Readonly<ContributionQueryRecord> = {}): AppTabLocation {
+  const location = appTabLocationFromState(state, null, contributionQuery);
   return {
     ...location,
     navigation: { ...location.navigation, sessionId: undefined, view: "chat", surface: cloneSurface(location.navigation.surface) },
@@ -296,7 +298,7 @@ export function sessionInfoPatch(session: SessionInfo): Pick<Partial<AppTab>, "s
 }
 
 export function navigationForAppTab(tab: AppTab): MachineNavigationSnapshot {
-  return { ...cloneNavigation(tab.navigation), view: "chat" };
+  return { ...cloneNavigation(tab.navigation), sessionSpecified: true, view: "chat" };
 }
 
 export function appTabLocationMatchesState(tab: AppTab, state: AppState): boolean {
@@ -315,7 +317,7 @@ function parseServerTab(tab: AppTabDto): AppTab | undefined {
 
 function parseNavigation(value: AppTabDto["navigation"]): MachineNavigationSnapshot | undefined {
   const tool = qualifiedId(value.tool);
-  const view = value.view === "navigation" || value.view === "chat" ? value.view : qualifiedId(value.view);
+  const view = parseMainView(value.view);
   if (value.tool !== undefined && tool === undefined) return undefined;
   if (value.view !== undefined && view === undefined) return undefined;
   return {
@@ -323,9 +325,12 @@ function parseNavigation(value: AppTabDto["navigation"]): MachineNavigationSnaps
     projectId: value.projectId,
     workspaceId: value.workspaceId,
     sessionId: value.sessionId,
+    sessionSpecified: true,
     ...(tool === undefined ? {} : { tool }),
     ...(view === undefined ? {} : { view }),
-    surface: { ...value.surface },
+    surface: {
+      contributionQuery: normalizeContributionQueryRecord(value.surface.contributionQuery),
+    },
   };
 }
 
@@ -346,7 +351,10 @@ function cloneNavigation(navigation: MachineNavigationSnapshot): MachineNavigati
 }
 
 function cloneSurface(surface: MachineNavigationSnapshot["surface"]): MachineNavigationSnapshot["surface"] {
-  return { ...surface };
+  return {
+    ...surface,
+    ...(surface.contributionQuery === undefined ? {} : { contributionQuery: normalizeContributionQueryRecord(surface.contributionQuery) }),
+  };
 }
 
 function createAppTabId(): string {

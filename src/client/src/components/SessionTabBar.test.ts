@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { scrollSessionTabsWithWheel, SessionTabBar, sessionTabScrollState } from "./SessionTabBar";
+import { templateEventHandlerAfterMarker } from "../templateInspection.testSupport";
 
 describe("session tab actions", () => {
   it("uses the plus button to create a tab instead of starting a session", () => {
@@ -9,8 +10,8 @@ describe("session tab actions", () => {
 
     // Direct handler extraction is proportionate in this Node-only Lit test;
     // the lookup is anchored to the stable accessible New tab label.
-    const handler = templateHandlerAfterMarker(bar.render(), 'aria-label="New tab"');
-    handler();
+    const handler = templateEventHandlerAfterMarker(bar.render(), 'aria-label="New tab"');
+    handler(new Event("click"));
 
     expect(onNewTab).toHaveBeenCalledOnce();
   });
@@ -70,18 +71,3 @@ describe("session tab scrolling", () => {
     expect(scrollBy).not.toHaveBeenCalled();
   });
 });
-
-function templateHandlerAfterMarker(template: unknown, marker: string): () => void {
-  if (typeof template !== "object" || template === null) throw new Error("Expected Lit template");
-  const strings: unknown = Reflect.get(template, "strings");
-  const values: unknown = Reflect.get(template, "values");
-  if (!Array.isArray(strings) || !Array.isArray(values)) throw new Error("Template values were unavailable");
-  const index = strings.findIndex((part: unknown) => typeof part === "string" && part.includes(marker));
-  const handler: unknown = values[index];
-  if (!isVoidHandler(handler)) throw new Error(`Expected handler after ${marker}`);
-  return handler;
-}
-
-function isVoidHandler(value: unknown): value is () => void {
-  return typeof value === "function";
-}
