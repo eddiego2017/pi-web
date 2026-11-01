@@ -1,4 +1,4 @@
-import { classifyWorkspaceFile, workspaceFileName } from "../../shared/workspaceFiles.js";
+import { classifyWorkspaceFile, workspaceAudioPreviewMimeType, workspaceFileName } from "../../shared/workspaceFiles.js";
 
 export interface WorkspaceFilePreviewResponsePolicy {
   readonly contentType: string;
@@ -17,6 +17,7 @@ const HTML_CONTENT_SECURITY_POLICY = "sandbox; default-src 'none'; base-uri 'non
 // denies scripts, navigation helpers, and every subresource except the
 // same-origin plugin document (`object-src 'self'`) that the viewer embeds.
 const PDF_CONTENT_SECURITY_POLICY = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'self'; script-src 'none'; connect-src 'none'; img-src 'none'; media-src 'none'; font-src 'none'; style-src 'none'; worker-src 'none'; frame-ancestors 'self'";
+const AUDIO_CONTENT_SECURITY_POLICY = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; script-src 'none'; connect-src 'none'; img-src 'none'; media-src 'self'; font-src 'none'; style-src 'unsafe-inline'; worker-src 'none'; frame-ancestors 'self'";
 const DOWNLOAD_CONTENT_SECURITY_POLICY = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; script-src 'none'; connect-src 'none'; img-src 'none'; media-src 'none'; font-src 'none'; style-src 'none'; worker-src 'none'; frame-ancestors 'none'";
 const ERROR_CONTENT_SECURITY_POLICY = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; script-src 'none'; connect-src 'none'; img-src 'none'; media-src 'none'; font-src 'none'; style-src 'none'; worker-src 'none'; frame-ancestors 'self'";
 
@@ -26,6 +27,9 @@ export function workspaceFilePreviewResponsePolicy(path: string, options: { down
   if (options.download === true) {
     return responsePolicy("application/octet-stream", "attachment", filename, DOWNLOAD_CONTENT_SECURITY_POLICY);
   }
+
+  const audioMimeType = workspaceAudioPreviewMimeType(path);
+  if (audioMimeType !== undefined) return responsePolicy(audioMimeType, "inline", filename, AUDIO_CONTENT_SECURITY_POLICY);
 
   const classification = classifyWorkspaceFile(path);
   if (classification === undefined || !("previewMimeType" in classification)) {

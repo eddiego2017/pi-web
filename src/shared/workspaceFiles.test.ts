@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyWorkspaceFile, workspaceFileName } from "./workspaceFiles.js";
+import { classifyWorkspaceFile, workspaceAudioPreviewMimeType, workspaceFileName } from "./workspaceFiles.js";
 
 describe("classifyWorkspaceFile", () => {
   it.each([
@@ -31,6 +31,27 @@ describe("classifyWorkspaceFile", () => {
     expect(classifyWorkspaceFile("SPEC.PDF")).toEqual({ mediaType: "pdf", source: "stream", previewMimeType: "application/pdf" });
     expect(classifyWorkspaceFile("archive.zip")).toBeUndefined();
     expect(classifyWorkspaceFile("folder.with.dot/file")).toBeUndefined();
+  });
+});
+
+describe("workspaceAudioPreviewMimeType", () => {
+  it.each([
+    ["clip.AAC", "audio/aac"],
+    ["clip.flac", "audio/flac"],
+    ["clip.m4a", "audio/mp4"],
+    ["clip.mp3", "audio/mpeg"],
+    ["clip.oga", "audio/ogg"],
+    ["clip.ogg", "audio/ogg"],
+    ["clip.opus", "audio/ogg"],
+    ["clip.wav", "audio/wav"],
+    [String.raw`C:\audio\clip.weba`, "audio/webm"],
+  ])("preserves the workspace audio allowlist without adding public viewer types: %s", (path, mimeType) => {
+    expect(workspaceAudioPreviewMimeType(path)).toBe(mimeType);
+    expect(classifyWorkspaceFile(path)).toBeUndefined();
+  });
+
+  it.each(["clip.mp4", "page.html", "folder.mp3/file", String.raw`folder.mp3\file`, ".mp3"])("does not infer audio from an unsupported or parent extension: %s", (path) => {
+    expect(workspaceAudioPreviewMimeType(path)).toBeUndefined();
   });
 });
 

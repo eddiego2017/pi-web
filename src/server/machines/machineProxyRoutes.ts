@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply } from "fastify";
 import type { WebSocket } from "ws";
 import { effectivePiWebCapabilities, PI_WEB_CAPABILITIES } from "../../shared/capabilities.js";
 import { parsePiWebRuntimeResponse } from "../../shared/piWebStatusParsing.js";
+import { MAX_AUDIO_PREVIEW_BYTES, workspaceAudioPreviewMimeType } from "../../shared/workspaceFiles.js";
 import { FEDERATED_HTTP_ROUTES, FEDERATED_WEBSOCKET_ROUTES, WORKSPACE_FILE_PREVIEW_ROUTE_PATH, type FederatedHttpRouteSpec } from "../../shared/federatedRoutes.js";
 import {
   PAIRED_PLUGIN_BACKEND_CHANNEL_ROUTE_PATHS,
@@ -22,6 +23,7 @@ import {
   PluginBackendChannelProxyConnectionError,
 } from "../plugins/pluginBackendChannelProxyCoordinator.js";
 import { applyPluginResourcePolicy, pluginResourceError, pluginResourceRange, sendPluginResourceResponse, PLUGIN_RESOURCE_STREAM_DEADLINE_MS } from "../plugins/pluginBackendResourceResponse.js";
+import { firstHeaderValue, parseSingleByteRange } from "../httpByteRange.js";
 import { requestCancellation } from "../requestCancellation.js";
 import { isSessionImageMimeType } from "../sessions/sessionMediaIndex.js";
 import { bridgeSockets, markPluginBackendChannelUpgradeRequest } from "../webSocketBridge.js";
@@ -62,11 +64,13 @@ export function registerMachineProxyRoutes(
 ): void {
   for (const spec of REMOTE_HTTP_ROUTES) {
     app.route<{ Params: { machineId: string }; Body: unknown }>({
-      method: spec.method,
+      // Preview HEAD responses retain the remote representation length, rather
+      // than Fastify's generated handler measuring an empty response body.
+      method: spec.path === WORKSPACE_FILE_PREVIEW_ROUTE_PATH ? ["GET", "HEAD"] : spec.method,
       url: `/api/machines/:machineId${spec.path}`,
       ...("bodyLimit" in spec ? { bodyLimit: spec.bodyLimit } : {}),
-      ...(PAIRED_PLUGIN_BACKEND_RESOURCE_ROUTE_PATHS.includes(spec.path) || spec.path === "/media/blobs/:sha256" ? { exposeHeadRoute: false } : {}),
-      ...(spec.path === "/media/blobs/:sha256" ? { compress: false } : {}),
+      ...(PAIRED_PLUGIN_BACKEND_RESOURCE_ROUTE_PATHS.includes(spec.path) || spec.path === "/media/blobs/:sha256" || spec.path === WORKSPACE_FILE_PREVIEW_ROUTE_PATH ? { exposeHeadRoute: false } : {}),
+      ...(spec.path === "/media/blobs/:sha256" || spec.path === WORKSPACE_FILE_PREVIEW_ROUTE_PATH ? { compress: false } : {}),
       handler: async (request, reply) => {
         const cancellation = "propagateCancellation" in spec
           ? requestCancellation(request, reply)
@@ -158,6 +162,7 @@ async function proxyHttpRequest(
   reply: FastifyReply,
   signal?: AbortSignal,
 ): Promise<FastifyReply> {
+  if (spec.path === WORKSPACE_FILE_PREVIEW_ROUTE_PATH) applyWorkspaceFilePreviewErrorResponsePolicy(reply);
   const sessionMedia = spec.path === "/sessions/:sessionId/media/:mediaId";
   if (sessionMedia) applySessionMediaResponsePolicy(reply);
 
@@ -204,17 +209,23 @@ async function proxyHttpRequest(
     const responseBodyLimit = preview === undefined ? spec.responseBodyLimit : preview.responseBodyLimit;
 
     const startedAt = Date.now();
-    const requestOptions = proxyRequestOptions(spec, body, requestHeaders, signal);
+    let requestOptions = proxyRequestOptions(spec, body, requestHeaders, signal);
     if (spec.path === "/sessions/search/stream" && requestOptions !== undefined) requestOptions.streamLifetimeMs = 5 * 60_000;
+    const requestedAudioRange = preview?.audio === true ? firstHeaderValue(requestHeaders["range"]) : undefined;
+    const audioRange = requestedAudioRange !== undefined && requestedAudioRange.length <= 256 ? requestedAudioRange : undefined;
+    if (audioRange !== undefined) requestOptions = { ...requestOptions, range: audioRange };
     const upstream = requestOptions === undefined
       ? await client.request(method, remotePath, body)
       : await client.request(method, remotePath, body, requestOptions);
     if (sessionMedia) return await proxySessionMediaResponse(reply, upstream);
 
-    const responseBody = upstream.body === undefined || responseBodyLimit === undefined
-      ? upstream.body
+    const headPreview = preview !== undefined && method === "HEAD";
+    if (headPreview && upstream.body !== undefined) destroyReadable(upstream.body);
+    const upstreamBody = headPreview ? undefined : upstream.body;
+    const responseBody = upstreamBody === undefined || responseBodyLimit === undefined
+      ? upstreamBody
       : await readBoundedRemoteBody(
-          upstream.body,
+          upstreamBody,
           responseBodyLimit,
           remainingResponseTimeout(startedAt, spec.timeoutMs),
           signal,
@@ -227,8 +238,10 @@ async function proxyHttpRequest(
         detail: "The remote machine does not support this plugin backend route. Update and restart PI WEB on the remote machine.",
       });
     }
+    if (preview?.audio === true) applyRemoteAudioRangeHeaders(reply, upstream, responseBody, method, audioRange);
     reply.code(upstream.statusCode);
-    applySafeHeaders(reply, upstream.headers);
+    applySafeHeaders(reply, upstream.headers, preview !== undefined);
+    if (preview?.audio === true && upstream.statusCode === 416) reply.header("Content-Length", "0");
     if (previewPolicy !== undefined) {
       const enforcedPolicy = isSuccessfulStatus(upstream.statusCode) ? previewPolicy : workspaceFilePreviewErrorResponsePolicy();
       applyWorkspaceFilePreviewResponsePolicy(reply, enforcedPolicy);
@@ -400,6 +413,7 @@ function remoteApiPath(machineId: string, requestUrl: string): string {
 interface RemoteFilePreviewRequest {
   policy: WorkspaceFilePreviewResponsePolicy;
   responseBodyLimit: number | undefined;
+  audio: boolean;
 }
 
 function remoteFilePreviewRequest(spec: FederatedHttpRouteSpec, remotePath: string): RemoteFilePreviewRequest | undefined {
@@ -409,12 +423,54 @@ function remoteFilePreviewRequest(spec: FederatedHttpRouteSpec, remotePath: stri
   if (path === null || path === "") throw new Error("path query parameter is required");
   const downloadValue = url.searchParams.get("download");
   const download = downloadValue === "1" || downloadValue === "true";
+  const audio = !download && workspaceAudioPreviewMimeType(path) !== undefined;
+  if (url.searchParams.get("showImage") === "1" && (download || audio)) throw new Error("Explicit image preview requires an image file and cannot be downloaded");
   return {
     policy: workspaceFilePreviewResponsePolicy(path, { download }),
     // Inline previews keep the local inline contract even when the remote is
     // hostile or racy; attachment downloads stay deliberately uncapped.
-    responseBodyLimit: download ? undefined : spec.responseBodyLimit,
+    responseBodyLimit: download ? undefined : audio ? MAX_AUDIO_PREVIEW_BYTES : spec.responseBodyLimit,
+    audio,
   };
+}
+
+/** Only inline audio may carry range metadata across the workspace preview proxy. */
+function applyRemoteAudioRangeHeaders(reply: FastifyReply, upstream: MachineHttpResponse, body: NodeJS.ReadableStream | Buffer | undefined, method: string, rangeHeader: string | undefined): void {
+  const contentRange = firstHeaderValue(upstream.headers["content-range"]);
+  if (method === "HEAD" && isSuccessfulStatus(upstream.statusCode)) {
+    const length = firstHeaderValue(upstream.headers["content-length"]);
+    if (length === undefined || !/^\d+$/u.test(length) || !Number.isSafeInteger(Number(length)) || Number(length) > MAX_AUDIO_PREVIEW_BYTES) {
+      throw new RemoteMachineRequestError("Remote machine returned an invalid audio content length", 502);
+    }
+  }
+  if (upstream.statusCode === 206) {
+    const match = /^bytes (\d+)-(\d+)\/(\d+)$/u.exec(contentRange ?? "");
+    const start = Number(match?.[1]);
+    const end = Number(match?.[2]);
+    const total = Number(match?.[3]);
+    if (match === null || ![start, end, total].every(Number.isSafeInteger) || start < 0 || end < start || end >= total || total > MAX_AUDIO_PREVIEW_BYTES
+      || (method === "HEAD" ? Number(firstHeaderValue(upstream.headers["content-length"])) !== end - start + 1 : !Buffer.isBuffer(body) || body.byteLength !== end - start + 1)) {
+      throw new RemoteMachineRequestError("Remote machine returned an invalid audio byte range", 502);
+    }
+    const requested = parseSingleByteRange(rangeHeader, total);
+    if (requested.range?.start !== start || requested.range.end !== end) {
+      throw new RemoteMachineRequestError("Remote machine returned an invalid audio byte range", 502);
+    }
+    reply.header("Content-Range", contentRange);
+  } else if (upstream.statusCode === 416) {
+    const match = /^bytes \*\/(\d+)$/u.exec(contentRange ?? "");
+    const total = Number(match?.[1]);
+    const length = firstHeaderValue(upstream.headers["content-length"]);
+    if (match === null || !Number.isSafeInteger(total) || total > MAX_AUDIO_PREVIEW_BYTES
+      || !parseSingleByteRange(rangeHeader, total).unsatisfiable
+      || (length !== undefined && !/^0+$/u.test(length))
+      || (body !== undefined && (!Buffer.isBuffer(body) || body.byteLength !== 0))) {
+      throw new RemoteMachineRequestError("Remote machine returned an invalid audio byte range", 502);
+    }
+    reply.header("Content-Range", contentRange);
+  }
+  if ((isSuccessfulStatus(upstream.statusCode) || upstream.statusCode === 416)
+    && firstHeaderValue(upstream.headers["accept-ranges"]) === "bytes") reply.header("Accept-Ranges", "bytes");
 }
 
 function proxyRequestOptions(
@@ -426,7 +482,7 @@ function proxyRequestOptions(
   const options: MachineRequestOptions = {};
   if (spec.timeoutMs !== undefined) options.timeoutMs = spec.timeoutMs;
   if (spec.propagateCancellation === true && signal !== undefined) options.signal = signal;
-  if (spec.path === "/media/blobs/:sha256") options.acceptEncoding = "identity";
+  if (spec.path === "/media/blobs/:sha256" || spec.path === WORKSPACE_FILE_PREVIEW_ROUTE_PATH) options.acceptEncoding = "identity";
   if (isRawProxyBody(body)) {
     const value = firstHeaderValue(requestHeaders["content-type"]);
     if (value !== undefined && value !== "") options.contentType = value;
@@ -466,14 +522,14 @@ function isRawProxyBody(body: unknown): boolean {
   return typeof body === "string" || body instanceof ArrayBuffer || ArrayBuffer.isView(body);
 }
 
-function firstHeaderValue(value: string | string[] | undefined): string | undefined {
-  return Array.isArray(value) ? value[0] : value;
-}
-
-function applySafeHeaders(reply: FastifyReply, headers: Record<string, string | string[] | undefined>): void {
+function applySafeHeaders(reply: FastifyReply, headers: Record<string, string | string[] | undefined>, excludeRangeHeaders = false): void {
   for (const [name, value] of Object.entries(headers)) {
     if (value === undefined) continue;
-    if (!SAFE_RESPONSE_HEADERS.has(name.toLowerCase())) continue;
+    const normalizedName = name.toLowerCase();
+    if (!SAFE_RESPONSE_HEADERS.has(normalizedName)) continue;
+    // Workspace previews forward only range metadata validated for inline audio.
+    // CAS media and other routes retain their existing safe-header contract.
+    if (excludeRangeHeaders && (normalizedName === "content-range" || normalizedName === "accept-ranges")) continue;
     reply.header(name, value);
   }
 }

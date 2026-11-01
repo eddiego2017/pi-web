@@ -2,30 +2,26 @@ import { describe, expect, it } from "vitest";
 import { parseSingleByteRange } from "./httpByteRange.js";
 
 describe("parseSingleByteRange", () => {
-  it("ignores missing, malformed, unsupported, and multipart ranges", () => {
-    expect(parseSingleByteRange(undefined, 10)).toEqual({ unsatisfiable: false });
-    expect(parseSingleByteRange("bytes", 10)).toEqual({ unsatisfiable: false });
-    expect(parseSingleByteRange("bytes=-", 10)).toEqual({ unsatisfiable: false });
-    expect(parseSingleByteRange("items=0-5", 10)).toEqual({ unsatisfiable: false });
-    expect(parseSingleByteRange("bytes=0-5,7-9", 10)).toEqual({ unsatisfiable: false });
+  it.each([undefined, "bytes", "bytes=-", "bytes=one-two", "items=0-5", "bytes=0-5,7-9"])("ignores missing, malformed, unsupported, and multipart ranges: %s", (header) => {
+    expect(parseSingleByteRange(header, 10)).toEqual({ unsatisfiable: false });
   });
 
-  it("parses bounded, open-ended, and suffix ranges", () => {
-    expect(parseSingleByteRange("bytes=2-5", 10)).toEqual({ range: { start: 2, end: 5 }, unsatisfiable: false });
-    expect(parseSingleByteRange("bytes=6-", 10)).toEqual({ range: { start: 6, end: 9 }, unsatisfiable: false });
-    expect(parseSingleByteRange("bytes=-4", 10)).toEqual({ range: { start: 6, end: 9 }, unsatisfiable: false });
-    expect(parseSingleByteRange("BYTES=0-1", 10)).toEqual({ range: { start: 0, end: 1 }, unsatisfiable: false });
+  it.each([
+    ["bytes=2-5", 2, 5],
+    ["bytes=6-", 6, 9],
+    ["bytes=-4", 6, 9],
+    [" BYTES=0-1 ", 0, 1],
+    ["bytes=8-99", 8, 9],
+    ["bytes=-99", 0, 9],
+  ] as const)("selects a single bounded, open-ended, or suffix range: %s", (header, start, end) => {
+    expect(parseSingleByteRange(header, 10)).toEqual({ range: { start, end }, unsatisfiable: false });
   });
 
-  it("clamps ranges to the representation", () => {
-    expect(parseSingleByteRange("bytes=8-99", 10)).toEqual({ range: { start: 8, end: 9 }, unsatisfiable: false });
-    expect(parseSingleByteRange("bytes=-99", 10)).toEqual({ range: { start: 0, end: 9 }, unsatisfiable: false });
+  it.each(["bytes=10-", "bytes=5-2", "bytes=-0", "bytes=9007199254740992-", "bytes=0-9007199254740992", "bytes=-9007199254740992"])("rejects unsatisfiable or unsafe numeric ranges: %s", (header) => {
+    expect(parseSingleByteRange(header, 10)).toEqual({ unsatisfiable: true });
   });
 
-  it("flags syntactically valid unsatisfiable ranges", () => {
-    expect(parseSingleByteRange("bytes=10-", 10)).toEqual({ unsatisfiable: true });
-    expect(parseSingleByteRange("bytes=5-2", 10)).toEqual({ unsatisfiable: true });
-    expect(parseSingleByteRange("bytes=-0", 10)).toEqual({ unsatisfiable: true });
-    expect(parseSingleByteRange("bytes=0-", 0)).toEqual({ unsatisfiable: true });
+  it.each(["bytes=0-", "bytes=-1"])("cannot select bytes from an empty representation: %s", (header) => {
+    expect(parseSingleByteRange(header, 0)).toEqual({ unsatisfiable: true });
   });
 });

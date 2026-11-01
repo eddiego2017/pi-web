@@ -7,7 +7,7 @@ import { isAbsoluteishFileSuggestionQuery, listFileSuggestions, listPathSuggesti
 import { listWorkspaceTree } from "./workspaces/fileTreeService.js";
 import { readWorkspaceFilePreview } from "./workspaces/filePreviewService.js";
 import { workspaceFilePreviewResponsePolicy } from "./workspaces/filePreviewResponsePolicy.js";
-import { applyWorkspaceFilePreviewErrorResponsePolicy } from "./workspaces/filePreviewResponseHeaders.js";
+import { applyWorkspaceFilePreviewErrorResponsePolicy, applyWorkspaceFilePreviewResponsePolicy } from "./workspaces/filePreviewResponseHeaders.js";
 import { resolveWorkspaceContext } from "./workspaces/workspaceContext.js";
 import { pathAccessForWorkspaceContext } from "./workspaces/effectivePathAccess.js";
 import type { WorkspaceCatalog } from "./workspaces/workspaceCatalog.js";
@@ -72,25 +72,41 @@ export function registerWorkspaceExplorerRoutes(app: FastifyInstance, projects: 
     }
   });
 
-  app.get<{ Params: { projectId: string; workspaceId: string }; Querystring: { path?: string; download?: string; showImage?: string } }>(`${prefix}/projects/:projectId/workspaces/:workspaceId/file/preview`, async (request, reply) => {
-    try {
-      const context = await resolveWorkspaceContext(projects, workspaces, request.params.projectId, request.params.workspaceId);
-      const download = request.query.download === "1" || request.query.download === "true";
-      const preview = await readWorkspaceFilePreview(context.root, request.query.path, await pathAccessForWorkspaceContext(context, options.config), { download, explicitlyRequestedImage: request.query.showImage === "1" });
-      const policy = workspaceFilePreviewResponsePolicy(preview.path, { download });
-      return await reply
-        .header("Content-Type", policy.contentType)
-        .header("Cache-Control", "private, max-age=3600")
-        .header("Content-Length", String(preview.size))
-        .header("Content-Disposition", policy.contentDisposition)
-        .header("Content-Security-Policy", policy.contentSecurityPolicy)
-        .header("Last-Modified", new Date(preview.modifiedAt).toUTCString())
-        .header("X-Content-Type-Options", policy.contentTypeOptions)
-        .send(preview.body);
-    } catch (error) {
-      applyWorkspaceFilePreviewErrorResponsePolicy(reply);
-      return sendWorkspaceRequestError(reply, error, 400);
-    }
+  app.route<{ Params: { projectId: string; workspaceId: string }; Querystring: { path?: string; download?: string; showImage?: string } }>({
+    method: ["GET", "HEAD"],
+    url: `${prefix}/projects/:projectId/workspaces/:workspaceId/file/preview`,
+    // Fastify's generated HEAD handler replaces Content-Length with the empty
+    // body's length. An explicit HEAD route keeps validated representation metadata.
+    exposeHeadRoute: false,
+    compress: false,
+    handler: async (request, reply) => {
+      try {
+        const context = await resolveWorkspaceContext(projects, workspaces, request.params.projectId, request.params.workspaceId);
+        const download = request.query.download === "1" || request.query.download === "true";
+        const preview = await readWorkspaceFilePreview(context.root, request.query.path, await pathAccessForWorkspaceContext(context, options.config), {
+          download,
+          head: request.method === "HEAD",
+          ...(request.headers.range === undefined ? {} : { range: request.headers.range }),
+          explicitlyRequestedImage: request.query.showImage === "1",
+        });
+        const policy = workspaceFilePreviewResponsePolicy(preview.path, { download });
+        if (preview.acceptRanges !== undefined) reply.header("Accept-Ranges", preview.acceptRanges);
+        if (preview.contentRange !== undefined) reply.header("Content-Range", preview.contentRange);
+        if (preview.statusCode === 416) {
+          applyWorkspaceFilePreviewErrorResponsePolicy(reply);
+          return await reply.code(416).header("Content-Length", "0").send();
+        }
+        return await applyWorkspaceFilePreviewResponsePolicy(reply, policy)
+          .code(preview.statusCode ?? 200)
+          .header("Cache-Control", "private, max-age=3600")
+          .header("Content-Length", String(preview.size))
+          .header("Last-Modified", new Date(preview.modifiedAt).toUTCString())
+          .send(request.method === "HEAD" ? undefined : preview.body);
+      } catch (error) {
+        applyWorkspaceFilePreviewErrorResponsePolicy(reply);
+        return sendWorkspaceRequestError(reply, error, 400);
+      }
+    },
   });
 
   app.get<{ Params: { projectId: string; workspaceId: string }; Querystring: { q?: string; kind?: "tracked" | "untracked" | "other"; mode?: "file" | "path"; scope?: "tracked" | "all" } }>(`${prefix}/projects/:projectId/workspaces/:workspaceId/files`, async (request, reply) => {
