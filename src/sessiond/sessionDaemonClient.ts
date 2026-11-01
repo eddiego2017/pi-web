@@ -1,7 +1,8 @@
 import http from "node:http";
-import { Readable } from "node:stream";
+import https from "node:https";
+import type { Readable } from "node:stream";
 import { WebSocket } from "ws";
-import { isHostAbsoluteAgentDir, isSafeAgentCommandForHost } from "../config.js";
+import { isHostAbsoluteAgentDir } from "../config.js";
 import type { ActiveAgentProfileDescriptor } from "../shared/apiTypes.js";
 import { parsePiWebRuntimeComponent } from "../shared/piWebStatusParsing.js";
 import { sessiondHttpUrl, sessiondSocketPath } from "./config.js";
@@ -11,8 +12,23 @@ export type SessionDaemonAgentProfileResult =
   | { status: "unavailable"; error: string }
   | { status: "invalid"; error: string };
 
+export interface SessionDaemonClientOptions {
+  baseUrl?: string;
+  /** An explicit socket suppresses the inherited client URL unless baseUrl is also supplied. */
+  socketPath?: string;
+}
+
 export interface SessionDaemonRequestOptions {
   signal?: AbortSignal;
+  /** Selected stream request headers only; never arbitrary browser headers. */
+  headers?: { range?: string };
+  timeoutMs?: number;
+}
+
+export interface SessionDaemonStreamResponse {
+  statusCode: number;
+  headers: Record<string, string>;
+  body: Readable;
 }
 
 export interface SessionDaemonRequestClient {
@@ -25,8 +41,13 @@ export interface SessionDaemonRequestClient {
 }
 
 export class SessionDaemonClient {
-  private readonly baseUrl = sessiondHttpUrl();
-  private readonly socketPath = sessiondSocketPath();
+  private readonly baseUrl: string | undefined;
+  private readonly socketPath: string;
+
+  constructor(options: SessionDaemonClientOptions = {}) {
+    this.baseUrl = options.baseUrl ?? (options.socketPath === undefined ? sessiondHttpUrl() : undefined);
+    this.socketPath = options.socketPath ?? sessiondSocketPath();
+  }
 
   async request(
     method: string,
@@ -41,23 +62,46 @@ export class SessionDaemonClient {
     return this.requestSocket(method, path, payload, options.signal);
   }
 
+  /** Stream binary resources without UTF-8 decoding or buffering the response. */
+  requestStream(path: string, options: SessionDaemonRequestOptions = {}): Promise<SessionDaemonStreamResponse> {
+    const range = options.headers?.range;
+    if (range !== undefined && (range.length > 256 || /[\r\n]/u.test(range))) return Promise.reject(new Error("Invalid resource Range header"));
+    return new Promise((resolve, reject) => {
+      const onResponse = (response: http.IncomingMessage): void => {
+        clearTimeout(headerTimeout);
+        resolve({
+          statusCode: response.statusCode ?? 500,
+          headers: Object.fromEntries(Object.entries(response.headers).map(([key, value]) => [key, Array.isArray(value) ? value.join(", ") : value ?? ""])),
+          body: response,
+        });
+      };
+      const requestOptions: http.RequestOptions = {
+        method: "GET",
+        headers: { "accept-encoding": "identity", ...(options.headers?.range === undefined ? {} : { range: options.headers.range }) },
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      };
+      const url = this.baseUrl === undefined || this.baseUrl === "" ? undefined : new URL(path, this.baseUrl);
+      const request = url === undefined
+        ? http.request({ ...requestOptions, socketPath: this.socketPath, path }, onResponse)
+        : (url.protocol === "https:" ? https : http).request(url, requestOptions, onResponse);
+      request.on("error", (error) => { clearTimeout(headerTimeout); reject(error); });
+      const headerTimeout = setTimeout(() => { request.destroy(new Error("Session daemon resource headers timed out")); }, options.timeoutMs ?? 30_000);
+      headerTimeout.unref();
+      request.end();
+    });
+  }
+
   getActiveAgentProfile(): Promise<SessionDaemonAgentProfileResult> {
     return getSessionDaemonActiveAgentProfile(this);
   }
 
-  async requestStream(method: string, path: string, body?: unknown, options: SessionDaemonRequestOptions = {}): Promise<{ statusCode: number; headers: Record<string, string>; body: NodeJS.ReadableStream }> {
-    const payload = body === undefined ? undefined : JSON.stringify(body);
-    if (this.baseUrl !== undefined && this.baseUrl !== "") return this.requestUrlStream(method, path, payload, options.signal);
-    return this.requestSocketStream(method, path, payload, options.signal);
-  }
-
-  connectWebSocket(path: string): WebSocket {
+  connectWebSocket(path: string, options: { maxPayload?: number } = {}): WebSocket {
     if (this.baseUrl !== undefined && this.baseUrl !== "") {
       const url = new URL(path, this.baseUrl);
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-      return new WebSocket(url);
+      return new WebSocket(url, options);
     }
-    return new WebSocket(`ws+unix:${this.socketPath}:${path}`);
+    return new WebSocket(`ws+unix:${this.socketPath}:${path}`, options);
   }
 
   private async requestUrl(method: string, path: string, payload?: string, signal?: AbortSignal) {
@@ -71,20 +115,6 @@ export class SessionDaemonClient {
       statusCode: response.status,
       headers: Object.fromEntries(response.headers.entries()),
       body: await response.text(),
-    };
-  }
-
-  private async requestUrlStream(method: string, path: string, payload?: string, signal?: AbortSignal): Promise<{ statusCode: number; headers: Record<string, string>; body: NodeJS.ReadableStream }> {
-    const init: RequestInit = { method, ...(signal === undefined ? {} : { signal }) };
-    if (payload !== undefined && payload !== "") {
-      init.headers = { "content-type": "application/json" };
-      init.body = payload;
-    }
-    const response = await fetch(new URL(path, this.baseUrl), init);
-    return {
-      statusCode: response.status,
-      headers: Object.fromEntries(response.headers.entries()),
-      body: response.body === null ? Readable.from([]) : readableFromWebResponseBody(response.body),
     };
   }
 
@@ -119,42 +149,6 @@ export class SessionDaemonClient {
       request.end();
     });
   }
-
-  private requestSocketStream(method: string, path: string, payload?: string, signal?: AbortSignal): Promise<{ statusCode: number; headers: Record<string, string>; body: NodeJS.ReadableStream }> {
-    return new Promise((resolve, reject) => {
-      const request = http.request({
-        socketPath: this.socketPath,
-        path,
-        method,
-        ...(signal === undefined ? {} : { signal }),
-        headers: payload !== undefined && payload !== "" ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : undefined,
-      }, (response) => {
-        resolve({
-          statusCode: response.statusCode ?? 500,
-          headers: Object.fromEntries(Object.entries(response.headers).map(([key, value]) => [key, Array.isArray(value) ? value.join(", ") : value ?? ""])),
-          body: response,
-        });
-      });
-      request.on("error", reject);
-      if (payload !== undefined && payload !== "") request.write(payload);
-      request.end();
-    });
-  }
-}
-
-function readableFromWebResponseBody(body: ReadableStream<Uint8Array>): NodeJS.ReadableStream {
-  const reader = body.getReader();
-  return Readable.from((async function* () {
-    try {
-      for (;;) {
-        const chunk = await reader.read();
-        if (chunk.done) return;
-        yield chunk.value;
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  })());
 }
 
 export async function getSessionDaemonActiveAgentProfile(client: SessionDaemonRequestClient): Promise<SessionDaemonAgentProfileResult> {
@@ -183,7 +177,7 @@ export async function getSessionDaemonActiveAgentProfile(client: SessionDaemonRe
   if (runtime.activeAgentProfile === undefined) {
     return { status: "invalid", error: "session daemon runtime response did not include an active agent profile" };
   }
-  if (!isSafeAgentCommandForHost(runtime.activeAgentProfile.command) || !isHostAbsoluteAgentDir(runtime.activeAgentProfile.dir)) {
+  if (!isHostAbsoluteAgentDir(runtime.activeAgentProfile.dir)) {
     return { status: "invalid", error: "session daemon active agent profile was not valid for this host" };
   }
   return { status: "available", profile: runtime.activeAgentProfile };

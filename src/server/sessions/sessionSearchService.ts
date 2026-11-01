@@ -1,27 +1,30 @@
 import { readFile } from "node:fs/promises";
-import { parseSessionEntries } from "@earendil-works/pi-coding-agent";
+import { tryParseEntry } from "./sessionFileFormat.js";
+import { clientSessionFirstMessagePreview } from "./clientSessionPreview.js";
+import { mapWithConcurrency } from "../../shared/mapWithConcurrency.js";
 import type { SessionInfo, SessionSearchResponse, SessionSearchResult, SessionSearchStreamEvent } from "../../shared/apiTypes.js";
 import { cwdPathsEqual } from "../workingDirectory.js";
 import type { ArchivedSessionRecord } from "./sessionArchiveStore.js";
 import type { PiSessionListEntry } from "./piSessionService.js";
-import { entryMatchesTokens, parseSearchTokens, searchEntries, searchableEntriesFromSession } from "./sessionSearch.js";
+import { parseSearchTokens, searchEntries, searchableEntriesFromSession } from "./sessionSearch.js";
 
 export interface SessionSearchRequest {
   query: string;
   /** Limit the search to sessions of this workspace; omit to search all projects. */
   cwd?: string;
+  signal?: AbortSignal;
 }
 
-export type SessionSearchListEntry = Omit<PiSessionListEntry, "allMessagesText"> & { allMessagesText?: string };
+export type SessionSearchListEntry = Omit<PiSessionListEntry, "allMessagesText">;
 
 export interface SessionSearchSources {
   /** Uses the daemon-owned SessionSummaryScanner-backed candidate projection. */
-  listCandidates(cwd: string): Promise<SessionSearchListEntry[]>;
+  listCandidates(cwd: string, signal?: AbortSignal): Promise<SessionSearchListEntry[]>;
   /** Live provider-resolved workspace paths; absent when all-workspace search is unavailable. */
-  listWorkspaceCwds?: () => Promise<readonly string[]>;
+  listWorkspaceCwds?: (signal?: AbortSignal) => Promise<readonly string[]>;
   listArchived(): Promise<ArchivedSessionRecord[]>;
   /** Seam for tests; defaults to reading from disk. */
-  readSessionFile?: (path: string) => Promise<string>;
+  readSessionFile?: (path: string, signal?: AbortSignal) => Promise<string>;
 }
 
 const MAX_RESULT_SESSIONS = 50;
@@ -51,25 +54,29 @@ export async function searchSessions(sources: SessionSearchSources, request: Ses
  * waiting for the whole all-project scan to finish.
  */
 export async function* searchSessionsStream(sources: SessionSearchSources, request: SessionSearchRequest): AsyncGenerator<SessionSearchStreamEvent> {
+  request.signal?.throwIfAborted();
   const tokens = parseSearchTokens(request.query);
   if (tokens.length === 0) {
     yield { type: "done", resultsCount: 0, scannedCount: 0, truncated: false };
     return;
   }
 
-  const candidates = await collectCandidates(sources, request.cwd);
-  const readSessionFile = sources.readSessionFile ?? ((path: string) => readFile(path, "utf8"));
+  const candidates = await collectCandidates(sources, request.cwd, request.signal);
+  request.signal?.throwIfAborted();
+  const readSessionFile = sources.readSessionFile ?? ((path: string, signal?: AbortSignal) => readFile(path, { encoding: "utf8", ...(signal === undefined ? {} : { signal }) }));
 
   let resultsCount = 0;
   let scannedCount = 0;
   let truncated = false;
   let lastProgressAt = Date.now();
   for (const candidate of candidates) {
+    request.signal?.throwIfAborted();
     if (resultsCount >= MAX_RESULT_SESSIONS) {
       truncated = true;
       break;
     }
-    const result = await searchCandidate(candidate, tokens, readSessionFile);
+    const result = await searchCandidate(candidate, tokens, readSessionFile, request.signal);
+    request.signal?.throwIfAborted();
     scannedCount += 1;
     if (result !== undefined) {
       resultsCount += 1;
@@ -89,13 +96,12 @@ export async function* searchSessionsStream(sources: SessionSearchSources, reque
 interface SearchCandidate {
   session: SessionInfo;
   filePath: string;
-  /** Joined transcript text used as a cheap pre-filter before reading the file. */
-  prefilterText?: string;
   modifiedTime: number;
 }
 
-async function collectCandidates(sources: SessionSearchSources, cwd: string | undefined): Promise<SearchCandidate[]> {
-  const [sessions, archivedRecords] = await Promise.all([listScopedSessions(sources, cwd), sources.listArchived()]);
+async function collectCandidates(sources: SessionSearchSources, cwd: string | undefined, signal?: AbortSignal): Promise<SearchCandidate[]> {
+  const [sessions, archivedRecords] = await Promise.all([listScopedSessions(sources, cwd, signal), sources.listArchived()]);
+  signal?.throwIfAborted();
   const archivedIds = new Set(archivedRecords.map((record) => record.sessionId));
   const candidates: SearchCandidate[] = [];
 
@@ -104,7 +110,6 @@ async function collectCandidates(sources: SessionSearchSources, cwd: string | un
     candidates.push({
       session: clientSessionFromListEntry(session),
       filePath: session.path,
-      ...(session.allMessagesText === undefined ? {} : { prefilterText: session.allMessagesText }),
       modifiedTime: session.modified.getTime(),
     });
   }
@@ -118,26 +123,26 @@ async function collectCandidates(sources: SessionSearchSources, cwd: string | un
   return candidates.sort((a, b) => b.modifiedTime - a.modifiedTime);
 }
 
-async function listScopedSessions(sources: SessionSearchSources, cwd: string | undefined): Promise<SessionSearchListEntry[]> {
-  if (cwd !== undefined) return sources.listCandidates(cwd);
+async function listScopedSessions(sources: SessionSearchSources, cwd: string | undefined, signal?: AbortSignal): Promise<SessionSearchListEntry[]> {
+  signal?.throwIfAborted();
+  if (cwd !== undefined) return sources.listCandidates(cwd, signal);
   if (sources.listWorkspaceCwds === undefined) throw new Error("Searching across all workspaces is not supported");
-  const cwds = [...new Set(await sources.listWorkspaceCwds())];
-  return (await Promise.all(cwds.map((workspaceCwd) => sources.listCandidates(workspaceCwd)))).flat();
+  const cwds = [...new Set(await sources.listWorkspaceCwds(signal))];
+  return (await mapWithConcurrency(cwds, 4, (workspaceCwd) => sources.listCandidates(workspaceCwd, signal), signal)).flat();
 }
 
-async function searchCandidate(candidate: SearchCandidate, tokens: readonly string[], readSessionFile: (path: string) => Promise<string>): Promise<SessionSearchResult | undefined> {
-  // The pre-filter text joins messages with spaces, so it can only produce
-  // false positives (tokens split across messages), never false negatives.
-  if (candidate.prefilterText !== undefined && !entryMatchesTokens(candidate.prefilterText, tokens)) return undefined;
+async function searchCandidate(candidate: SearchCandidate, tokens: readonly string[], readSessionFile: (path: string, signal?: AbortSignal) => Promise<string>, signal?: AbortSignal): Promise<SessionSearchResult | undefined> {
   let content: string;
   try {
-    content = await readSessionFile(candidate.filePath);
-  } catch {
-    // Session files can disappear between listing and reading (cleanup,
-    // archive moves); a missing file just means no matches.
-    return undefined;
+    content = await readSessionFile(candidate.filePath, signal);
+  } catch (error) {
+    signal?.throwIfAborted();
+    // Cleanup/archive may move a candidate after listing. Other I/O failures
+    // must remain visible rather than claiming the search found no matches.
+    if (isRecord(error) && (error["code"] === "ENOENT" || error["code"] === "ENOTDIR")) return undefined;
+    throw error;
   }
-  if (tokensCanUseRawContentPrefilter(tokens) && !entryMatchesTokens(content, tokens)) return undefined;
+  signal?.throwIfAborted();
   const entries = parseEntriesSafely(content);
   const matches = searchEntries(searchableEntriesFromSession(entries), tokens);
   if (matches.length === 0) return undefined;
@@ -148,24 +153,13 @@ async function searchCandidate(candidate: SearchCandidate, tokens: readonly stri
   };
 }
 
-function tokensCanUseRawContentPrefilter(tokens: readonly string[]): boolean {
-  return tokens.every((token) => !tokenNeedsJsonEscape(token));
-}
-
-function tokenNeedsJsonEscape(token: string): boolean {
-  for (const char of token) {
-    const code = char.codePointAt(0) ?? 0;
-    if (char === "\"" || char === "\\" || code <= 0x1f) return true;
-  }
-  return false;
-}
-
 function parseEntriesSafely(content: string): unknown[] {
-  try {
-    return parseSessionEntries(content);
-  } catch {
-    return [];
+  const entries: Record<string, unknown>[] = [];
+  for (const line of content.split("\n")) {
+    const entry = tryParseEntry(line);
+    if (entry !== undefined) entries.push(entry);
   }
+  return entries;
 }
 
 function sessionInfoFromEntries(entries: readonly unknown[], fallback: SessionInfo): SessionInfo {
@@ -213,11 +207,14 @@ function withSessionInfoOptionals(session: SessionInfo, optionals: { name?: stri
     created: session.created,
     modified: session.modified,
     messageCount: session.messageCount,
-    firstMessage: session.firstMessage,
+    firstMessage: clientSessionFirstMessagePreview(session.firstMessage),
+    ...(session.persisted === undefined ? {} : { persisted: session.persisted }),
     ...(optionals.name === undefined ? {} : { name: optionals.name }),
     ...(optionals.parentSessionPath === undefined ? {} : { parentSessionPath: optionals.parentSessionPath }),
     ...(session.archived === undefined ? {} : { archived: session.archived }),
     ...(session.archivedAt === undefined ? {} : { archivedAt: session.archivedAt }),
+    ...(session.agentSubsession === undefined ? {} : { agentSubsession: session.agentSubsession }),
+    ...(session.metadata === undefined ? {} : { metadata: session.metadata }),
   };
 }
 
@@ -234,12 +231,15 @@ function clientSessionFromListEntry(session: SessionSearchListEntry): SessionInf
     id: session.id,
     path: session.path,
     cwd: session.cwd,
+    persisted: true,
     ...(session.name === undefined ? {} : { name: session.name }),
     created: session.created.toISOString(),
     modified: session.modified.toISOString(),
     messageCount: session.messageCount,
     firstMessage: session.firstMessage,
     ...(session.parentSessionPath === undefined ? {} : { parentSessionPath: session.parentSessionPath }),
+    ...(session.agentSubsession === undefined ? {} : { agentSubsession: session.agentSubsession }),
+    ...(session.metadata === undefined ? {} : { metadata: session.metadata }),
   };
 }
 
@@ -252,7 +252,7 @@ function archivedCandidate(record: ArchivedSessionRecord): SearchCandidate | und
   return {
     session: {
       id: record.sessionId,
-      path: filePath,
+      path: record.originalPath ?? filePath,
       cwd: record.cwd,
       ...(record.name === undefined ? {} : { name: record.name }),
       created,
@@ -260,6 +260,7 @@ function archivedCandidate(record: ArchivedSessionRecord): SearchCandidate | und
       messageCount: record.messageCount,
       firstMessage: record.firstMessage,
       ...(record.parentSessionPath === undefined ? {} : { parentSessionPath: record.parentSessionPath }),
+      ...(record.metadata === undefined ? {} : { metadata: record.metadata }),
       archived: true,
       archivedAt: record.archivedAt,
     },

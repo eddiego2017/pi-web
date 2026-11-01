@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Project, SessionInfo, SessionSearchResponse, Workspace } from "./api";
-import { loadSessionTitleSearch } from "./sessionTitleSearchLoader";
+import { loadSessionTitleSearch, type SessionTitleSearchLoaderInput } from "./sessionTitleSearchLoader";
 
 const projects: Project[] = [
   { id: "p1", name: "One", path: "/one", createdAt: "2026-07-01T00:00:00.000Z" },
@@ -116,6 +116,25 @@ describe("loadSessionTitleSearch", () => {
     });
 
     expect(updates.at(-1)?.results.map((result) => result.session.id)).toEqual(["cached"]);
+  });
+
+  it("re-ranks cached workspace titles without fetching every transcript list again", async () => {
+    const cache = new Map<string, readonly SessionInfo[]>();
+    let reads = 0;
+    const updates: SessionSearchResponse[] = [];
+    const input: SessionTitleSearchLoaderInput = {
+      query: "", scope: "all", projects,
+      workspacesByProjectId: { p1: [firstWorkspace], p2: [secondWorkspace] },
+      selectedSessions: [], sessionCache: cache, signal: new AbortController().signal,
+      listProjectWorkspaces: () => Promise.resolve([]),
+      listSessions: (cwd: string) => { reads += 1; return Promise.resolve([session(cwd, cwd, cwd === "/one" ? "Alpha" : "Beta")]); },
+      onUpdate: (response: SessionSearchResponse) => { updates.push(response); },
+    };
+    await loadSessionTitleSearch(input);
+    expect(reads).toBe(2);
+    await loadSessionTitleSearch({ ...input, query: "beta" });
+    expect(reads).toBe(2);
+    expect(updates.at(-1)?.results.map((result) => result.session.name)).toEqual(["Beta"]);
   });
 
   it("does not emit updates after cancellation", async () => {

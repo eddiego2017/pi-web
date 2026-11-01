@@ -5,6 +5,9 @@ import type { SessionSearchMatch, SessionSearchMatchRange, SessionSearchResponse
 import { defaultSelectedSessionKey, nextSelectedSessionKey, selectedSessionResult, sessionResultKey } from "../sessionSearchView";
 import { titleSearchStatusText } from "../sessionSearchStatus";
 import { scrollWhenSelected } from "./scrollWhenSelected";
+import { stylesheetIntegrationCapability } from "../plugins/styles";
+import { uiDialogStyles, uiSelectionStyles } from "./ui/dialogStyles";
+import { keyboardEventOriginatesFromNativeActivationControl } from "./keyboardEventTarget";
 import "./ModalSurface";
 
 export type SessionSearchMode = "title" | "fullText";
@@ -30,6 +33,11 @@ export const TITLE_RESULTS_PAGE_SIZE = 50;
  */
 @customElement("session-search-dialog")
 export class SessionSearchDialog extends LitElement {
+  constructor() {
+    super();
+    stylesheetIntegrationCapability.createController(this);
+  }
+
   /** Starts one streamed full-text search; owned by the host so this component stays transport-free. */
   @property({ attribute: false }) performSearch?: (query: string, scope: SessionSearchScope, onEvent: (event: SessionSearchStreamEvent) => void) => SessionSearchStreamHandle;
   /** Starts one incremental title/recent-session query. */
@@ -76,9 +84,9 @@ export class SessionSearchDialog extends LitElement {
     return html`
       <modal-surface .onClose=${this.onCancel} .initialFocus=${"input.search"} .label=${"Find session"} @keydown=${(event: KeyboardEvent) => { this.handleKeyDown(event); }}>
         <div class="dialog-content">
-          <header>
-            <input class="search" aria-label=${this.searchInputLabel()} placeholder=${this.searchPlaceholder()} .value=${this.queryText} @input=${(event: Event) => { this.handleQueryInput(event); }}>
-            <button class="close-button" title="Close" aria-label="Close session finder" @click=${() => this.onCancel?.()}>×</button>
+          <header class="ui-dialog-header">
+            <input class="search ui-dialog-search" aria-label=${this.searchInputLabel()} placeholder=${this.searchPlaceholder()} .value=${this.queryText} @input=${(event: Event) => { this.handleQueryInput(event); }}>
+            <button class="close-button ui-button ui-button--icon" title="Close" aria-label="Close session finder" @click=${() => this.onCancel?.()}>×</button>
           </header>
           <div class="controls">
             <div class="mode-toggle" role="radiogroup" aria-label="Search mode">
@@ -108,7 +116,7 @@ export class SessionSearchDialog extends LitElement {
     return html`
       <label class="scope-picker">
         <span class="visually-hidden">Search scope</span>
-        <select aria-label="Search scope" .value=${this.scope} @change=${(event: Event) => { this.handleScopeChange(event); }}>
+        <select class="ui-select" aria-label="Search scope" .value=${this.scope} @change=${(event: Event) => { this.handleScopeChange(event); }}>
           <option value="workspace">${this.workspaceScopeLabel}</option>
           <option value="all">All projects</option>
         </select>
@@ -143,7 +151,7 @@ export class SessionSearchDialog extends LitElement {
     const nextCount = Math.min(TITLE_RESULTS_PAGE_SIZE, remaining);
     return html`
       <div class="load-more-row">
-        <button class="load-more" @click=${() => { this.visibleTitleResults = nextTitleResultsLimit(this.visibleTitleResults, this.response?.results.length ?? 0); }}>
+        <button class="load-more ui-button ui-button--action" @click=${() => { this.visibleTitleResults = nextTitleResultsLimit(this.visibleTitleResults, this.response?.results.length ?? 0); }}>
           Load ${nextCount} more <span>· ${remaining} remaining</span>
         </button>
       </div>
@@ -159,7 +167,7 @@ export class SessionSearchDialog extends LitElement {
     return html`
       <div class="body-message no-results">
         <span>No ${noun} match “${query}”.</span>
-        <button @click=${() => { this.setMode(alternative); }}>${alternativeLabel}</button>
+        <button class="ui-button ui-button--action" @click=${() => { this.setMode(alternative); }}> ${alternativeLabel}</button>
       </div>
     `;
   }
@@ -168,12 +176,13 @@ export class SessionSearchDialog extends LitElement {
     const key = sessionResultKey(result);
     return html`
       <button
-        class=${selected ? "result selected" : "result"}
+        class=${selected ? "result ui-button ui-selection-option selected" : "result ui-button ui-selection-option"}
         role="option"
         aria-selected=${selected ? "true" : "false"}
         ${scrollWhenSelected(selected, key)}
         @click=${() => { this.openResult(result); }}
         @mousemove=${() => { this.selectedKey = key; }}
+        @focus=${() => { this.selectedKey = key; }}
       >
         ${this.mode === "title" ? this.renderTitleResult(result) : this.renderFullTextResult(result)}
       </button>
@@ -248,7 +257,7 @@ export class SessionSearchDialog extends LitElement {
   private setMode(mode: SessionSearchMode): void {
     if (this.mode === mode) return;
     this.mode = mode;
-    this.resetResults();
+    this.clearResultsForQueryChange();
     this.runSearchNow();
     this.searchInput?.focus();
   }
@@ -261,17 +270,9 @@ export class SessionSearchDialog extends LitElement {
   private setScope(scope: SessionSearchScope): void {
     if (this.scope === scope) return;
     this.scope = scope;
-    this.resetResults();
+    this.clearResultsForQueryChange();
     this.runSearchNow();
     this.searchInput?.focus();
-  }
-
-  private resetResults(): void {
-    this.response = undefined;
-    this.selectedKey = undefined;
-    this.scannedCount = 0;
-    this.visibleTitleResults = TITLE_RESULTS_PAGE_SIZE;
-    this.error = "";
   }
 
   private scheduleSearch(): void {
@@ -385,12 +386,9 @@ export class SessionSearchDialog extends LitElement {
   }
 
   private handleKeyDown(event: KeyboardEvent): void {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      this.onCancel?.();
-      return;
-    }
+    if (event.composedPath().some((target) => target instanceof HTMLSelectElement
+      || (target instanceof HTMLInputElement && target.type === "radio"))) return;
+    if (event.key === "Enter" && keyboardEventOriginatesFromNativeActivationControl(event)) return;
     const results = this.visibleResults();
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
@@ -443,16 +441,17 @@ export class SessionSearchDialog extends LitElement {
     this.debounceTimer = undefined;
   }
 
-  static override styles = css`
-    :host { position: fixed; inset: 0; z-index: 30; color: var(--pi-text); font: 14px system-ui, sans-serif; --modal-surface-place-items: start center; --modal-surface-backdrop-padding: min(12dvh, 90px) 20px max(20px, env(safe-area-inset-bottom)); --modal-surface-width: min(720px, 100%); --modal-surface-min-height: min(420px, calc(100dvh - min(12dvh, 90px) - max(20px, env(safe-area-inset-bottom)))); --modal-surface-max-height: min(640px, calc(100dvh - min(12dvh, 90px) - max(20px, env(safe-area-inset-bottom)))); }
+  static override styles = [uiDialogStyles, uiSelectionStyles, css`
+    :host { color: var(--pi-text); font: 14px system-ui, sans-serif; --modal-surface-place-items: start center; --modal-surface-backdrop-padding: min(12dvh, 90px) 20px max(20px, env(safe-area-inset-bottom)); --modal-surface-width: min(720px, 100%); --modal-surface-min-height: min(420px, calc(100dvh - min(12dvh, 90px) - max(20px, env(safe-area-inset-bottom)))); --modal-surface-max-height: min(640px, calc(100dvh - min(12dvh, 90px) - max(20px, env(safe-area-inset-bottom)))); }
     .dialog-content { display: flex; flex: 1 1 auto; min-height: 0; flex-direction: column; }
     header { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 10px; border-bottom: 1px solid var(--pi-border); }
-    input.search { min-width: 0; border: 0; outline: none; background: transparent; color: var(--pi-text); font: var(--pi-control-font-size, 16px) var(--pi-control-font-family, system-ui, sans-serif); padding: 8px; }
+    input.search { min-width: 0; border: 0; background: transparent; color: var(--pi-text); font: var(--pi-control-font-size, 16px) var(--pi-control-font-family, system-ui, sans-serif); padding: 8px; }
     input.search::placeholder { color: var(--pi-dim); }
     .close-button { border: 0; background: transparent; color: var(--pi-muted); cursor: pointer; font-size: 22px; padding: 2px 8px; }
     .controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--pi-border-muted); }
     .mode-toggle { display: inline-grid; grid-template-columns: repeat(2, minmax(86px, 1fr)); border: 1px solid var(--pi-border); border-radius: 8px; background: color-mix(in srgb, var(--pi-bg) 84%, var(--pi-border)); padding: 2px; }
     .mode-option { display: grid; place-items: center; border-radius: 6px; padding: 5px 12px; color: var(--pi-muted); font-size: 12px; cursor: pointer; }
+    .mode-option:focus-within { outline: 2px solid var(--pi-accent); outline-offset: -2px; }
     .mode-option.active { background: var(--pi-selection-bg); color: var(--pi-accent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pi-accent) 42%, transparent); }
     .mode-option input { position: absolute; width: 1px; height: 1px; margin: -1px; clip-path: inset(50%); overflow: hidden; }
     .scope-picker select { max-width: 220px; border: 1px solid var(--pi-border); border-radius: 7px; background: var(--pi-bg); color: var(--pi-muted); padding: 5px 28px 5px 9px; font: inherit; font-size: 12px; cursor: pointer; }
@@ -491,7 +490,7 @@ export class SessionSearchDialog extends LitElement {
       .scope-picker select { width: 100%; max-width: none; }
       .footer-keys { display: none; }
     }
-  `;
+  `];
 }
 
 export function clearedSessionSearchState(): {

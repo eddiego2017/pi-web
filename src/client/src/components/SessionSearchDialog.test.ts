@@ -1,5 +1,9 @@
 // @vitest-environment happy-dom
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { installNativeDialogFake } from "./nativeDialog.testSupport";
+import { settleRenderedDialog } from "./modalSurfaceTestSupport";
+import type { SessionSearchResponse } from "../api";
+installNativeDialogFake();
 import type { SessionSearchMatch, SessionSearchResult } from "../api";
 import { clearedSessionSearchState, highlightedSnippet, highlightedText, nextTitleResultsLimit, projectLabel, relativeTime, SessionSearchDialog, sessionTitle, TITLE_RESULTS_PAGE_SIZE, visibleSessionSearchResults } from "./SessionSearchDialog";
 import type { ModalSurface } from "./ModalSurface";
@@ -8,6 +12,7 @@ import { hasRenderedModal } from "./modalLayerRegistry";
 afterEach(() => {
   document.body.replaceChildren();
   localStorage.clear();
+  vi.useRealTimers();
 });
 
 function match(overrides: Partial<SessionSearchMatch> = {}): Pick<SessionSearchMatch, "snippet" | "ranges"> {
@@ -37,7 +42,7 @@ describe("SessionSearchDialog modal boundary", () => {
     dialog.canScopeToWorkspace = true;
     dialog.performTitleSearch = () => ({ promise: Promise.resolve(), abort: () => undefined });
     document.body.append(dialog);
-    await dialog.updateComplete;
+    await settleRenderedDialog(dialog);
 
     const surface = dialog.shadowRoot?.querySelector<ModalSurface>("modal-surface");
     expect(surface?.label).toBe("Find session");
@@ -46,6 +51,46 @@ describe("SessionSearchDialog modal boundary", () => {
 
     dialog.remove();
     expect(hasRenderedModal(document)).toBe(false);
+  });
+});
+
+describe("SessionSearchDialog interactions", () => {
+  it("ignores a cancelled query's late update and paginates using the native button", async () => {
+    vi.useFakeTimers();
+    const updates: ((response: SessionSearchResponse, count: number) => void)[] = [];
+    const abort = vi.fn();
+    const open = vi.fn();
+    const dialog = new SessionSearchDialog();
+    dialog.onOpenSession = open;
+    dialog.performTitleSearch = (_query, _scope, onUpdate) => {
+      updates.push(onUpdate);
+      return { promise: Promise.resolve(), abort };
+    };
+    document.body.append(dialog);
+    await settleRenderedDialog(dialog);
+    updates[0]?.({ results: [result({ id: "old" })], truncated: false }, 1);
+    await dialog.updateComplete;
+    const input = dialog.shadowRoot?.querySelector<HTMLInputElement>("input.search");
+    if (input === null || input === undefined) throw new Error("Missing search input");
+    input.value = "new";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    updates[0]?.({ results: [result({ id: "late" })], truncated: false }, 1);
+    await dialog.updateComplete;
+    expect(dialog.shadowRoot?.querySelectorAll(".result")).toHaveLength(0);
+    expect(abort).toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(250);
+    updates[1]?.({ results: Array.from({ length: 51 }, (_, index) => result({ id: `new-${String(index)}` })), truncated: false }, 51);
+    await dialog.updateComplete;
+    expect(dialog.shadowRoot?.querySelectorAll(".result")).toHaveLength(50);
+    const more = dialog.shadowRoot?.querySelector<HTMLButtonElement>("button.load-more");
+    if (more === null || more === undefined) throw new Error("Missing pagination button");
+    const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true });
+    more.dispatchEvent(enter);
+    expect(enter.defaultPrevented).toBe(false);
+    expect(open).not.toHaveBeenCalled();
+    more.click();
+    await dialog.updateComplete;
+    expect(dialog.shadowRoot?.querySelectorAll(".result")).toHaveLength(51);
   });
 });
 

@@ -72,12 +72,12 @@ describe("searchSessions", () => {
     expect(response.results.map((result) => result.session.id)).toEqual(["a"]);
   });
 
-  it("uses the listing pre-filter to skip reading non-matching files", async () => {
+  it("does not treat the scanner's deliberately empty transcript aggregate as a negative match", async () => {
     const reads: string[] = [];
     await searchSessions(sources({
       listCandidates: () => Promise.resolve([
-        listEntry({ id: "hit", path: "/sessions/hit.jsonl" }),
-        listEntry({ id: "miss", path: "/sessions/miss.jsonl", allMessagesText: "nothing relevant" }),
+        listEntry({ id: "hit", path: "/sessions/hit.jsonl", allMessagesText: "" }),
+        listEntry({ id: "miss", path: "/sessions/miss.jsonl", allMessagesText: "" }),
       ]),
       readSessionFile: (path) => {
         reads.push(path);
@@ -85,7 +85,7 @@ describe("searchSessions", () => {
       },
     }), { query: "nginx", cwd: "/repo" });
 
-    expect(reads).toEqual(["/sessions/hit.jsonl"]);
+    expect(reads).toEqual(["/sessions/hit.jsonl", "/sessions/miss.jsonl"]);
   });
 
   it("enumerates all-project candidates through provider workspace paths and the shared listing contract", async () => {
@@ -168,10 +168,10 @@ describe("searchSessions", () => {
     expect(response.results[0]?.session.archived).toBe(true);
   });
 
-  it("skips sessions whose files cannot be read", async () => {
+  it("skips session files removed after listing", async () => {
     const response = await searchSessions(sources({
       listCandidates: () => Promise.resolve([listEntry()]),
-      readSessionFile: () => Promise.reject(new Error("gone")),
+      readSessionFile: () => Promise.reject(Object.assign(new Error("gone"), { code: "ENOENT" })),
     }), { query: "nginx", cwd: "/repo" });
 
     expect(response.results).toEqual([]);
@@ -232,6 +232,37 @@ describe("searchSessions", () => {
 
     expect(events[0]).toMatchObject({ type: "result", result: { session: { id: "hit" } }, resultsCount: 1, scannedCount: 1 });
     expect(events.at(-1)).toMatchObject({ type: "done", resultsCount: 1, scannedCount: 2, truncated: false });
+  });
+
+  it("searches escaped Unicode and retains full session identity and public metadata", async () => {
+    const id = "12345678-1234-4321-abcd-123456789abc";
+    const response = await searchSessions(sources({
+      listCandidates: () => Promise.resolve([listEntry({ id, allMessagesText: "", agentSubsession: true, metadata: { search: { label: "kept" } } })]),
+      readSessionFile: () => Promise.resolve(simpleSessionFile("中文 ＡＢＣ").replace("中文", "\\u4e2d\\u6587")),
+    }), { query: "中文 abc", cwd: "/repo" });
+    expect(response.results[0]?.session).toMatchObject({ id, agentSubsession: true, metadata: { search: { label: "kept" } } });
+  });
+
+  it("does not hide I/O failures as empty results", async () => {
+    await expect(searchSessions(sources({
+      listCandidates: () => Promise.resolve([listEntry()]),
+      readSessionFile: () => Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" })),
+    }), { query: "nginx", cwd: "/repo" })).rejects.toThrow("denied");
+  });
+
+  it("stops scanning after cancellation during a file read", async () => {
+    const controller = new AbortController();
+    const reads: string[] = [];
+    await expect(searchSessions(sources({
+      listCandidates: () => Promise.resolve([listEntry(), listEntry({ id: "second", path: "/sessions/second.jsonl" })]),
+      readSessionFile: (path, signal) => {
+        expect(signal).toBe(controller.signal);
+        reads.push(path);
+        controller.abort();
+        return Promise.resolve(simpleSessionFile("nginx"));
+      },
+    }), { query: "nginx", cwd: "/repo", signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+    expect(reads).toHaveLength(1);
   });
 
   it("flags matches on abandoned branches", async () => {

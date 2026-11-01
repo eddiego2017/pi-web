@@ -4,6 +4,10 @@ import type { Stats } from "node:fs";
 import { join, sep } from "node:path";
 import { isRecord, tryParseEntry } from "./sessionFileFormat.js";
 import type { PiSessionListEntry } from "./piSessionService.js";
+import type { SessionUiMetadata } from "../../shared/pluginApiTypes.js";
+import { sessionUiMetadataFromEntry } from "./sessionMetadata.js";
+import { cwdPathsEqual } from "../workingDirectory.js";
+import { parsePersistedChildSubsessionLink, parsePersistedParentSubsessionLink, type PersistedChildSubsessionLink, type PersistedParentSubsessionLink } from "./subsessionProvenance.js";
 
 /*
  * LISTING CONTRACT
@@ -32,7 +36,8 @@ import type { PiSessionListEntry } from "./piSessionService.js";
  * Per-line work is minimal: lines are classified from their leading
  * `{"type":"..."` bytes without ever decoding them, and lines are only turned
  * into strings and JSON-parsed when they matter — the header, `session_info`
- * lines (rare, one per rename), and message lines until the first user text
+ * lines (rare, one per rename), custom entries for explicitly public metadata,
+ * and message lines until the first user text
  * message has been found. Message bodies after that point (which hold the huge
  * tool results and assistant replies) are neither decoded nor parsed.
  */
@@ -57,6 +62,7 @@ const TAB = 0x09;
 /** The entry types the byte fast path recognizes, as raw bytes: type names are never decoded. */
 const MESSAGE_TYPE_BYTES = Buffer.from("message");
 const SESSION_INFO_TYPE_BYTES = Buffer.from("session_info");
+const CUSTOM_TYPE_BYTES = Buffer.from("custom");
 
 /** Same bound the SDK uses for its concurrent session-info builds. */
 const MAX_CONCURRENT_SESSION_SUMMARY_SCANS = 10;
@@ -139,11 +145,42 @@ export class SessionSummaryScanner {
    * whose identity and size have not changed since the previous scan of their
    * directory are answered from the memo (one stat each) instead of being read.
    */
-  async scanSessionSummariesInDir(sessionDir: string): Promise<PiSessionListEntry[]> {
+  async scanSessionSummariesInDir(sessionDir: string, signal?: AbortSignal): Promise<PiSessionListEntry[]> {
+    signal?.throwIfAborted();
     const files = await listSessionFilesInDir(sessionDir);
+    signal?.throwIfAborted();
     this.pruneEntriesRemovedFrom(sessionDir, files);
-    const summaries = await scanSessionFilesWithBoundedConcurrency(files, this.chunkBytes, (file, chunkBuffer) => this.scanFileWithMemo(file, chunkBuffer));
-    return sortedSessionSummaries(summaries);
+    const summaries = await scanSessionFilesWithBoundedConcurrency(files, this.chunkBytes, (file, chunkBuffer) => this.scanFileWithMemo(file, chunkBuffer, signal), signal);
+    const sessions = sortedSessionSummaries(summaries);
+    // Reuse this listing's folds and memoized parent scans; never open SDK
+    // managers (which parse entire transcripts) just to classify a list row.
+    const parents = new Map<string, Promise<PiSessionListEntry | undefined>>();
+    const listed = new Map(sessions.map((session) => [session.path, session]));
+    for (const session of sessions) {
+      signal?.throwIfAborted();
+      const fold = this.memo.get(session.path)?.fold;
+      let marker: PersistedChildSubsessionLink | undefined;
+      for (const link of fold?.childLinks ?? []) {
+        if (link.spawnedSessionId === session.id) marker = link;
+      }
+      const parentPath = session.parentSessionPath;
+      if (marker === undefined || parentPath === undefined || parentPath === "") continue;
+      let parent = listed.get(parentPath);
+      if (parent === undefined) {
+        let pending = parents.get(parentPath);
+        if (pending === undefined) {
+          pending = this.scanFileWithMemo(parentPath, () => Buffer.allocUnsafe(this.chunkBytes), signal);
+          parents.set(parentPath, pending);
+        }
+        parent = await pending;
+      }
+      if (parent?.id !== marker.spawnedBySessionId) continue;
+      const reciprocal = this.memo.get(parentPath)?.fold.parentLinks?.some((link) =>
+        link.spawnedBySessionId === parent.id && link.spawnedSessionId === session.id
+        && link.spawnedSessionFile !== undefined && cwdPathsEqual(link.spawnedSessionFile, session.path));
+      if (reciprocal === true) session.agentSubsession = true;
+    }
+    return sessions;
   }
 
   /**
@@ -152,8 +189,8 @@ export class SessionSummaryScanner {
    * enumerator/cache while still omitting the deliberately empty transcript
    * aggregate from its contract.
    */
-  async scanSearchCandidatesInDir(sessionDir: string): Promise<SessionSearchCandidateSummary[]> {
-    return (await this.scanSessionSummariesInDir(sessionDir)).map((summary) => searchCandidateSummary(summary));
+  async scanSearchCandidatesInDir(sessionDir: string, signal?: AbortSignal): Promise<SessionSearchCandidateSummary[]> {
+    return (await this.scanSessionSummariesInDir(sessionDir, signal)).map((summary) => searchCandidateSummary(summary));
   }
 
   private pruneEntriesRemovedFrom(sessionDir: string, existingFiles: readonly string[]): void {
@@ -166,9 +203,10 @@ export class SessionSummaryScanner {
     }
   }
 
-  private async scanFileWithMemo(filePath: string, chunkBuffer: () => Buffer): Promise<PiSessionListEntry | undefined> {
+  private async scanFileWithMemo(filePath: string, chunkBuffer: () => Buffer, signal?: AbortSignal): Promise<PiSessionListEntry | undefined> {
+    signal?.throwIfAborted();
     const memoized = this.memo.get(filePath);
-    if (memoized === undefined) return this.fullScan(filePath, chunkBuffer);
+    if (memoized === undefined) return this.fullScan(filePath, chunkBuffer, signal);
 
     let stats: Stats;
     try {
@@ -181,7 +219,7 @@ export class SessionSummaryScanner {
 
     if (stats.dev !== memoized.dev || stats.ino !== memoized.ino || stats.size !== memoized.size) {
       // Anything but an unchanged file is scanned whole again.
-      return this.fullScan(filePath, chunkBuffer);
+      return this.fullScan(filePath, chunkBuffer, signal);
     }
     // Stat-only fast path: unchanged file, so no open and no read. Its one
     // blind spot is an equal-size in-place rewrite that keeps the inode;
@@ -189,8 +227,8 @@ export class SessionSummaryScanner {
     return buildSummaryFromFold(memoized.fold, filePath, stats.mtime);
   }
 
-  private async fullScan(filePath: string, chunkBuffer: () => Buffer): Promise<PiSessionListEntry | undefined> {
-    const scanned = await scanWholeSessionFile(filePath, chunkBuffer);
+  private async fullScan(filePath: string, chunkBuffer: () => Buffer, signal?: AbortSignal): Promise<PiSessionListEntry | undefined> {
+    const scanned = await scanWholeSessionFile(filePath, chunkBuffer, signal);
     if (scanned === undefined) {
       this.memo.delete(filePath);
       return undefined;
@@ -200,7 +238,6 @@ export class SessionSummaryScanner {
   }
 }
 
-/** One memoized file: the identity and size it was scanned at, plus its summary state. */
 export type SessionSearchCandidateSummary = Omit<PiSessionListEntry, "allMessagesText">;
 
 function searchCandidateSummary(summary: PiSessionListEntry): SessionSearchCandidateSummary {
@@ -214,9 +251,12 @@ function searchCandidateSummary(summary: PiSessionListEntry): SessionSearchCandi
     firstMessage: summary.firstMessage,
     ...(summary.name === undefined ? {} : { name: summary.name }),
     ...(summary.parentSessionPath === undefined ? {} : { parentSessionPath: summary.parentSessionPath }),
+    ...(summary.agentSubsession === undefined ? {} : { agentSubsession: summary.agentSubsession }),
+    ...(summary.metadata === undefined ? {} : { metadata: summary.metadata }),
   };
 }
 
+/** One memoized file: the identity and size it was scanned at, plus its summary state. */
 interface MemoizedSessionSummary {
   dev: number;
   ino: number;
@@ -233,6 +273,9 @@ interface SummaryFoldState {
   messageCount: number;
   firstMessageText: string | undefined;
   name: string | undefined;
+  metadata?: SessionUiMetadata;
+  childLinks?: PersistedChildSubsessionLink[];
+  parentLinks?: PersistedParentSubsessionLink[];
 }
 
 function createEmptyFold(): SummaryFoldState {
@@ -277,19 +320,20 @@ async function openSessionFile(filePath: string): Promise<{ file: FileHandle; st
  * mid-scan): one corrupt file must not break the listing, and the SDK skips
  * such files too.
  */
-async function scanWholeSessionFile(filePath: string, chunkBuffer: () => Buffer): Promise<ScannedSessionFile | undefined> {
+async function scanWholeSessionFile(filePath: string, chunkBuffer: () => Buffer, signal?: AbortSignal): Promise<ScannedSessionFile | undefined> {
   const opened = await openSessionFile(filePath);
   if (opened === undefined) return undefined;
   const { file, stats } = opened;
   try {
     const fold = createEmptyFold();
-    const endOffset = await foldFileLines(file, fold, chunkBuffer());
+    const endOffset = await foldFileLines(file, fold, chunkBuffer(), signal);
     // Rejection is final — the first parseable line decides it — so the fold
     // stops early and the observed file size, not the read offset, is what a
     // later listing must compare against to take the stat-only fast path.
     const size = fold.rejected ? Math.max(stats.size, endOffset) : endOffset;
     return { dev: stats.dev, ino: stats.ino, size, mtime: stats.mtime, fold };
   } catch {
+    signal?.throwIfAborted();
     return undefined;
   } finally {
     await file.close().catch(() => undefined);
@@ -302,10 +346,11 @@ async function scanWholeSessionFile(filePath: string, chunkBuffer: () => Buffer)
  * whole fold, so the fold always reads the file it was opened on, even if the
  * path is replaced concurrently.
  */
-async function foldFileLines(file: FileHandle, fold: SummaryFoldState, chunkBuffer: Buffer): Promise<number> {
+async function foldFileLines(file: FileHandle, fold: SummaryFoldState, chunkBuffer: Buffer, signal?: AbortSignal): Promise<number> {
   let position = 0;
   let pendingChunks: Buffer[] = [];
   for (;;) {
+    signal?.throwIfAborted();
     const { bytesRead } = await file.read(chunkBuffer, 0, chunkBuffer.length, position);
     if (bytesRead === 0) {
       // Final line without a trailing newline (foreign writers, or a line
@@ -345,8 +390,8 @@ async function foldFileLines(file: FileHandle, fold: SummaryFoldState, chunkBuff
 function buildSummaryFromFold(fold: SummaryFoldState, filePath: string, mtime: Date): PiSessionListEntry | undefined {
   if (fold.rejected || fold.header === undefined) return undefined;
   const id = fold.header["id"];
-  // The SDK would list a header without a usable id; downstream lookups then
-  // call `.startsWith` on it and crash. Skip such files instead.
+  // The SDK would list a header without a usable id. Skip such files rather
+  // than exposing an invalid session identity to downstream consumers.
   if (typeof id !== "string" || id === "") return undefined;
 
   const headerCwd = fold.header["cwd"];
@@ -364,6 +409,7 @@ function buildSummaryFromFold(fold: SummaryFoldState, filePath: string, mtime: D
     // entries (cleanup listing) still carry the field.
     allMessagesText: "",
     ...(fold.name === undefined ? {} : { name: fold.name }),
+    ...(fold.metadata === undefined ? {} : { metadata: fold.metadata }),
     ...(typeof parentSessionPath === "string" ? { parentSessionPath } : {}),
   };
 }
@@ -388,6 +434,16 @@ function processLineBytes(data: Buffer, start: number, end: number, state: Summa
   if (entryType === "session_info") {
     const entry = tryParseEntry(data.toString("utf8", start, end));
     if (entry !== undefined) state.name = sessionInfoName(entry);
+    return;
+  }
+  if (entryType === "custom") {
+    const entry = tryParseEntry(data.toString("utf8", start, end));
+    const childLink = parsePersistedChildSubsessionLink(entry);
+    if (childLink !== undefined) (state.childLinks ??= []).push(childLink);
+    const parentLink = parsePersistedParentSubsessionLink(entry);
+    if (parentLink !== undefined) (state.parentLinks ??= []).push(parentLink);
+    const metadata = sessionUiMetadataFromEntry(entry);
+    if (metadata !== undefined) state.metadata = metadata;
     return;
   }
   if (entryType === "message") {
@@ -416,7 +472,10 @@ function processLineBytes(data: Buffer, start: number, end: number, state: Summa
   const entry = tryParseEntry(data.toString("utf8", start, end));
   if (entry === undefined) return;
   if (entry["type"] === "session_info") state.name = sessionInfoName(entry);
-  else if (entry["type"] === "message") {
+  else if (entry["type"] === "custom") {
+    const metadata = sessionUiMetadataFromEntry(entry);
+    if (metadata !== undefined) state.metadata = metadata;
+  } else if (entry["type"] === "message") {
     state.messageCount += 1;
     if (state.firstMessageText === undefined) {
       const userText = firstUserMessageText(entry);
@@ -431,12 +490,12 @@ function processLineBytes(data: Buffer, start: number, end: number, state: Summa
  * them first would mask each byte's high bit — `Buffer.toString("ascii")`
  * turns bytes like `ed e5 f3 f3 e1 e7 e5` into "message" — fabricating
  * matches for corrupt input. Returns "other" when the line carries the
- * SDK-style prefix but not a known type (only message/session_info matter
+ * SDK-style prefix but not a known type (only message/session_info/custom matter
  * for the summary, so such lines need no parse), or undefined when the line
  * does not carry the prefix (or the type is unreasonably long), leaving
  * classification to the parse fallback.
  */
-function classifyLineType(data: Buffer, start: number, end: number): "message" | "session_info" | "other" | undefined {
+function classifyLineType(data: Buffer, start: number, end: number): "message" | "session_info" | "custom" | "other" | undefined {
   const prefixLength = ENTRY_TYPE_PREFIX.length;
   if (end - start < prefixLength + 1) return undefined;
   for (let i = 0; i < prefixLength; i += 1) {
@@ -447,6 +506,7 @@ function classifyLineType(data: Buffer, start: number, end: number): "message" |
   if (closeAt === -1 || closeAt > searchLimit) return undefined;
   if (sameBytes(data, start + prefixLength, closeAt, MESSAGE_TYPE_BYTES)) return "message";
   if (sameBytes(data, start + prefixLength, closeAt, SESSION_INFO_TYPE_BYTES)) return "session_info";
+  if (sameBytes(data, start + prefixLength, closeAt, CUSTOM_TYPE_BYTES)) return "custom";
   return "other";
 }
 
@@ -536,6 +596,7 @@ async function scanSessionFilesWithBoundedConcurrency(
   files: readonly string[],
   chunkBytes: number,
   scan: (file: string, chunkBuffer: () => Buffer) => Promise<PiSessionListEntry | undefined>,
+  signal?: AbortSignal,
 ): Promise<(PiSessionListEntry | undefined)[]> {
   const results: (PiSessionListEntry | undefined)[] = Array.from({ length: files.length }, () => undefined);
   let nextIndex = 0;
@@ -548,10 +609,11 @@ async function scanSessionFilesWithBoundedConcurrency(
     let chunkBuffer: Buffer | undefined;
     const readBuffer = (): Buffer => (chunkBuffer ??= Buffer.allocUnsafe(chunkBytes));
     for (;;) {
+      signal?.throwIfAborted();
       const index = nextIndex++;
       const file = files[index];
       if (file === undefined) return;
-      results[index] = await scan(file, readBuffer).catch(() => undefined);
+      results[index] = await scan(file, readBuffer).catch(() => { signal?.throwIfAborted(); return undefined; });
     }
   });
   await Promise.all(workers);
