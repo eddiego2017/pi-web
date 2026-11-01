@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import type { SessionStatus } from "../../shared/apiTypes.js";
+import { WorkspaceActivityService } from "../activity/workspaceActivityService.js";
 import { CORE_STATUS_FLAGS, type MachineStatusSnapshot } from "../../shared/machineStatus.js";
 import { MachineStatusService, type ActiveCwdActivity } from "./machineStatusService.js";
 import type { CwdAttribution } from "./workspaceAttribution.js";
@@ -107,6 +109,56 @@ describe("MachineStatusService", () => {
 
     expect(published).toHaveLength(2);
     expect(published.map((snapshot) => snapshot.revision)).toEqual([1, 2]);
+  });
+
+  it("keeps streaming activity quiet while publishing terminal and session transitions from the recorder", async () => {
+    const published: MachineStatusSnapshot[] = [];
+    const activity = new WorkspaceActivityService(() => { service.notifyChanged(); });
+    const service = new MachineStatusService({
+      activity,
+      unread: { catalogSnapshot: () => ({ sessions: [] }) },
+      attribution: { attribute: () => Promise.resolve(new Map([["/repo", { projectId: "project-1", workspaceId: "workspace-1" }]])) },
+      publisher: { publish: (snapshot) => { published.push(snapshot); } },
+      logger: { warn: vi.fn() },
+    });
+    const streaming: SessionStatus = {
+      sessionId: "s1", isStreaming: true, isCompacting: false, isBashRunning: false,
+      pendingMessageCount: 0, queuedMessages: [],
+      tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0,
+    };
+
+    activity.applySessionStatus("/repo", streaming);
+    await service.refresh();
+    const first = service.snapshot();
+    for (const at of ["t1", "t2"]) {
+      activity.applySessionActivity("/repo", { sessionId: "s1", phase: "active", label: "receiving response", at });
+      activity.applySessionStatus("/repo", { ...streaming, tokens: { ...streaming.tokens, output: 1 } });
+      await service.refresh();
+    }
+    expect(published).toHaveLength(1);
+    expect(service.snapshot()).toBe(first);
+
+    activity.updateTerminal({ id: "t1", cwd: "/repo", exited: false });
+    await service.refresh();
+    expect(published).toHaveLength(2);
+    expect(service.snapshot().workspaces["workspace-1"]).toEqual({ [WORKING]: true, [TERMINAL]: true });
+
+    activity.applySessionStatus("/repo", { ...streaming, isStreaming: false });
+    await service.refresh();
+    expect(published).toHaveLength(3);
+    expect(service.snapshot().workspaces["workspace-1"]).toEqual({ [TERMINAL]: true });
+    expect(service.snapshot().sessions).toEqual({});
+
+    activity.removeTerminal("t1");
+    await service.refresh();
+    expect(published).toHaveLength(4);
+    expect(service.snapshot().machine).toEqual({});
+    expect(service.snapshot().workspaces).toEqual({});
+
+    activity.applySessionStatus("/repo", streaming);
+    await service.refresh();
+    expect(published).toHaveLength(5);
+    expect(service.snapshot().machine).toEqual({ [WORKING]: true });
   });
 
   it("publishes when one child finishes while another session keeps the same cwd working", async () => {

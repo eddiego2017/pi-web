@@ -2235,26 +2235,35 @@ export class SessionController {
   }
 
   private applyActivity(activity: SessionActivity) {
+    const state = this.getState();
+    const activityChanged = !sessionActivitiesEqual(state.sessionActivities[activity.sessionId], activity);
+    const selectedActivityChanged = state.selectedSession?.id === activity.sessionId && !sessionActivitiesEqual(state.activity, activity);
+    if (!activityChanged && !selectedActivityChanged) return;
     this.setState({
-      sessionActivities: { ...this.getState().sessionActivities, [activity.sessionId]: activity },
-      activity: this.getState().selectedSession?.id === activity.sessionId ? activity : this.getState().activity,
+      ...(activityChanged ? { sessionActivities: { ...state.sessionActivities, [activity.sessionId]: activity } } : {}),
+      ...(selectedActivityChanged ? { activity } : {}),
     });
   }
 
   private applyStatus(status: SessionStatus) {
     const state = this.getState();
     const isSelected = state.selectedSession?.id === status.sessionId;
+    const statusChanged = !sessionStatusesEqual(state.sessionStatuses[status.sessionId], status);
+    const selectedStatusChanged = isSelected && !sessionStatusesEqual(state.status, status);
+    const selectedDialogs = status.pendingDialogs ?? [];
+    const selectedDialogsChanged = isSelected && !jsonValuesEqual(state.pendingDialogs, selectedDialogs);
     const clearsStaleActivity = state.sessionActivities[status.sessionId]?.phase === "active" && !isSessionActive(status);
+    const messageCountPatch = sessionMessageCountPatch(state, status.sessionId, status.messageCount);
+    if (!statusChanged && !selectedStatusChanged && !selectedDialogsChanged && !clearsStaleActivity && Object.keys(messageCountPatch).length === 0) return;
     this.setState({
-      sessionStatuses: { ...state.sessionStatuses, [status.sessionId]: status },
-      ...sessionMessageCountPatch(state, status.sessionId, status.messageCount),
+      ...(statusChanged ? { sessionStatuses: { ...state.sessionStatuses, [status.sessionId]: status } } : {}),
+      ...messageCountPatch,
       ...(clearsStaleActivity ? { sessionActivities: omitSessionActivity(state.sessionActivities, status.sessionId) } : {}),
-      status: isSelected ? status : state.status,
-      activity: isSelected && clearsStaleActivity ? undefined : state.activity,
-      // Same for extension dialogs: the status projection is authoritative for
-      // the open list. Closed-card outcomes are event/response-driven instead,
-      // so a status without the dialog simply drops it from the open list.
-      ...(isSelected ? { pendingDialogs: status.pendingDialogs ?? [] } : {}),
+      ...(selectedStatusChanged ? { status } : {}),
+      ...(isSelected && clearsStaleActivity ? { activity: undefined } : {}),
+      // Status remains authoritative for open dialogs even when its cached
+      // value is unchanged. Closed outcomes remain event/response-driven.
+      ...(selectedDialogsChanged ? { pendingDialogs: selectedDialogs } : {}),
     });
   }
 
@@ -2373,6 +2382,8 @@ export class SessionController {
   }
 
   private queueStatusUpdate(status: SessionStatus): void {
+    // Even a repeated status must reconcile dialogs and activity applied before
+    // it in this frame. Skip redundant writes only when applying the snapshot.
     this.pendingStatusBySession.set(status.sessionId, status);
     this.schedulePendingFlush();
   }
@@ -2693,6 +2704,58 @@ function bulkFailureMessages(failures: readonly SessionBulkFailure[]): string[] 
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+// Activity timestamps do not affect presentation; structured labels do.
+function sessionActivitiesEqual(a: SessionActivity | undefined, b: SessionActivity | undefined): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  return a.sessionId === b.sessionId
+    && a.phase === b.phase
+    && a.label === b.label
+    && a.detail === b.detail
+    && a.startup === b.startup
+    && jsonValuesEqual(a.runtimePresentation, b.runtimePresentation)
+    && jsonValuesEqual(a.startupPresentation, b.startupPresentation);
+}
+
+function sessionStatusesEqual(a: SessionStatus | undefined, b: SessionStatus | undefined): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  return a.sessionId === b.sessionId
+    && a.persisted === b.persisted
+    && a.recentlyActiveElsewhere === b.recentlyActiveElsewhere
+    && jsonValuesEqual(a.model, b.model)
+    && a.thinkingLevel === b.thinkingLevel
+    && a.isStreaming === b.isStreaming
+    && a.isCompacting === b.isCompacting
+    && a.isBashRunning === b.isBashRunning
+    && a.pendingMessageCount === b.pendingMessageCount
+    && queuedMessagesEqual(a.queuedMessages, b.queuedMessages)
+    && a.queueMessageActionsUnavailable === b.queueMessageActionsUnavailable
+    && a.messageCount === b.messageCount
+    && a.tokens.input === b.tokens.input
+    && a.tokens.output === b.tokens.output
+    && a.tokens.cacheRead === b.tokens.cacheRead
+    && a.tokens.cacheWrite === b.tokens.cacheWrite
+    && a.tokens.total === b.tokens.total
+    && a.cost === b.cost
+    && jsonValuesEqual(a.contextUsage, b.contextUsage)
+    && jsonValuesEqual(a.warnings, b.warnings)
+    && jsonValuesEqual(a.pendingDialogs, b.pendingDialogs)
+    && a.suggestedInput === b.suggestedInput;
+}
+
+function queuedMessagesEqual(a: SessionStatus["queuedMessages"], b: SessionStatus["queuedMessages"]): boolean {
+  return a === b || (a.length === b.length && a.every((message, index) => {
+    const other = b[index];
+    return other?.kind === message.kind && other.text === message.text
+      && other.hasAttachments === message.hasAttachments && other.attachmentCount === message.attachmentCount;
+  }));
+}
+
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
+  return a === b || JSON.stringify(a) === JSON.stringify(b);
 }
 
 function sessionMessageCountPatch(state: AppState, sessionId: string, messageCount: number | undefined): Pick<Partial<AppState>, "sessions" | "selectedSession"> {
