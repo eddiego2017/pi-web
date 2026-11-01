@@ -1,14 +1,17 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
-import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "../../piSdk.js";
-import { describe, expect, it } from "vitest";
+import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, type BoundaryResult, type BoundaryState, type ExtensionFactory, type SessionBoundaryDraft } from "../../piSdk.js";
+import { describe, expect, it, vi } from "vitest";
 import { chatMediaFromToolDetails } from "../../shared/chatMedia.js";
 import { createTestModelRuntime, testModel } from "../sessions/piSessionService.testSupport.js";
 import { createSendMediaToolDefinition } from "../sessions/sendMediaTool.js";
 import { LocalCasMediaStore } from "./localCasMediaStore.js";
-import { createMediaReferenceExtension } from "./mediaReferenceExtension.js";
+import { createMediaReferenceResourceLoaderOptions } from "./mediaReferenceExtension.js";
+import type { ProviderImageMediaStore } from "./mediaStore.js";
 import { createHydratedImageCache } from "./hydratedImageCache.js";
 import { createHydratedImageCoordinator } from "./hydratedImageCoordinator.js";
 
@@ -29,9 +32,9 @@ describe("durable media through the selected SDK", () => {
         cwd: directory, agentDir: directory, settingsManager,
         noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
         agentsFilesOverride: () => ({ agentsFiles: [] }),
-        extensionFactories: [createMediaReferenceExtension({
+        ...createMediaReferenceResourceLoaderOptions({
           mediaStore: store, hydratedImageCache: createHydratedImageCache(), hydratedImageCoordinator: createHydratedImageCoordinator(),
-        })],
+        }),
       });
       await loader.reload();
       expect(loader.getExtensions().errors).toEqual([]);
@@ -88,4 +91,162 @@ describe("durable media through the selected SDK", () => {
       await rm(directory, { recursive: true, force: true });
     }
   });
+
+  it.each((["turn_end", "agent_before_settle"] as const).flatMap((boundary) =>
+    (["custom_message", "context_edit"] as const).flatMap((draftType) =>
+      [false, true].map((storageFails) => ({ boundary, draftType, storageFails })),
+    ),
+  ))("externalizes $boundary $draftType drafts before JSONL append (storageFails=$storageFails)", async ({ boundary, draftType, storageFails }) => {
+    const directory = await mkdtemp(join(tmpdir(), "pi-web-boundary-media-"));
+    let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+    try {
+      const store = new LocalCasMediaStore({ dataDir: join(directory, "data") });
+      const putImage = vi.spyOn(store, "putImage");
+      if (storageFails) putImage.mockRejectedValue(new Error("isolated disk failure"));
+      const settingsManager = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false }, cacheWarming: "off" });
+      const manager = SessionManager.create(directory, join(directory, "sessions"));
+      const media = createMediaReferenceResourceLoaderOptions({
+        mediaStore: store, hydratedImageCache: createHydratedImageCache(), hydratedImageCoordinator: createHydratedImageCoordinator(),
+      });
+      let dispatched = false;
+      let proposed: SessionBoundaryDraft | undefined;
+      const writer: ExtensionFactory = (pi) => {
+        // Register late as well as loading after the guard. Host ordering must
+        // still put this handler before the media boundary on every dispatch.
+        pi.on("session_start", () => {
+          const appendDraft = (event: BoundaryState): BoundaryResult | undefined => {
+            if (dispatched) return;
+            dispatched = true;
+            const target = manager.getBranch().find((entry) => entry.type === "message" && entry.message.role === "user");
+            if (target === undefined) throw new Error("Expected a persisted user message");
+            proposed = draftType === "custom_message"
+              ? { type: "custom_message", customType: "boundary-image", display: false, details: { retained: true },
+                content: [{ type: "text", text: "Boundary caption", textSignature: "opaque" }, { type: "image", data: PNG, mimeType: "image/png" }] }
+              : { type: "context_edit", targetId: target.id, replacement: {
+                content: [{ type: "text", text: "Boundary caption", textSignature: "opaque" }, { type: "image", data: PNG, mimeType: "image/png" }],
+              } };
+            return { entries: [...event.entries, { type: "custom", customType: "boundary-metadata", data: { retained: true } }, proposed,
+              ...(draftType === "context_edit" ? [{ type: "custom_message" as const, customType: "boundary-continuation", content: "Continue", display: false }] : []),
+            ], continue: true };
+          };
+          if (boundary === "turn_end") pi.on("turn_end", appendDraft);
+          else pi.on("agent_before_settle", appendDraft);
+        });
+      };
+      const loader = new DefaultResourceLoader({
+        cwd: directory, agentDir: directory, settingsManager,
+        noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+        ...media,
+        extensionFactories: [...media.extensionFactories, writer],
+      });
+      // Reload creates fresh registration maps. The override must run on both
+      // initial load and replacement, not just mutate the first runner's order.
+      await loader.reload();
+      await loader.reload();
+      expect(loader.getExtensions().errors).toEqual([]);
+      expect(loader.getExtensions().extensions.at(-1)?.path).toBe("<inline:pi-web-media-references>");
+      const modelRuntime = await createTestModelRuntime();
+      await modelRuntime.setRuntimeApiKey(testModel().provider, "isolated-test-key");
+      ({ session } = await createAgentSession({
+        cwd: directory, agentDir: directory, settingsManager, resourceLoader: loader,
+        sessionManager: manager, modelRuntime, model: testModel(), noTools: "all",
+      }));
+      const errors: unknown[] = [];
+      await session.bindExtensions({ onError: (error) => errors.push(error) });
+      let requests = 0;
+      const providerContexts: unknown[] = [];
+      session.agent.streamFunction = (_model, context) => {
+        requests++;
+        providerContexts.push(structuredClone(context.messages));
+        return completedResponse(requests);
+      };
+      const appendedSnapshots: string[] = [];
+      const persistedAtNotification: string[] = [];
+      const file = manager.getSessionFile();
+      if (file === undefined) throw new Error("Expected persistent fixture history");
+      session.subscribe((event) => {
+        if (event.type !== "entry_appended") return;
+        if (event.entry.type !== "context_edit" && !(event.entry.type === "custom_message" && event.entry.customType === "boundary-image")) return;
+        appendedSnapshots.push(JSON.stringify(event.entry));
+        // Read the actual file at the notification boundary, not just after
+        // settlement: a post-append scrub would already be too late here.
+        persistedAtNotification.push(readFileSync(file, "utf8"));
+      });
+      await session.prompt("Inspect boundary media");
+      expect(dispatched).toBe(true);
+      expect(requests).toBe(2);
+      expect(errors).toEqual([]);
+      expect(putImage).toHaveBeenCalledTimes(1);
+      const history = await readFile(file, "utf8");
+      const expectedText = storageFails ? "PI WEB image was not persisted: isolated disk failure" : "pi-web-media:sha256:";
+      for (const serialized of [history, JSON.stringify(manager.getEntries()), ...appendedSnapshots, ...persistedAtNotification]) {
+        expect(serialized).not.toContain(PNG);
+        expect(serialized).not.toContain('"type":"image"');
+      }
+      expect(appendedSnapshots).toHaveLength(1);
+      expect(persistedAtNotification[0]).toContain(expectedText);
+      expect(history).toContain(expectedText);
+      expect(history).toContain("Boundary caption");
+      expect(history).toContain('"textSignature":"opaque"');
+      expect(manager.getEntries()).toContainEqual(expect.objectContaining({ type: "custom", customType: "boundary-metadata", data: { retained: true } }));
+      const saved = manager.getEntries().find((entry) => entry.type === draftType);
+      if (draftType === "custom_message") expect(saved).toMatchObject({ display: false, details: { retained: true } });
+      else {
+        const expectedTarget: unknown = expect.any(String);
+        expect(saved).toMatchObject({ targetId: expectedTarget });
+      }
+      expect(JSON.stringify(proposed)).toContain(PNG); // No mutation of extension-owned drafts.
+      expect(JSON.stringify(providerContexts[1])).toContain(storageFails ? expectedText : '"type":"image"');
+      if (storageFails) expect(JSON.stringify(providerContexts[1])).not.toContain(PNG);
+      else {
+        const digest = createHash("sha256").update(Buffer.from(PNG, "base64")).digest("hex");
+        expect((await store.fetchImage(`sha256:${digest}`)).bytes).toEqual(Buffer.from(PNG, "base64"));
+      }
+    } finally {
+      await session?.abort();
+      session?.dispose();
+      vi.restoreAllMocks();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to load if the persistence guard is missing, duplicated, or incomplete", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "pi-web-media-order-"));
+    try {
+      const store: ProviderImageMediaStore = { putImage: vi.fn(), fetchImage: vi.fn() };
+      const media = createMediaReferenceResourceLoaderOptions({ mediaStore: store });
+      const loader = new DefaultResourceLoader({
+        cwd: directory, agentDir: directory, settingsManager: SettingsManager.inMemory(),
+        noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+        ...media,
+      });
+      await loader.reload();
+      const registrations = loader.getExtensions();
+      const guard = registrations.extensions[0];
+      if (guard === undefined) throw new Error("Expected media guard");
+      expect(() => media.extensionsOverride({ ...registrations, extensions: [] })).toThrow("refusing to load extensions");
+      expect(() => media.extensionsOverride({ ...registrations, extensions: [guard, guard] })).toThrow("refusing to load extensions");
+      for (const event of ["tool_result", "message_end", "turn_end", "agent_before_settle"]) {
+        const handlers = new Map(guard.handlers);
+        handlers.delete(event);
+        expect(() => media.extensionsOverride({ ...registrations, extensions: [{ ...guard, handlers }] })).toThrow("refusing to load extensions");
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 });
+
+function completedResponse(timestamp: number) {
+  const message: AssistantMessage = {
+    role: "assistant", api: "anthropic-messages", provider: testModel().provider, model: testModel().id,
+    content: [{ type: "text", text: "Done" }],
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: "stop", timestamp,
+  };
+  const stream = createAssistantMessageEventStream();
+  stream.push({ type: "done", reason: "stop", message });
+  stream.end(message);
+  return stream;
+}

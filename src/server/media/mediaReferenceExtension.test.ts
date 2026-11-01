@@ -4,7 +4,7 @@ import { resizeImage } from "../../piSdk.js";
 import type { ProviderImageMediaStore, StoredImage } from "./mediaStore.js";
 import { createHydratedImageCache, type HydratedImageCache } from "./hydratedImageCache.js";
 import { createHydratedImageCoordinator, type HydratedImageCoordinator } from "./hydratedImageCoordinator.js";
-import { createMediaReferenceExtension } from "./mediaReferenceExtension.js";
+import { createMediaReferenceResourceLoaderOptions } from "./mediaReferenceExtension.js";
 
 vi.mock("../../piSdk.js", async (importOriginal) => {
   const original = await importOriginal<typeof import("../../piSdk.js")>();
@@ -19,12 +19,13 @@ function registeredExtension(
   hydratedImageCoordinator: HydratedImageCoordinator = createHydratedImageCoordinator(),
 ): Map<string, Handler[]> {
   const handlers = new Map<string, Handler[]>();
-  const extension = createMediaReferenceExtension({
+  const extension = createMediaReferenceResourceLoaderOptions({
     mediaStore: store,
     now: () => new Date("2026-07-16T12:00:00.000Z"),
     hydratedImageCache,
     hydratedImageCoordinator,
-  });
+  }).extensionFactories[0];
+  if (extension === undefined) throw new Error("missing media extension");
   const api = {
     on: (name: string, handler: Handler) => {
       const list = handlers.get(name) ?? [];
@@ -142,6 +143,25 @@ describe("PI WEB media reference extension", () => {
     } });
     expect(JSON.stringify(result)).not.toContain("QUJD");
     expect(original.content).toEqual([text, opaque, image]);
+  });
+
+  it.each(["turn_end", "agent_before_settle"])("rejects the entire %s draft batch if externalization unexpectedly throws", async (event) => {
+    const putImage = vi.fn<ProviderImageMediaStore["putImage"]>();
+    const store: ProviderImageMediaStore = { putImage, fetchImage: vi.fn() };
+    const handlers = new Map<string, Handler[]>();
+    const extension = createMediaReferenceResourceLoaderOptions({ mediaStore: store, now: () => { throw new Error("clock failed"); } }).extensionFactories[0];
+    if (extension === undefined || typeof extension === "function") throw new Error("expected named media extension");
+    // eslint-disable-next-line @typescript-eslint/consistent-type-assertions -- minimal registration API stub.
+    await extension.factory({ on: (name: string, handler: Handler) => { handlers.set(name, [handler]); } } as unknown as ExtensionAPI);
+    const result = await invoke(handlers, event, { entries: [
+      { type: "custom", customType: "preserve-only-on-success", data: 1 },
+      { type: "custom_message", customType: "image", content: [{ type: "image", data: "QUJD", mimeType: "image/png" }], display: true },
+    ], continue: true });
+
+    expect(result).toMatchObject({ continue: false, entries: [{ type: "custom_message", customType: "pi-web-media-error", display: true }] });
+    expect(JSON.stringify(result)).not.toContain("QUJD");
+    expect(JSON.stringify(result)).not.toContain("preserve-only-on-success");
+    expect(putImage).not.toHaveBeenCalled();
   });
 
   it("hydrates references only in the provider context copy", async () => {

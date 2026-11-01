@@ -225,7 +225,8 @@ describe("homepage screenshot themes", () => {
     click("[data-demo-colors]");
     expect(selected()).toBe("PI WEB Light");
     window.document.documentElement.dataset.theme = "light";
-    await window.happyDOM.whenAsyncComplete();
+    // Deliver the Promise-backed MutationObserver callback without waiting for unrelated page loads.
+    await Promise.resolve();
     expect(selected()).toBe("PI WEB Dark");
     colorScheme.matches = true;
     colorScheme.dispatchEvent(new window.Event("change"));

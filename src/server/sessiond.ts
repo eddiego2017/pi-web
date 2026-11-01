@@ -94,7 +94,6 @@ import { registerWorkspaceRemovalRoutes } from "./sessiond/workspaceRemovalRoute
 import { createWorkspaceProviderRuntimeSnapshot } from "./workspaces/workspaceCatalog.js";
 import { WorkspaceRemovalService } from "./workspaces/workspaceRemovalService.js";
 import { createConfiguredMediaStore } from "./media/configuredMediaStore.js";
-import { createMediaReferenceExtension } from "./media/mediaReferenceExtension.js";
 import { DEFAULT_ORPHAN_GRACE_DAYS, MILLISECONDS_PER_DAY, MediaStorageDiagnosticsService } from "./media/mediaStorageDiagnostics.js";
 import { registerMediaStorageRoutes } from "./media/mediaStorageRoutes.js";
 
@@ -391,7 +390,6 @@ async function createSessionDaemonRuntime() {
       ],
       extensionDialogsTimeoutMs: config.extensionDialogsTimeoutMs,
       mediaStore,
-      extensionFactories: [createMediaReferenceExtension({ mediaStore })],
       notificationStore,
       unreadStore,
       onUnreadChanged: (hasNewCompletion) => {

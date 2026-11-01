@@ -67,7 +67,7 @@ import { loadEffectiveProjectAttachmentsConfig } from "../workspaces/projectPiWe
 import type { PiWebConfigService } from "../configRoutes.js";
 import { parsePromptAttachments } from "../../shared/promptAttachments.js";
 import type { MediaStore } from "../media/mediaStore.js";
-import { externalizeInlineImage } from "../media/mediaReferenceExtension.js";
+import { createMediaReferenceResourceLoaderOptions, externalizeInlineImage } from "../media/mediaReferenceExtension.js";
 import { imageMediaReferenceMarkdown } from "../../shared/mediaReferences.js";
 import { ASK_USER_ANSWERS_CUSTOM_TYPE, SESSION_TREE_CUSTOM_INSTRUCTIONS_MAX_LENGTH, SESSION_UNREAD_LIMIT } from "../../shared/apiTypes.js";
 import type {
@@ -1056,6 +1056,7 @@ function createDefaultRuntimeFactory(
     // land in the runtime diagnostics next to the services diagnostics,
     // exactly as the CLI appends its project-trust diagnostics.
     const projectTrustDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
+    const mediaReferences = mediaStore === undefined ? undefined : createMediaReferenceResourceLoaderOptions({ mediaStore });
     const services: AgentSessionServices = await createAgentSessionServices({
       cwd,
       agentDir,
@@ -1063,7 +1064,8 @@ function createDefaultRuntimeFactory(
       settingsManager,
       resourceLoaderOptions: {
         ...resourceLoaderOptions, eventBus,
-        extensionFactories: [...builtinFactories, sessionDispatch, ...(subsessions === undefined ? [] : [createSubsessionCompletionDelivery(subsessions)]), ...extensionFactories],
+        extensionFactories: [...builtinFactories, sessionDispatch, ...(subsessions === undefined ? [] : [createSubsessionCompletionDelivery(subsessions)]), ...extensionFactories, ...(mediaReferences?.extensionFactories ?? [])],
+        ...(mediaReferences === undefined ? {} : { extensionsOverride: mediaReferences.extensionsOverride }),
       },
       ...(projectTrustRequiring
         ? {

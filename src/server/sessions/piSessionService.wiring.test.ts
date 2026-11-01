@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { AgentSessionServices, CreateAgentSessionServicesOptions, InlineExtension } from "../../piSdk.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createPiSessionManagerGateway } from "./piSessionManagerGateway.js";
+import { LocalCasMediaStore } from "../media/localCasMediaStore.js";
 import { PiSessionService } from "./piSessionService.js";
 import { CapturingSessionEventHub, createTestModelRuntime } from "./piSessionService.testSupport.js";
 
@@ -48,6 +49,7 @@ describe("PiSessionService builtin extension factory wiring", () => {
       heartbeatIntervalMs: 60_000,
       appendSystemPromptSections: sections,
       extensionFactories: [mediaFactory],
+      mediaStore: new LocalCasMediaStore({ dataDir: join(directory, "data") }),
     });
 
     try {
@@ -59,6 +61,8 @@ describe("PiSessionService builtin extension factory wiring", () => {
       expect(captureServices).toHaveBeenCalledTimes(1);
       const options = captureServices.mock.calls[0]?.[0].resourceLoaderOptions;
       expect(options?.extensionFactories).toEqual(expect.arrayContaining([...builtinFactories, mediaFactory]));
+      expect(options?.extensionFactories?.at(-1)).toMatchObject({ name: "pi-web-media-references" });
+      expect(options?.extensionsOverride).toBeTypeOf("function");
       expect(options?.eventBus).toBeDefined();
       if (sections.length === 0 && parentId === undefined) {
         expect(options?.appendSystemPromptOverride).toBeUndefined();
