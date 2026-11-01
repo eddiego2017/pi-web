@@ -7,6 +7,8 @@ import { PromptEditor } from "../../src/client/src/components/PromptEditor";
 import { MachineSwitcher } from "../../src/client/src/components/MachineSwitcher";
 import { ModalSurface } from "../../src/client/src/components/ModalSurface";
 import { SessionSearchDialog } from "../../src/client/src/components/SessionSearchDialog";
+import { MessageNavigatorDialog } from "../../src/client/src/components/MessageNavigatorDialog";
+import { messageNavigationEntries } from "../../src/client/src/messageNavigator";
 import { MessageActionsMenu } from "../../src/client/src/components/chat/MessageActionsMenu";
 import { StatusBar } from "../../src/client/src/components/StatusBar";
 import { SessionNoticesPanel } from "../../src/client/src/components/SessionNoticesPanel";
@@ -142,7 +144,7 @@ await Promise.all([layout.updateComplete, editor.updateComplete, clippedSwitcher
 
 declare global {
   interface Window {
-    overlayFixture: { complete: () => Promise<void>; openModal: () => void; openPluginModal: () => void; hideConversation: () => void; mountRenderer: () => Promise<void>; applyTheme: (id: string) => Promise<void>; mountStatistics: (safeArea: number) => Promise<void>; mountNotices: () => Promise<void> };
+    overlayFixture: { complete: () => Promise<void>; openModal: () => void; openPluginModal: () => void; hideConversation: () => void; mountRenderer: () => Promise<void>; applyTheme: (id: string) => Promise<void>; mountStatistics: (safeArea: number) => Promise<void>; mountNotices: () => Promise<void>; openMessageNavigator: () => Promise<void> };
   }
 }
 window.overlayFixture = {
@@ -209,6 +211,21 @@ window.overlayFixture = {
     container.addEventListener("session-notice-dismiss", () => { container.dataset["dismissed"] = "true"; });
     application.prepend(container);
     await panel.updateComplete;
+  },
+  openMessageNavigator: async () => {
+    chat.messages = Array.from({ length: 24 }, (_, index) => ({
+      entryId: `message-${String(index)}`, role: index % 2 === 0 ? "user" : "assistant",
+      parts: [{ type: "text", text: `Navigator message ${String(index)} ${"preview ".repeat(30)}` }],
+    }));
+    await chat.updateComplete;
+    const dialog = new MessageNavigatorDialog();
+    dialog.entries = messageNavigationEntries(chat.messages);
+    const currentEntry = dialog.entries[9];
+    if (currentEntry !== undefined) dialog.currentEntry = currentEntry;
+    dialog.onClose = () => { dialog.remove(); };
+    dialog.onPick = (entry) => { dialog.remove(); chat.navigateToMessage(entry); };
+    application.append(dialog);
+    await dialog.updateComplete;
   },
   openModal,
   openPluginModal,

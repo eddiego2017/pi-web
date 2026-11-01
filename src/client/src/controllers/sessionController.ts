@@ -474,6 +474,42 @@ export class SessionController {
     }
   }
 
+  /** Pagination fills only the committed cache; publish it with one atomic live snapshot. */
+  async loadAllMessages(): Promise<boolean> {
+    const state = this.getState();
+    const session = state.selectedSession;
+    if (session === undefined || state.isLoadingEarlierMessages || this.selectedSessionLoadDeferred) return false;
+    const target: SelectedSessionRefreshTarget = {
+      session, machineId: selectedMachineId(state), selectionSeq: this.selectionSeq,
+      errorOwner: this.captureSessionErrorOwner(session),
+    };
+    const key = machineSessionKey(target.machineId, session.id);
+    const revision = this.transcripts.historyRevision(key);
+    const isSelected = () => !this.disposed && target.selectionSeq === this.selectionSeq
+      && selectedMachineId(this.getState()) === target.machineId && this.getState().selectedSession?.id === session.id;
+    const isCurrent = () => isSelected() && this.transcripts.historyRevision(key) === revision;
+    this.setState({ isLoadingEarlierMessages: true });
+    try {
+      let before = state.messagePageStart;
+      while (before > 0) {
+        const page = await this.api.messages(session, { before, limit: MESSAGE_PAGE_SIZE }, target.machineId);
+        if (!isCurrent()) return false;
+        const history = this.transcripts.mergeHistory(key, page);
+        if (history.messagePageStart >= before) return false;
+        before = history.messagePageStart;
+      }
+      if (!isCurrent()) return false;
+      if (session.archived === true) this.setState(this.transcripts.cachedView(key));
+      else await this.requestSelectedSessionRefresh(target);
+      return isSelected() && this.getState().messagePageStart === 0;
+    } catch (error) {
+      if (isSelected()) this.reportSessionError(session, target.machineId, error, target.errorOwner);
+      return false;
+    } finally {
+      if (isSelected()) this.setState({ isLoadingEarlierMessages: false });
+    }
+  }
+
   async loadEarlierMessages() {
     const state = this.getState();
     const session = state.selectedSession;
@@ -1721,6 +1757,9 @@ export class SessionController {
   private isUnchangedSelectedRefresh(target: SelectedSessionRefreshTarget, key: string, page: MessagePage, status: SessionStatus, streamSnapshot: SessionStreamSnapshot): boolean {
     const last = this.lastAppliedSelectedRefresh;
     if (last?.selectionSeq !== target.selectionSeq) return false;
+    // Full-history navigation may have populated the cache without publishing
+    // it yet. An identical tail snapshot still needs to publish those pages.
+    if (this.getState().messagePageStart !== this.transcripts.rawHistoryPage(key)?.start) return false;
     // A restarted daemon starts a new sequence even if its history is identical.
     if (streamSnapshot.seq < (this.streamWatermark?.seq ?? 0)) return false;
     if (selectedRefreshStreamJson(streamSnapshot) !== last.streamJson) return false;

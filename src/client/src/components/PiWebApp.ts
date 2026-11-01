@@ -40,6 +40,8 @@ import { openActionPaletteState, openSessionFinderState } from "../globalOverlay
 import { appendPromptChipText, samePromptChipTarget, type PromptChipTarget, type StagedPromptChip } from "../promptChips";
 import { HttpRequestError } from "../api/http";
 import { sessionCleanupRequestKey } from "../sessionCleanupUi";
+import { currentMessageNavigationEntry, messageNavigationEntries, type MessageNavigationEntry } from "../messageNavigator";
+import "./MessageNavigatorDialog";
 import { sessionCleanupMessages } from "../sessionCleanupMessages";
 import { selectedNotificationView } from "../sessionNotifications";
 import { SessionUnreadController, type SessionUnreadCompletion } from "../sessionUnread";
@@ -189,6 +191,10 @@ export class PiWebApp extends LitElement {
   @query("chat-view") private chatView?: ChatView;
   @state() private machineNameEditTarget: Machine | undefined;
   @state() private chatNavigation: TemplateResult | undefined;
+  @state() private messageNavigatorOpen = false;
+  @state() private messageNavigatorLoading = false;
+  @state() private messageNavigatorIncomplete = false;
+  private messageNavigatorRequest = 0;
   private readonly handleChatNavigationChange = (controls: TemplateResult) => { this.chatNavigation = controls; };
   @query("prompt-editor") private promptEditor?: PromptEditor;
   @state() private messageRevertTarget: PromptChipTarget | undefined;
@@ -806,6 +812,7 @@ export class PiWebApp extends LitElement {
       this.state = { ...this.state, modelDialog: undefined };
     }
     if (selectedChatIdentity(previous) !== selectedChatIdentity(this.state)) {
+      this.handleCloseMessageNavigator();
       this.manuallyUnreadChatIdentity = undefined;
       this.committedChatIdentity = undefined;
       this.readyChatIdentity = undefined;
@@ -4274,6 +4281,53 @@ export class PiWebApp extends LitElement {
     };
   }
   private readonly handleLoadEarlierMessages = () => this.withChatPrependTransition(() => this.sessions.loadEarlierMessages());
+
+  private readonly handleCloseMessageNavigator = (): void => {
+    this.messageNavigatorRequest += 1;
+    this.messageNavigatorOpen = false;
+    this.messageNavigatorLoading = false;
+    this.messageNavigatorIncomplete = false;
+  };
+
+  private readonly handleOpenMessageNavigator = (): void => {
+    void this.openMessageNavigator();
+  };
+
+  private async openMessageNavigator(): Promise<void> {
+    const identity = selectedChatIdentity(this.state);
+    if (identity === undefined || this.messageNavigatorLoading) return;
+    const request = ++this.messageNavigatorRequest;
+    this.messageNavigatorOpen = true;
+    this.messageNavigatorLoading = true;
+    this.messageNavigatorIncomplete = false;
+    this.chatView?.saveScrollPosition();
+    const complete = await this.sessions.loadAllMessages();
+    if (request !== this.messageNavigatorRequest || selectedChatIdentity(this.state) !== identity) return;
+    this.messageNavigatorLoading = false;
+    this.messageNavigatorIncomplete = !complete;
+  }
+
+  private readonly handlePickNavigableMessage = async (entry: MessageNavigationEntry): Promise<void> => {
+    const identity = selectedChatIdentity(this.state);
+    this.handleCloseMessageNavigator();
+    await this.updateComplete;
+    await this.chatView?.updateComplete;
+    if (identity === selectedChatIdentity(this.state)) this.chatView?.navigateToMessage(entry);
+  };
+
+  private renderMessageNavigator() {
+    const entries = messageNavigationEntries(this.state.messages, this.state.messagePageStart);
+    const current = this.chatView?.currentNavigableMessage();
+    return html`<message-navigator-dialog
+      .entries=${entries}
+      .currentEntry=${currentMessageNavigationEntry(entries, current?.key)}
+      .loading=${this.messageNavigatorLoading}
+      .incomplete=${this.messageNavigatorIncomplete}
+      .onRetry=${this.handleOpenMessageNavigator}
+      .onPick=${this.handlePickNavigableMessage}
+      .onClose=${this.handleCloseMessageNavigator}
+    ></message-navigator-dialog>`;
+  }
   private notificationViewInput: AppState["selectedNotificationInbox"];
   private notificationView: ReturnType<typeof selectedNotificationView>;
   private chatWorkspaceContext: MarkdownWorkspaceContext | undefined;
@@ -4292,7 +4346,7 @@ export class PiWebApp extends LitElement {
       this.notificationView = selectedNotificationView(state.selectedNotificationInbox);
     }
     return html`
-      <chat-view .onNavigationChange=${this.handleChatNavigationChange} .quietMode=${this.quietMode} .behaviors=${this.chatBehaviors} .contentRendering=${this.plugins.getChatContentRendering(selectedMachineId(state))} .machineId=${selectedMachineId(state)} @workspace-file-open=${this.handleWorkspaceFileOpen} .workspaceContext=${this.chatWorkspaceContext} .sessionId=${session.id} .sessionCwd=${session.cwd} .onMessageAction=${this.handleMessageAction} .onDisplayedMessageAction=${this.handleDisplayedMessageAction} .messageActions=${this.plugins.getMessageActions(selectedMachineId(state))} .messageActionContext=${this.messageActionContext(state)} .messages=${state.messages} .messageStart=${state.messagePageStart} .messageEnd=${state.messagePageEnd} .messageTotal=${state.messagePageTotal} .hasMore=${state.messagePageStart > 0} .historyReady=${this.readyChatIdentity === selectedChatIdentity(state)} .loadingMore=${state.isLoadingEarlierMessages} .isSendingPrompt=${state.sendingPrompts[session.id] === true} .isCompacting=${state.status?.isCompacting === true} .pendingMessageCount=${state.status?.pendingMessageCount ?? 0} .clientQueuedMessages=${state.clientQueuedSessionMessages[session.id] ?? this.emptyClientQueue} .status=${state.status} .activity=${state.activity} .pendingDialogs=${state.pendingDialogs} .closedDialogs=${state.closedDialogs} .onAnswerDialog=${this.handleAnswerDialog} .onCancelDialog=${this.handleCancelDialog} .onDismissClosedDialog=${this.handleDismissClosedDialog} .askDraftSessionId=${machineSessionKey(selectedMachineId(state), session.id)} .onSubmitAsk=${session.archived === true ? undefined : this.handleSubmitAsk} .notificationInbox=${this.notificationView} .onClearServerQueue=${this.handleClearServerQueue} .onQueuedMessageAction=${session.archived === true ? undefined : this.handleQueuedMessageAction} .queuedMessageActionPending=${this.queuedMessageActionTarget !== undefined || this.messageRevertTarget !== undefined} .onDismissNotification=${this.handleDismissNotification} .onDismissAllNotifications=${this.handleDismissAllNotifications} .onLoadMore=${this.handleLoadEarlierMessages}></chat-view>
+      <chat-view .onNavigationChange=${this.handleChatNavigationChange} .quietMode=${this.quietMode} .behaviors=${this.chatBehaviors} .contentRendering=${this.plugins.getChatContentRendering(selectedMachineId(state))} .machineId=${selectedMachineId(state)} @workspace-file-open=${this.handleWorkspaceFileOpen} .workspaceContext=${this.chatWorkspaceContext} .sessionId=${session.id} .sessionCwd=${session.cwd} .onMessageAction=${this.handleMessageAction} .onDisplayedMessageAction=${this.handleDisplayedMessageAction} .messageActions=${this.plugins.getMessageActions(selectedMachineId(state))} .messageActionContext=${this.messageActionContext(state)} .messages=${state.messages} .messageStart=${state.messagePageStart} .messageEnd=${state.messagePageEnd} .messageTotal=${state.messagePageTotal} .hasMore=${state.messagePageStart > 0} .historyReady=${this.readyChatIdentity === selectedChatIdentity(state)} .loadingMore=${state.isLoadingEarlierMessages} .isSendingPrompt=${state.sendingPrompts[session.id] === true} .isCompacting=${state.status?.isCompacting === true} .pendingMessageCount=${state.status?.pendingMessageCount ?? 0} .clientQueuedMessages=${state.clientQueuedSessionMessages[session.id] ?? this.emptyClientQueue} .status=${state.status} .activity=${state.activity} .pendingDialogs=${state.pendingDialogs} .closedDialogs=${state.closedDialogs} .onAnswerDialog=${this.handleAnswerDialog} .onCancelDialog=${this.handleCancelDialog} .onDismissClosedDialog=${this.handleDismissClosedDialog} .askDraftSessionId=${machineSessionKey(selectedMachineId(state), session.id)} .onSubmitAsk=${session.archived === true ? undefined : this.handleSubmitAsk} .notificationInbox=${this.notificationView} .onClearServerQueue=${this.handleClearServerQueue} .onQueuedMessageAction=${session.archived === true ? undefined : this.handleQueuedMessageAction} .queuedMessageActionPending=${this.queuedMessageActionTarget !== undefined || this.messageRevertTarget !== undefined} .onDismissNotification=${this.handleDismissNotification} .onDismissAllNotifications=${this.handleDismissAllNotifications} .onLoadMore=${this.handleLoadEarlierMessages} .onOpenMessageNavigator=${this.handleOpenMessageNavigator}></chat-view>
     `;
   }
 
@@ -4511,6 +4565,7 @@ export class PiWebApp extends LitElement {
           .onSelect=${this.selectNavigationTab}
           .onClose=${this.closeNavigation}
         ></navigation-dialog>` : null}
+        ${this.messageNavigatorOpen ? this.renderMessageNavigator() : null}
         ${state.actionPaletteOpen ? html`<action-palette .actions=${this.getActions()} .onRun=${(action: AppAction) => { this.setState({ actionPaletteOpen: false }); this.runAction(action); }} .onCancel=${() => { this.setState({ actionPaletteOpen: false }); }}></action-palette>` : null}
         ${this.renderSessionTreeNavigator(state)}
         ${state.sessionSearchDialogOpen ? html`<session-search-dialog .performSearch=${(query: string, scope: SessionSearchScope, onEvent: (event: SessionSearchStreamEvent) => void) => this.performSessionSearch(query, scope, onEvent)} .performTitleSearch=${(query: string, scope: SessionSearchScope, onUpdate: (response: SessionSearchResponse, scannedCount: number) => void) => this.performSessionTitleSearch(query, scope, onUpdate)} .canScopeToWorkspace=${state.selectedWorkspace !== undefined} .workspaceScopeLabel=${state.selectedProject?.name ?? "This project"} .onOpenSession=${(result: SessionSearchResult) => { void this.openSessionSearchResult(result); }} .onCancel=${() => { this.setState({ sessionSearchDialogOpen: false }); }}></session-search-dialog>` : null}

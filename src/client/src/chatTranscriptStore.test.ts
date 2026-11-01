@@ -65,6 +65,45 @@ describe("ChatTranscriptStore", () => {
     expect(view.messagePageTotal).toBe(3);
   });
 
+  it("seeds partial and running-tool state without duplicate calls or persistent stream data", () => {
+    const cache = new MemoryChatHistoryCache();
+    const store = new ChatTranscriptStore(cache);
+    const raw = page(0, 1, [{ entryId: "prompt", role: "user", content: "Run it" }]);
+    const history = store.mergeHistory("s1", raw);
+    const messages = store.seedStreamingSnapshot(history.messages, {
+      seq: 5,
+      partial: { role: "assistant", streamId: "stream", content: [
+        { type: "text", text: "Working" },
+        { type: "toolCall", id: "call", name: "bash", arguments: { command: "pwd" } },
+      ] },
+      tools: [
+        { type: "tool.start", toolCallId: "call", toolName: "bash", summary: "pwd", args: { command: "pwd" } },
+        { type: "tool.update", toolCallId: "call", toolName: "bash", text: "progress" },
+      ],
+    });
+    expect(messages.find((line) => line.streamId === "stream" && line.role === "assistant")?.parts).toEqual([{ type: "text", text: "Working" }]);
+    expect(messages.flatMap((line) => line.parts).filter((part) => part.type === "toolExecution")).toMatchObject([
+      { toolCallId: "call", status: "running", resultText: "progress", args: { command: "pwd" } },
+    ]);
+    expect(cache.read("s1")).toEqual(raw);
+    expect(store.cachedView("s1")).toEqual(history);
+  });
+
+  it("seeds running tools already committed in history without regressing a finished result", () => {
+    const store = new ChatTranscriptStore(new MemoryChatHistoryCache());
+    const history = store.mergeHistory("s1", page(0, 2, [
+      { entryId: "call-entry", role: "assistant", content: [{ type: "toolCall", id: "call", name: "bash", arguments: { command: "pwd" } }] },
+      { entryId: "result", role: "toolResult", toolCallId: "call", toolName: "bash", content: "done" },
+    ]));
+    const messages = store.seedStreamingSnapshot(history.messages, {
+      seq: 5, partial: null,
+      tools: [{ type: "tool.start", toolCallId: "call", toolName: "bash", summary: "pwd" }],
+    });
+    expect(messages.flatMap((line) => line.parts).filter((part) => part.type === "toolExecution")).toMatchObject([
+      { toolCallId: "call", status: "success", resultText: "done", args: { command: "pwd" } },
+    ]);
+  });
+
   it("keeps live streamed transcript state out of the raw history cache", () => {
     const cache = new MemoryChatHistoryCache();
     const store = new ChatTranscriptStore(cache);
