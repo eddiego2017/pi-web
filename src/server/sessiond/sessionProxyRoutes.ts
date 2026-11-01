@@ -138,6 +138,21 @@ export function registerSessionProxyRoutes(
   app.get(`${prefix}/models`, (request, reply) => proxy(request, reply));
   app.all(`${prefix}/auth`, (request, reply) => proxy(request, reply));
   app.all(`${prefix}/auth/*`, (request, reply) => proxy(request, reply));
+  app.get(`${prefix}/sessions/search`, (request, reply) => cancellableProxy(request, reply, requestCancellation(request, reply)));
+  app.get(`${prefix}/sessions/search/stream`, async (request, reply) => {
+    const cancellation = requestCancellation(request, reply);
+    try {
+      const upstream = await daemon.requestStream(stripPrefix(request.url, prefix), { signal: cancellation.signal });
+      reply.code(upstream.statusCode);
+      for (const [name, value] of Object.entries(streamResponseHeaders(upstream.headers))) reply.header(name, value);
+      return await reply.send(upstream.body);
+    } catch (error) {
+      if (!cancellation.signal.aborted) requestFailed(reply, error);
+      return await reply;
+    } finally {
+      cancellation.dispose();
+    }
+  });
   app.all(`${prefix}/sessions`, (request, reply) => proxy(request, reply));
   app.all(`${prefix}/sessions/*`, (request, reply) => proxy(request, reply));
 }
@@ -160,6 +175,14 @@ function parseJson(text: string): unknown {
 
 function requestFailed(reply: FastifyReply, error: unknown): void {
   reply.code(502).send({ error: `Session daemon unavailable: ${error instanceof Error ? error.message : String(error)}` });
+}
+
+function streamResponseHeaders(headers: Record<string, string>): Record<string, string> {
+  return {
+    "content-type": headers["content-type"] ?? "application/x-ndjson; charset=utf-8",
+    "cache-control": headers["cache-control"] ?? "no-cache, no-transform",
+    "x-content-type-options": headers["x-content-type-options"] ?? "nosniff",
+  };
 }
 
 function bridgeSockets(client: WebSocket, upstream: WebSocket): void {

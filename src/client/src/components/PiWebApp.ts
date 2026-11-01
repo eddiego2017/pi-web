@@ -8,7 +8,7 @@ import { customElement, property, query, state } from "lit/decorators.js";
 import { guard } from "lit/directives/guard.js";
 import { markdownWorkspaceContext, type MarkdownWorkspaceContext, type WorkspaceFileOpenRequest } from "../formatting/workspaceLinks";
 import { DEFAULT_CHAT_BEHAVIORS, type ChatBehaviors } from "../chatBehaviors";
-import { configApi, projectsApi, effectiveWorkspaceAttachmentsFolder, effectiveWorkspaceUploadFolder, sessionsApi, workspacesApi, workspaceEffectiveAttachmentsFolder, workspaceEffectiveUploadFolder, type AskUserSubmission, type CommandOption, type ExtensionDialogAnswer, type Machine, type MachineHealth, type PiWebConfigValues, type PiWebShortcutConfig, type Project, type SessionCleanupExecuteResponse, type SessionCleanupPreviewResponse, type SessionCleanupRequest, type SessionInfo, type SessionModel, type SessionModelCatalogEntry, type SessionModelScopeMode, type SessionTreeForkResult, type SessionTreeNavigateResult, type SessionTreeSummaryChoice, type TerminalCommandRun, type Workspace } from "../api";
+import { configApi, projectsApi, effectiveWorkspaceAttachmentsFolder, effectiveWorkspaceUploadFolder, sessionsApi, workspacesApi, workspaceEffectiveAttachmentsFolder, workspaceEffectiveUploadFolder, type AskUserSubmission, type CommandOption, type ExtensionDialogAnswer, type Machine, type MachineHealth, type PiWebConfigValues, type PiWebShortcutConfig, type Project, type SessionCleanupExecuteResponse, type SessionCleanupPreviewResponse, type SessionCleanupRequest, type SessionInfo, type SessionSearchResponse, type SessionSearchResult, type SessionSearchStreamEvent, type SessionModel, type SessionModelCatalogEntry, type SessionModelScopeMode, type SessionTreeForkResult, type SessionTreeNavigateResult, type SessionTreeSummaryChoice, type TerminalCommandRun, type Workspace } from "../api";
 import type { AppAction } from "../actions";
 import { initialAppState, type AppState, type ModelDialogOrigin } from "../appState";
 import { browserErrorContext, browserErrorScopeKey, BrowserErrorReporter, clearBrowserError, machineBrowserErrorScope, visibleBrowserErrors, workspaceBrowserErrorScope, type BrowserError, type BrowserErrorScope } from "../browserErrors";
@@ -36,6 +36,7 @@ import { SessionStorageWorkspaceSelectionMemory, shouldShowWorkspaceSelection } 
 import { KeyboardShortcutDispatcher } from "../keyboardShortcuts";
 import { selectedMachineId, type NavigationDestinationOptions, type NavigationFreshness, type NavigationScope, type NavigationSelection } from "../controllers/types";
 import { machineSessionKey } from "../machineKeys";
+import { openActionPaletteState, openSessionFinderState } from "../globalOverlayState";
 import { appendPromptChipText, samePromptChipTarget, type PromptChipTarget, type StagedPromptChip } from "../promptChips";
 import { HttpRequestError } from "../api/http";
 import { sessionCleanupRequestKey } from "../sessionCleanupUi";
@@ -45,6 +46,7 @@ import { SessionUnreadController, type SessionUnreadCompletion } from "../sessio
 import { sessionNotices } from "../plugins/core/notices";
 import type { SessionNoticeDismissDetail } from "./SessionNoticesPanel";
 import { RealtimeSocket, type BrowserRealtimeEvent } from "../sessionSocket";
+import { loadSessionTitleSearch } from "../sessionTitleSearchLoader";
 import { serverNoticeMessage } from "../serverNoticeMessages";
 import { ServerNoticesController, visibleServerNotices } from "../serverNotices";
 import type { ServerNotice } from "../../../shared/apiTypes";
@@ -86,6 +88,8 @@ import "./ProjectList";
 import "./WorkspaceList";
 import { sessionNavigationCandidates, unreadSessionCount } from "./SessionList";
 import "./SessionCleanupDialog";
+import "./SessionSearchDialog";
+import type { SessionSearchScope, SessionSearchStreamHandle, SessionTitleSearchHandle } from "./SessionSearchDialog";
 import "./SessionTreeNavigator";
 import "./ConversationLayout";
 import "./ConversationSyncNotice";
@@ -180,6 +184,8 @@ export class PiWebApp extends LitElement {
   @property({ attribute: false }) chatBehaviors: ChatBehaviors = DEFAULT_CHAT_BEHAVIORS;
   @state() private state: AppState = initialAppState();
   private readonly browserErrors = new BrowserErrorReporter(() => this.state, (patch) => { this.setState(patch); });
+  private readonly sessionTitleCache = new Map<string, readonly SessionInfo[]>();
+  private readonly sessionSearchControllers = new Set<AbortController>();
   @query("chat-view") private chatView?: ChatView;
   @state() private machineNameEditTarget: Machine | undefined;
   @state() private chatNavigation: TemplateResult | undefined;
@@ -764,6 +770,9 @@ export class PiWebApp extends LitElement {
     this.cancelSelectedChatLoad();
     this.cancelWorkspaceDeletionRefresh();
     this.clearPendingRemoteRouteRestore();
+    for (const controller of this.sessionSearchControllers) controller.abort();
+    this.sessionSearchControllers.clear();
+    this.sessionTitleCache.clear();
     super.disconnectedCallback();
   }
 
@@ -771,6 +780,17 @@ export class PiWebApp extends LitElement {
     if (!patchChangesState(this.state, patch)) return;
     const previous = this.state;
     this.state = { ...this.state, ...patch };
+    if (selectedMachineId(previous) !== selectedMachineId(this.state)) {
+      this.state = { ...this.state, sessionSearchDialogOpen: false };
+      for (const controller of this.sessionSearchControllers) controller.abort();
+      this.sessionSearchControllers.clear();
+      this.sessionTitleCache.clear();
+    }
+    if (previous.sessionSearchDialogOpen && !this.state.sessionSearchDialogOpen) {
+      for (const controller of this.sessionSearchControllers) controller.abort();
+      this.sessionSearchControllers.clear();
+      this.sessionTitleCache.clear();
+    }
     const pending = this.pendingProjectNavigation;
     if (pending?.seq === this.navigationSelectionSeq && !pending.cancelled && pending.target === undefined
       && previous.isLoadingWorkspaces && !this.state.isLoadingWorkspaces && this.state.workspaceResolution !== undefined) {
@@ -2236,7 +2256,7 @@ export class PiWebApp extends LitElement {
     toggleMachines: () => { this.cancelAutomaticProjectNavigation(); this.navigationSections.toggle("machines"); },
     selectMachine: (machine: Machine) => this.selectNavigationItem("machines", "projects", () => this.selectMachineWithMemory(machine)),
     removeMachine: (machine: Machine) => { void this.removeMachine(machine); },
-    showActions: () => { this.setState({ actionPaletteOpen: true }); },
+    showActions: () => { this.openActionPalette(); },
     toggleProjects: () => { this.cancelAutomaticProjectNavigation(); this.navigationSections.toggle("projects"); },
     toggleWorkspaces: () => { this.cancelAutomaticProjectNavigation(); this.navigationSections.toggle("workspaces"); },
     toggleSessions: () => { this.cancelAutomaticProjectNavigation(); this.navigationSections.toggle("sessions"); },
@@ -2945,7 +2965,24 @@ export class PiWebApp extends LitElement {
         get group() { return sessionCleanupMessages.t("eyebrow"); },
         run: () => { this.openSessionCleanupDialog(); },
       },
+      {
+        id: "app.sessions.search",
+        title: "Find Session",
+        description: "Quickly switch sessions by title or search full message text",
+        shortcut: "mod+shift+f",
+        group: "Sessions",
+        run: () => { this.openSessionFinder(); },
+      },
     ];
+  }
+
+  private openActionPalette(): void {
+    this.setState(openActionPaletteState());
+  }
+
+  private openSessionFinder(): void {
+    this.sessionTitleCache.clear();
+    this.setState(openSessionFinderState());
   }
 
   private panelLayoutActions(): AppAction[] {
@@ -3306,7 +3343,7 @@ export class PiWebApp extends LitElement {
         openSettings: (section) => { this.openSettings(section); },
         openMcpAuth: (mode) => this.auth.openMcpAuth(mode),
       },
-      openActionPalette: () => { this.setState({ actionPaletteOpen: true }); },
+      openActionPalette: () => { this.openActionPalette(); },
       focusPrompt: () => { void this.openChatAndFocusComposer(); },
       addProject: () => { this.setState({ projectDialogOpen: true }); },
       addMachine: () => { this.openMachineDialog(); },
@@ -3634,6 +3671,83 @@ export class PiWebApp extends LitElement {
     const machine = this.state.selectedMachine;
     if (machine?.kind !== "remote" || machine.baseUrl === undefined) return;
     window.open(machine.baseUrl, "_blank", "noopener,noreferrer");
+  }
+
+  private performSessionSearch(query: string, scope: SessionSearchScope, onEvent: (event: SessionSearchStreamEvent) => void): SessionSearchStreamHandle {
+    const cwd = scope === "workspace" ? this.state.selectedWorkspace?.path : undefined;
+    const machineId = selectedMachineId(this.state);
+    const controller = new AbortController();
+    const handle = sessionsApi.streamSearchSessions(query, cwd === undefined ? {} : { cwd }, machineId, (event) => {
+      if (!controller.signal.aborted && this.state.sessionSearchDialogOpen && selectedMachineId(this.state) === machineId) onEvent(event);
+    });
+    this.sessionSearchControllers.add(controller);
+    const abort = () => { handle.abort(); };
+    controller.signal.addEventListener("abort", abort, { once: true });
+    return {
+      promise: handle.promise.finally(() => {
+        controller.signal.removeEventListener("abort", abort);
+        this.sessionSearchControllers.delete(controller);
+      }),
+      abort: () => { controller.abort(); },
+    };
+  }
+
+  private performSessionTitleSearch(query: string, scope: SessionSearchScope, onUpdate: (response: SessionSearchResponse, scannedCount: number) => void): SessionTitleSearchHandle {
+    const controller = new AbortController();
+    const machineId = selectedMachineId(this.state);
+    this.sessionSearchControllers.add(controller);
+    const promise = loadSessionTitleSearch({
+      query,
+      scope,
+      projects: this.state.projects,
+      workspacesByProjectId: this.state.workspacesByProjectId,
+      ...(this.state.selectedWorkspace === undefined ? {} : { selectedWorkspace: this.state.selectedWorkspace }),
+      selectedSessions: this.state.sessions,
+      sessionCache: this.sessionTitleCache,
+      signal: controller.signal,
+      listProjectWorkspaces: (projectId, signal) => this.workspaces.refreshProjectWorkspaces(projectId, machineId, { signal }),
+      listSessions: (cwd, signal) => sessionsApi.sessions(cwd, machineId, { signal }),
+      onUpdate,
+    }).finally(() => { this.sessionSearchControllers.delete(controller); });
+    return { promise, abort: () => { controller.abort(); } };
+  }
+
+  private async openSessionSearchResult(result: SessionSearchResult): Promise<void> {
+    const machineId = selectedMachineId(this.state);
+    const expected = navigationSelectionFromState(this.state);
+    const current = machineNavigationSnapshotFromState(this.state, this.currentContributionQueryForState());
+    this.setState({ sessionSearchDialogOpen: false });
+    const navigation = this.beginNavigationOperation(ROUTE_SELECTION_SCOPE);
+    const controller = new AbortController();
+    this.sessionSearchControllers.add(controller);
+    try {
+      const located = await this.locateWorkspaceForCwd(result.session.cwd, machineId, controller.signal);
+      if (controller.signal.aborted || !navigation.isCurrent() || selectedMachineId(this.state) !== machineId) return;
+      if (located === undefined) throw new Error(`No provider workspace contains ${result.session.cwd}.`);
+      if (await this.commitAndRestoreNavigation({
+        ...current, projectId: located.project.id, workspaceId: located.workspace.id,
+        sessionId: result.session.id, view: "chat", surface: {},
+      }, { expected })) this.replaceNavigationUrl();
+    } catch (error) {
+      if (!controller.signal.aborted && navigation.isCurrent()) this.setState({ error: errorMessage(error) });
+    } finally {
+      this.sessionSearchControllers.delete(controller);
+    }
+  }
+
+  private async locateWorkspaceForCwd(cwd: string, machineId: string, signal: AbortSignal): Promise<{ project: Project; workspace: Workspace } | undefined> {
+    const selected = this.state.selectedWorkspace;
+    const project = this.state.selectedProject;
+    if (selected?.path === cwd && project !== undefined) return { project, workspace: selected };
+    for (const project of this.state.projects) {
+      signal.throwIfAborted();
+      const workspaces = this.state.workspacesByProjectId[project.id]
+        ?? await this.workspaces.refreshProjectWorkspaces(project.id, machineId, { signal });
+      signal.throwIfAborted();
+      const workspace = workspaces.find((candidate) => candidate.path === cwd);
+      if (workspace !== undefined) return { project, workspace };
+    }
+    return undefined;
   }
 
   private runAction(action: AppAction): void {
@@ -4399,6 +4513,7 @@ export class PiWebApp extends LitElement {
         ></navigation-dialog>` : null}
         ${state.actionPaletteOpen ? html`<action-palette .actions=${this.getActions()} .onRun=${(action: AppAction) => { this.setState({ actionPaletteOpen: false }); this.runAction(action); }} .onCancel=${() => { this.setState({ actionPaletteOpen: false }); }}></action-palette>` : null}
         ${this.renderSessionTreeNavigator(state)}
+        ${state.sessionSearchDialogOpen ? html`<session-search-dialog .performSearch=${(query: string, scope: SessionSearchScope, onEvent: (event: SessionSearchStreamEvent) => void) => this.performSessionSearch(query, scope, onEvent)} .performTitleSearch=${(query: string, scope: SessionSearchScope, onUpdate: (response: SessionSearchResponse, scannedCount: number) => void) => this.performSessionTitleSearch(query, scope, onUpdate)} .canScopeToWorkspace=${state.selectedWorkspace !== undefined} .workspaceScopeLabel=${state.selectedProject?.name ?? "This project"} .onOpenSession=${(result: SessionSearchResult) => { void this.openSessionSearchResult(result); }} .onCancel=${() => { this.setState({ sessionSearchDialogOpen: false }); }}></session-search-dialog>` : null}
         ${state.projectDialogOpen ? html`<project-dialog .machineId=${selectedMachineId(state)} .onSubmit=${(path: string, create: boolean, trust: ProjectTrustChoice | undefined) => this.projects.addProject(path, create, trust)} .onCancel=${() => { this.setState({ projectDialogOpen: false }); }}></project-dialog>` : null}
         ${state.machineDialogOpen ? html`<machine-dialog .machine=${this.machineNameEditTarget} .error=${state.error} .onSubmit=${(input: MachineDialogSubmit) => this.submitMachineDialog(input)} .onCancel=${() => { this.setState({ machineDialogOpen: false }); }}></machine-dialog>` : null}
         ${this.sessionCleanupDialog !== undefined ? html`<session-cleanup-dialog .preview=${this.sessionCleanupDialog.preview} .previewRequest=${this.sessionCleanupDialog.previewRequest} .result=${this.sessionCleanupDialog.result} .loading=${this.sessionCleanupDialog.loading === true} .running=${this.sessionCleanupDialog.running === true} .error=${typeof this.sessionCleanupDialog.error === "string" ? this.sessionCleanupDialog.error : ""} .errorMessage=${typeof this.sessionCleanupDialog.error === "function" ? this.sessionCleanupDialog.error : undefined} .onPreview=${(request: SessionCleanupRequest) => { void this.previewSessionCleanup(request); }} .onRun=${(request: SessionCleanupRequest) => { void this.runSessionCleanup(request); }} .onClose=${() => { this.closeSessionCleanupDialog(); }}></session-cleanup-dialog>` : null}

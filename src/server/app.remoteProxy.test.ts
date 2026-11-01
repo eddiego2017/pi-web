@@ -763,6 +763,28 @@ describe("buildApp remote machine proxy routes", () => {
     expect(deletionRequest?.[3]?.signal?.aborted).toBe(false);
   });
 
+  it("proxies remote streamed session search through the selected machine", async () => {
+    const addResponse = await appTestContext.app.inject({ method: "POST", url: "/api/machines", payload: { name: "Remote", baseUrl: "https://remote.example.test/" } });
+    const remote = addResponse.json<{ id: string }>();
+    const request = vi.fn<MachineClient["request"]>(() => Promise.resolve({
+      statusCode: 200,
+      headers: { "content-type": "application/x-ndjson" },
+      body: Readable.from(["{\"type\":\"progress\",\"resultsCount\":0,\"scannedCount\":1}\n"]),
+    }));
+    appTestContext.remoteClient = fakeRemoteClient({ request });
+
+    const response = await appTestContext.app.inject({ method: "GET", url: `/api/machines/${remote.id}/sessions/search/stream?q=nginx` });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["content-type"]).toContain("application/x-ndjson");
+    expect(response.body).toBe("{\"type\":\"progress\",\"resultsCount\":0,\"scannedCount\":1}\n");
+    expect(request).toHaveBeenCalledOnce();
+    const [method, path, body, options] = request.mock.calls[0] ?? [];
+    expect([method, path, body]).toEqual(["GET", "/api/sessions/search/stream?q=nginx", undefined]);
+    expect(options?.signal).toBeInstanceOf(AbortSignal);
+    expect(options?.streamLifetimeMs).toBe(5 * 60_000);
+  });
+
   it("proxies remote session reloads through the selected machine", async () => {
     const addResponse = await appTestContext.app.inject({ method: "POST", url: "/api/machines", payload: { name: "Remote", baseUrl: "https://remote.example.test/" } });
     const remote = addResponse.json<{ id: string }>();

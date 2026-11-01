@@ -1,6 +1,6 @@
 import { parseSessionDefaults } from "../../../shared/sessionDefaults";
 import type { SessionDefaultsUpdate } from "../../../shared/apiTypes";
-import type { AskUserSubmission, DeleteWorkspaceFileResponse, ExtensionDialogAnswer, FileSuggestion, MoveWorkspaceFileOptions, PiPackageInstallRequest, PiPackageRemoveRequest, PiPackageScope, PiPackageUpdateRequest, PiWebConfigValues, PromptAttachment, ServerNoticeDismissRequest, SessionBulkMutationRef, SessionCleanupRequest, SessionModelScopeMode, SessionNotificationDismissThrough, SessionQueueMessageMutation, SessionRef, SessionTreeForkRequest, SessionTreeForkResult, SessionTreeNavigateRequest, SessionUnreadAcknowledgeRequest, WorkspaceRemovalRequest, WriteWorkspaceFileOptions } from "../../../shared/apiTypes";
+import type { AskUserSubmission, DeleteWorkspaceFileResponse, ExtensionDialogAnswer, FileSuggestion, MoveWorkspaceFileOptions, PiPackageInstallRequest, PiPackageRemoveRequest, PiPackageScope, PiPackageUpdateRequest, PiWebConfigValues, PromptAttachment, ServerNoticeDismissRequest, SessionBulkMutationRef, SessionCleanupRequest, SessionModelScopeMode, SessionNotificationDismissThrough, SessionQueueMessageMutation, SessionRef, SessionSearchStreamEvent, SessionTreeForkRequest, SessionTreeForkResult, SessionTreeNavigateRequest, SessionUnreadAcknowledgeRequest, WorkspaceRemovalRequest, WriteWorkspaceFileOptions } from "../../../shared/apiTypes";
 import { resolveAppUrl } from "../appUrl";
 import { request } from "./http";
 import {
@@ -43,6 +43,8 @@ import {
   parseSessionCleanupPreviewResponse,
   parseSessionInfo,
   parseSessionNotificationInboxSnapshot,
+  parseSessionSearchResponse,
+  parseSessionSearchStreamEvent,
   parseServerNoticeSnapshot,
   parseSessionStatus,
   parseSessionUnreadCatalogSnapshot,
@@ -61,6 +63,71 @@ import {
 import { messagePath, streamSnapshotPath, transcriptSnapshotPath } from "./urls";
 
 const machinePrefix = (machineId = "local") => `api/machines/${encodeURIComponent(machineId)}`;
+
+type SessionSearchStreamHandler = (event: SessionSearchStreamEvent) => void;
+
+export interface SessionSearchStreamHandle {
+  promise: Promise<void>;
+  abort(): void;
+}
+
+function sessionSearchParams(query: string, options?: { cwd?: string }): URLSearchParams {
+  const params = new URLSearchParams({ q: query });
+  if (options?.cwd !== undefined && options.cwd !== "") params.set("cwd", options.cwd);
+  return params;
+}
+
+async function streamNdjson<T>(path: string, parse: (value: unknown) => T, onEvent: (event: T) => void, signal: AbortSignal): Promise<void> {
+  const response = await fetch(resolveAppUrl(path), { signal, headers: { accept: "application/x-ndjson" } });
+  if (!response.ok) {
+    const body: unknown = await response.json().catch((): unknown => ({}));
+    throw new Error(streamErrorMessage(body) ?? response.statusText);
+  }
+  if (response.body === null) throw new Error("Streaming response body is unavailable");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    let done = false;
+    while (!done) {
+      signal.throwIfAborted();
+      const chunk = await reader.read();
+      signal.throwIfAborted();
+      done = chunk.done;
+      buffer += decoder.decode(chunk.value, { stream: !done });
+      if (buffer.length > 2 * 1024 * 1024) throw new Error("Session search stream event is too large");
+      buffer = parseNdjsonBuffer(buffer, parse, (event) => { signal.throwIfAborted(); onEvent(event); }, done);
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+function parseNdjsonBuffer<T>(buffer: string, parse: (value: unknown) => T, onEvent: (event: T) => void, flush: boolean): string {
+  let lineStart = 0;
+  for (;;) {
+    const newline = buffer.indexOf("\n", lineStart);
+    if (newline === -1) break;
+    parseNdjsonLine(buffer.slice(lineStart, newline), parse, onEvent);
+    lineStart = newline + 1;
+  }
+  const remaining = buffer.slice(lineStart);
+  if (flush && remaining.trim() !== "") {
+    parseNdjsonLine(remaining, parse, onEvent);
+    return "";
+  }
+  return remaining;
+}
+
+function parseNdjsonLine<T>(line: string, parse: (value: unknown) => T, onEvent: (event: T) => void): void {
+  if (line.trim() === "") return;
+  onEvent(parse(JSON.parse(line)));
+}
+
+function streamErrorMessage(value: unknown): string | undefined {
+  return typeof value === "object" && value !== null && "error" in value && typeof value.error === "string" ? value.error : undefined;
+}
 
 function sessionBasePath(session: SessionRef, machineId = "local"): string {
   return `${machinePrefix(machineId)}/sessions/${encodeURIComponent(session.id)}`;
@@ -238,6 +305,22 @@ export const sessionsApi = {
     arrayOf(parseSessionInfo),
     options?.signal === undefined ? undefined : { signal: options.signal },
   ),
+  searchSessions: (query: string, options?: { cwd?: string }, machineId = "local") => request(`${machinePrefix(machineId)}/sessions/search?${sessionSearchParams(query, options).toString()}`, parseSessionSearchResponse),
+  streamSearchSessions: (query: string, options: { cwd?: string } | undefined, machineId: string, onEvent: SessionSearchStreamHandler): SessionSearchStreamHandle => {
+    const controller = new AbortController();
+    return {
+      promise: (async () => {
+        const state = { terminal: false };
+        await streamNdjson(`${machinePrefix(machineId)}/sessions/search/stream?${sessionSearchParams(query, options).toString()}`, parseSessionSearchStreamEvent, (event) => {
+          if (state.terminal) throw new Error("Session search stream continued after completion");
+          state.terminal = event.type === "done" || event.type === "error";
+          onEvent(event);
+        }, controller.signal);
+        if (!state.terminal) throw new Error("Session search stream ended before completion");
+      })(),
+      abort: () => { controller.abort(); },
+    };
+  },
   unreadCatalog: (machineId = "local") => request(`${machinePrefix(machineId)}/sessions/unread`, parseSessionUnreadCatalogSnapshot, { cache: "no-store" }),
   markUnread: (session: SessionRef, machineId = "local") => request(sessionPath(session, "unread", machineId), parseSessionUnreadCatalogSnapshot, { method: "POST", body: JSON.stringify({ cwd: session.cwd }) }),
   acknowledgeUnread: (session: SessionRef, catalogId: string, throughCompletionOrder: number, machineId = "local") => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ASK_USER_COMMENT_MAX_LENGTH, ASK_USER_TEXT_MAX_LENGTH, EXTENSION_DIALOG_TEXT_MAX_LENGTH, SESSION_NOTIFICATION_LIMIT, SESSION_NOTIFICATION_MESSAGE_BYTES, SESSION_UNREAD_CATALOG_ID_MAX_LENGTH } from "../../../shared/apiTypes";
-import { parseAskUserRequest, parseAskUserOutcome, parseAuthProvidersResponse, parseCommandResult, parseExtensionDialogCloseResponse, parseFileContentResponse, parseFileSuggestion, parseMachine, parseMachineRuntime, parseMessagePage, parseMcpAuthServersResponse, parseOAuthFlowState, parsePiPackageMutationResponse, parsePiPackagesResponse, parsePiWebConfigResponse, parsePiWebPluginsResponse, parsePiWebRuntimeResponse, parsePiWebStatusResponse, parseRealtimeStreamEvent, parseSessionBulkArchiveResponse, parseSessionBulkDeleteArchivedResponse, parseSessionCleanupExecuteResponse, parseSessionCleanupPreviewResponse, parseSessionInfo, parseSessionModelCatalogResponse, parseSessionNotificationInboxEvent, parseSessionNotificationInboxSnapshot, parseSessionStartupProgressEvent, parseSessionStatus, parseSessionStreamEvent, parseSessionStreamSnapshot, parseSessionTreeForkResult, parseSessionTreeNavigateResult, parseSessionTreeSnapshot, parseSessionUnreadCatalogSnapshot, parseSessionUnreadEvent, parseSlashCommand, parseWorkspace, parseWorkspaceProviderResolution } from "./parsers";
+import { parseAskUserRequest, parseAskUserOutcome, parseAuthProvidersResponse, parseCommandResult, parseExtensionDialogCloseResponse, parseFileContentResponse, parseFileSuggestion, parseMachine, parseMachineRuntime, parseMessagePage, parseMcpAuthServersResponse, parseOAuthFlowState, parsePiPackageMutationResponse, parsePiPackagesResponse, parsePiWebConfigResponse, parsePiWebPluginsResponse, parsePiWebRuntimeResponse, parsePiWebStatusResponse, parseRealtimeStreamEvent, parseSessionBulkArchiveResponse, parseSessionBulkDeleteArchivedResponse, parseSessionCleanupExecuteResponse, parseSessionCleanupPreviewResponse, parseSessionInfo, parseSessionSearchResponse, parseSessionSearchStreamEvent, parseSessionModelCatalogResponse, parseSessionNotificationInboxEvent, parseSessionNotificationInboxSnapshot, parseSessionStartupProgressEvent, parseSessionStatus, parseSessionStreamEvent, parseSessionStreamSnapshot, parseSessionTreeForkResult, parseSessionTreeNavigateResult, parseSessionTreeSnapshot, parseSessionUnreadCatalogSnapshot, parseSessionUnreadEvent, parseSlashCommand, parseWorkspace, parseWorkspaceProviderResolution } from "./parsers";
 
 import { KNOWN_THINKING_LEVELS } from "../../../shared/thinkingLevels";
 
@@ -962,6 +962,20 @@ describe("API parsers", () => {
       cost: 0,
       warnings: [{ severity: "fatal", message: "nope" }],
     })).toThrow("Invalid session warning severity");
+  });
+
+  it("strictly parses session search responses and stream events", () => {
+    const result = {
+      session: { id: "s1", path: "/sessions/s1.jsonl", cwd: "/repo", created: "2026-07-01T00:00:00.000Z", modified: "2026-07-02T00:00:00.000Z", messageCount: 1, firstMessage: "hello" },
+      matches: [{ entryId: "m1", role: "assistant", snippet: "deploy nginx", ranges: [{ start: 7, end: 12 }], onCurrentPath: true }],
+      totalMatches: 1,
+      titleRanges: [{ start: 0, end: 6 }],
+    };
+
+    expect(parseSessionSearchResponse({ results: [result], truncated: false })).toEqual({ results: [result], truncated: false });
+    expect(parseSessionSearchStreamEvent({ type: "result", result, resultsCount: 1, scannedCount: 2 })).toEqual({ type: "result", result, resultsCount: 1, scannedCount: 2 });
+    expect(parseSessionSearchStreamEvent({ type: "done", resultsCount: 1, scannedCount: 51, truncated: true })).toEqual({ type: "done", resultsCount: 1, scannedCount: 51, truncated: true });
+    expect(() => parseSessionSearchStreamEvent({ type: "later" })).toThrow("Invalid session search stream event type");
   });
 
   it("parses workspace effective upload and attachments config without retaining the removed top-level branch alias", () => {

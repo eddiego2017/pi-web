@@ -320,6 +320,17 @@ describe("machine-scoped session proxy routes", () => {
     expect(daemon.requests).toEqual([{ method: "DELETE", path: "/sessions/session-1", body: undefined }]);
   });
 
+  it("streams search responses from the session daemon", async () => {
+    daemon.respondWith({ statusCode: 200, headers: { "content-type": "application/x-ndjson" }, body: "{\"type\":\"done\"}\n" });
+
+    const response = await app.inject({ method: "GET", url: "/api/machines/local/sessions/search/stream?q=nginx" });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["content-type"]).toContain("application/x-ndjson");
+    expect(response.body).toBe("{\"type\":\"done\"}\n");
+    expect(daemon.requests).toEqual([{ method: "GET", path: "/sessions/search/stream?q=nginx", body: undefined }]);
+  });
+
   it("reports media transport failure rather than returning a successful image", async () => {
     daemon.failWith(new Error("connection refused"));
     const response = await app.inject({ url: `/api/machines/local/sessions/s1/media/${"a".repeat(64)}?cwd=%2Frepo` });

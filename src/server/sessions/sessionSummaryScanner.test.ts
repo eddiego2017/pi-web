@@ -129,6 +129,29 @@ describe("session summary scanner public metadata", () => {
   });
 });
 
+describe("session search candidate projection", () => {
+  it("retains public metadata and stops queued file scans when cancelled", async () => {
+    await writeSession("search.jsonl", [
+      headerLine({ id: "full-session-identity", cwd: WORKSPACE }),
+      messageLine({ role: "user", content: textContent("searchable") }),
+      JSON.stringify({ type: "custom", customType: SESSION_UI_METADATA_CUSTOM_TYPE,
+        data: { version: 1, metadata: { example: { label: "public" } } } }),
+    ]);
+    const scanner = new SessionSummaryScanner({ chunkBytes: 17 });
+    const candidates = await scanner.scanSearchCandidatesInDir(sessionDir);
+    expect(candidates).toMatchObject([{ id: "full-session-identity", metadata: { example: { label: "public" } } }]);
+    expect(candidates[0]).not.toHaveProperty("allMessagesText");
+    const controller = new AbortController();
+    const openSpy = vi.spyOn(fsPromises, "open");
+    openSpy.mockClear();
+    controller.abort();
+    try {
+      await expect(scanner.scanSearchCandidatesInDir(sessionDir, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+      expect(openSpy).not.toHaveBeenCalled();
+    } finally { openSpy.mockRestore(); }
+  });
+});
+
 describe("session summary scanner name handling", () => {
   it("keeps the latest non-empty session_info name", async () => {
     const path = await writeSession("renamed.jsonl", [

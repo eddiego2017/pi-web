@@ -145,16 +145,19 @@ export class SessionSummaryScanner {
    * whose identity and size have not changed since the previous scan of their
    * directory are answered from the memo (one stat each) instead of being read.
    */
-  async scanSessionSummariesInDir(sessionDir: string): Promise<PiSessionListEntry[]> {
+  async scanSessionSummariesInDir(sessionDir: string, signal?: AbortSignal): Promise<PiSessionListEntry[]> {
+    signal?.throwIfAborted();
     const files = await listSessionFilesInDir(sessionDir);
+    signal?.throwIfAborted();
     this.pruneEntriesRemovedFrom(sessionDir, files);
-    const summaries = await scanSessionFilesWithBoundedConcurrency(files, this.chunkBytes, (file, chunkBuffer) => this.scanFileWithMemo(file, chunkBuffer));
+    const summaries = await scanSessionFilesWithBoundedConcurrency(files, this.chunkBytes, (file, chunkBuffer) => this.scanFileWithMemo(file, chunkBuffer, signal), signal);
     const sessions = sortedSessionSummaries(summaries);
     // Reuse this listing's folds and memoized parent scans; never open SDK
     // managers (which parse entire transcripts) just to classify a list row.
     const parents = new Map<string, Promise<PiSessionListEntry | undefined>>();
     const listed = new Map(sessions.map((session) => [session.path, session]));
     for (const session of sessions) {
+      signal?.throwIfAborted();
       const fold = this.memo.get(session.path)?.fold;
       let marker: PersistedChildSubsessionLink | undefined;
       for (const link of fold?.childLinks ?? []) {
@@ -166,7 +169,7 @@ export class SessionSummaryScanner {
       if (parent === undefined) {
         let pending = parents.get(parentPath);
         if (pending === undefined) {
-          pending = this.scanFileWithMemo(parentPath, () => Buffer.allocUnsafe(this.chunkBytes));
+          pending = this.scanFileWithMemo(parentPath, () => Buffer.allocUnsafe(this.chunkBytes), signal);
           parents.set(parentPath, pending);
         }
         parent = await pending;
@@ -180,6 +183,16 @@ export class SessionSummaryScanner {
     return sessions;
   }
 
+  /**
+   * Search-candidate view of the same scanner and memo used by server listing.
+   * Keeping this as a projection prevents search from growing a second file
+   * enumerator/cache while still omitting the deliberately empty transcript
+   * aggregate from its contract.
+   */
+  async scanSearchCandidatesInDir(sessionDir: string, signal?: AbortSignal): Promise<SessionSearchCandidateSummary[]> {
+    return (await this.scanSessionSummariesInDir(sessionDir, signal)).map((summary) => searchCandidateSummary(summary));
+  }
+
   private pruneEntriesRemovedFrom(sessionDir: string, existingFiles: readonly string[]): void {
     const dirPrefix = sessionDir.endsWith(sep) ? sessionDir : sessionDir + sep;
     const existing = new Set(existingFiles);
@@ -190,9 +203,10 @@ export class SessionSummaryScanner {
     }
   }
 
-  private async scanFileWithMemo(filePath: string, chunkBuffer: () => Buffer): Promise<PiSessionListEntry | undefined> {
+  private async scanFileWithMemo(filePath: string, chunkBuffer: () => Buffer, signal?: AbortSignal): Promise<PiSessionListEntry | undefined> {
+    signal?.throwIfAborted();
     const memoized = this.memo.get(filePath);
-    if (memoized === undefined) return this.fullScan(filePath, chunkBuffer);
+    if (memoized === undefined) return this.fullScan(filePath, chunkBuffer, signal);
 
     let stats: Stats;
     try {
@@ -205,7 +219,7 @@ export class SessionSummaryScanner {
 
     if (stats.dev !== memoized.dev || stats.ino !== memoized.ino || stats.size !== memoized.size) {
       // Anything but an unchanged file is scanned whole again.
-      return this.fullScan(filePath, chunkBuffer);
+      return this.fullScan(filePath, chunkBuffer, signal);
     }
     // Stat-only fast path: unchanged file, so no open and no read. Its one
     // blind spot is an equal-size in-place rewrite that keeps the inode;
@@ -213,8 +227,8 @@ export class SessionSummaryScanner {
     return buildSummaryFromFold(memoized.fold, filePath, stats.mtime);
   }
 
-  private async fullScan(filePath: string, chunkBuffer: () => Buffer): Promise<PiSessionListEntry | undefined> {
-    const scanned = await scanWholeSessionFile(filePath, chunkBuffer);
+  private async fullScan(filePath: string, chunkBuffer: () => Buffer, signal?: AbortSignal): Promise<PiSessionListEntry | undefined> {
+    const scanned = await scanWholeSessionFile(filePath, chunkBuffer, signal);
     if (scanned === undefined) {
       this.memo.delete(filePath);
       return undefined;
@@ -222,6 +236,24 @@ export class SessionSummaryScanner {
     this.memo.set(filePath, { dev: scanned.dev, ino: scanned.ino, size: scanned.size, fold: scanned.fold });
     return buildSummaryFromFold(scanned.fold, filePath, scanned.mtime);
   }
+}
+
+export type SessionSearchCandidateSummary = Omit<PiSessionListEntry, "allMessagesText">;
+
+function searchCandidateSummary(summary: PiSessionListEntry): SessionSearchCandidateSummary {
+  return {
+    id: summary.id,
+    path: summary.path,
+    cwd: summary.cwd,
+    created: summary.created,
+    modified: summary.modified,
+    messageCount: summary.messageCount,
+    firstMessage: summary.firstMessage,
+    ...(summary.name === undefined ? {} : { name: summary.name }),
+    ...(summary.parentSessionPath === undefined ? {} : { parentSessionPath: summary.parentSessionPath }),
+    ...(summary.agentSubsession === undefined ? {} : { agentSubsession: summary.agentSubsession }),
+    ...(summary.metadata === undefined ? {} : { metadata: summary.metadata }),
+  };
 }
 
 /** One memoized file: the identity and size it was scanned at, plus its summary state. */
@@ -288,19 +320,20 @@ async function openSessionFile(filePath: string): Promise<{ file: FileHandle; st
  * mid-scan): one corrupt file must not break the listing, and the SDK skips
  * such files too.
  */
-async function scanWholeSessionFile(filePath: string, chunkBuffer: () => Buffer): Promise<ScannedSessionFile | undefined> {
+async function scanWholeSessionFile(filePath: string, chunkBuffer: () => Buffer, signal?: AbortSignal): Promise<ScannedSessionFile | undefined> {
   const opened = await openSessionFile(filePath);
   if (opened === undefined) return undefined;
   const { file, stats } = opened;
   try {
     const fold = createEmptyFold();
-    const endOffset = await foldFileLines(file, fold, chunkBuffer());
+    const endOffset = await foldFileLines(file, fold, chunkBuffer(), signal);
     // Rejection is final — the first parseable line decides it — so the fold
     // stops early and the observed file size, not the read offset, is what a
     // later listing must compare against to take the stat-only fast path.
     const size = fold.rejected ? Math.max(stats.size, endOffset) : endOffset;
     return { dev: stats.dev, ino: stats.ino, size, mtime: stats.mtime, fold };
   } catch {
+    signal?.throwIfAborted();
     return undefined;
   } finally {
     await file.close().catch(() => undefined);
@@ -313,10 +346,11 @@ async function scanWholeSessionFile(filePath: string, chunkBuffer: () => Buffer)
  * whole fold, so the fold always reads the file it was opened on, even if the
  * path is replaced concurrently.
  */
-async function foldFileLines(file: FileHandle, fold: SummaryFoldState, chunkBuffer: Buffer): Promise<number> {
+async function foldFileLines(file: FileHandle, fold: SummaryFoldState, chunkBuffer: Buffer, signal?: AbortSignal): Promise<number> {
   let position = 0;
   let pendingChunks: Buffer[] = [];
   for (;;) {
+    signal?.throwIfAborted();
     const { bytesRead } = await file.read(chunkBuffer, 0, chunkBuffer.length, position);
     if (bytesRead === 0) {
       // Final line without a trailing newline (foreign writers, or a line
@@ -562,6 +596,7 @@ async function scanSessionFilesWithBoundedConcurrency(
   files: readonly string[],
   chunkBytes: number,
   scan: (file: string, chunkBuffer: () => Buffer) => Promise<PiSessionListEntry | undefined>,
+  signal?: AbortSignal,
 ): Promise<(PiSessionListEntry | undefined)[]> {
   const results: (PiSessionListEntry | undefined)[] = Array.from({ length: files.length }, () => undefined);
   let nextIndex = 0;
@@ -574,10 +609,11 @@ async function scanSessionFilesWithBoundedConcurrency(
     let chunkBuffer: Buffer | undefined;
     const readBuffer = (): Buffer => (chunkBuffer ??= Buffer.allocUnsafe(chunkBytes));
     for (;;) {
+      signal?.throwIfAborted();
       const index = nextIndex++;
       const file = files[index];
       if (file === undefined) return;
-      results[index] = await scan(file, readBuffer).catch(() => undefined);
+      results[index] = await scan(file, readBuffer).catch(() => { signal?.throwIfAborted(); return undefined; });
     }
   });
   await Promise.all(workers);

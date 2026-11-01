@@ -13,6 +13,26 @@ test.beforeEach(async ({ page }) => {
   await expect(page.locator("body")).toHaveAttribute("data-ready", "true");
 });
 
+test("session finder remains modal and its pagination button keeps native keyboard activation", async ({ page }) => {
+  const opener = page.getByRole("button", { name: "Open session finder", exact: true });
+  await opener.click();
+  const finder = page.locator("session-search-dialog");
+  const input = finder.getByRole("textbox", { name: "Search session titles" });
+  await expect(input).toBeFocused();
+  await expect(finder.getByRole("option")).toHaveCount(50);
+  const more = finder.getByRole("button", { name: /Load 1 more/ });
+  await more.scrollIntoViewIfNeeded();
+  await more.click({ trial: true });
+  await more.focus();
+  await more.press("Enter");
+  await expect(finder.getByRole("option")).toHaveCount(51);
+  await expect(page.locator("body")).not.toHaveAttribute("data-opened-search-session");
+  await input.focus();
+  await input.press("Escape");
+  await expect(finder).toHaveCount(0);
+  await expect(opener).toBeFocused();
+});
+
 test("completions escape layout clipping, preserve editor focus, and disappear on session changes", async ({ page }) => {
   const input = page.locator("prompt-editor .cm-content");
   for (const trigger of ["/", "@", "#"]) {

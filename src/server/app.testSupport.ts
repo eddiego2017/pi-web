@@ -369,7 +369,13 @@ function fakeSessionDaemon(projects: ProjectService): SessionProxyDaemon & { clo
   return {
     close: () => daemonApp.close(),
     requestStream: async (path) => {
-      sessionDaemonRequests.push({ method: "GET", path });
+      const captured = { method: "GET", path };
+      sessionDaemonRequests.push(captured);
+      if (path.startsWith("/sessions/search/stream?")) return {
+        statusCode: 200,
+        headers: { "content-type": "application/x-ndjson" },
+        body: Readable.from([`${JSON.stringify(captured)}\n`]),
+      };
       const response = await daemonApp.inject({ method: "GET", url: path });
       return {
         statusCode: response.statusCode,

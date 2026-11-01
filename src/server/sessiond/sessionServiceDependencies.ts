@@ -28,6 +28,8 @@ export interface SessionServiceDependencyInput {
   mediaStore?: PiSessionServiceDependencies["mediaStore"];
   /** PI WEB-only inline extensions injected into every session runtime. */
   extensionFactories?: PiSessionServiceDependencies["extensionFactories"];
+  /** Provider-authoritative workspace discovery for all-workspace session search. */
+  listSearchWorkspaceCwds: NonNullable<PiSessionServiceDependencies["listSearchWorkspaceCwds"]>;
   /** Live global config reader for request-time defaults (attachments and session naming). */
   config: NonNullable<PiSessionServiceDependencies["config"]>;
   /** Omitted when the operator has not enabled session spawning. */
@@ -82,6 +84,7 @@ export function sessionServiceDependencies(input: SessionServiceDependencyInput)
     catalogRefreshStatus: input.catalogRefreshStatus,
     ...(input.mediaStore === undefined ? {} : { mediaStore: input.mediaStore }),
     ...(input.extensionFactories === undefined ? {} : { extensionFactories: input.extensionFactories }),
+    listSearchWorkspaceCwds: input.listSearchWorkspaceCwds,
     config: input.config,
     sessionManager: input.sessionManager,
   };

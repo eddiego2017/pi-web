@@ -205,6 +205,7 @@ async function proxyHttpRequest(
 
     const startedAt = Date.now();
     const requestOptions = proxyRequestOptions(spec, body, requestHeaders, signal);
+    if (spec.path === "/sessions/search/stream" && requestOptions !== undefined) requestOptions.streamLifetimeMs = 5 * 60_000;
     const upstream = requestOptions === undefined
       ? await client.request(method, remotePath, body)
       : await client.request(method, remotePath, body, requestOptions);

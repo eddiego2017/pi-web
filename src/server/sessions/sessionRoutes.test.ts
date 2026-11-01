@@ -1,8 +1,9 @@
 import { resolve } from "node:path";
 import { once } from "node:events";
+import { get, type ClientRequest, type IncomingMessage } from "node:http";
 import Fastify, { type FastifyInstance } from "fastify";
 import fastifyWebsocket from "@fastify/websocket";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ASK_USER_COMMENT_MAX_LENGTH, ASK_USER_ID_MAX_LENGTH, ASK_USER_OTHER_TEXT_MAX_LENGTH, ASK_USER_QUESTION_LIMIT, EXTENSION_DIALOG_ID_MAX_LENGTH, EXTENSION_DIALOG_INPUT_MAX_LENGTH, SESSION_TREE_CUSTOM_INSTRUCTIONS_MAX_LENGTH, SESSION_UNREAD_CATALOG_ID_MAX_LENGTH } from "../../shared/apiTypes.js";
 import type {
   AskUserSubmission,
@@ -20,6 +21,8 @@ import type {
   SessionNotificationDismissRequest,
   SessionNotificationInboxSnapshot,
   SessionRef,
+  SessionSearchResponse,
+  SessionSearchStreamEvent,
   SessionStatus,
   SessionStreamSnapshot,
   SessionTreeForkRequest,
@@ -1404,6 +1407,95 @@ describe("session routes", () => {
     }
   });
 
+  it("validates and forwards session search queries", async () => {
+    const routeApp = Fastify({ logger: false });
+    await routeApp.register(fastifyWebsocket);
+    const eventHub = new SessionEventHub();
+    const routeService = new CapturingRouteSessionService();
+    registerSessionRoutes(routeApp, routeService, eventHub);
+
+    try {
+      const requestCwd = resolve("/repo");
+      const missingQuery = await routeApp.inject({ method: "GET", url: "/sessions/search" });
+      const blankQuery = await routeApp.inject({ method: "GET", url: "/sessions/search?q=%20%20" });
+      const scoped = await routeApp.inject({ method: "GET", url: `/sessions/search?q=nginx&cwd=${encodeURIComponent(requestCwd)}` });
+      const stream = await routeApp.inject({ method: "GET", url: `/sessions/search/stream?q=nginx&cwd=${encodeURIComponent(requestCwd)}` });
+      const global = await routeApp.inject({ method: "GET", url: "/sessions/search?q=deploy%20nginx" });
+      const relativeCwd = await routeApp.inject({ method: "GET", url: "/sessions/search?q=nginx&cwd=relative/path" });
+
+      expect(missingQuery.statusCode).toBe(400);
+      expect(blankQuery.statusCode).toBe(400);
+      expect(scoped.statusCode).toBe(200);
+      expect(scoped.json()).toEqual({ results: [], truncated: false });
+      expect(stream.statusCode).toBe(200);
+      expect(stream.headers["content-type"]).toContain("application/x-ndjson");
+      expect(stream.body.trim().split("\n").map(parseJsonLine)).toEqual([{ type: "done", resultsCount: 0, scannedCount: 0, truncated: false }]);
+      expect(global.statusCode).toBe(200);
+      expect(relativeCwd.statusCode).toBe(400);
+      expect(routeService.searchCalls.map(({ signal, ...query }) => {
+        expect(signal).toBeInstanceOf(AbortSignal);
+        expect(signal?.aborted).toBe(false);
+        return query;
+      })).toEqual([
+        { query: "nginx", cwd: requestCwd },
+        { query: "nginx", cwd: requestCwd },
+        { query: "deploy nginx" },
+      ]);
+    } finally {
+      await routeService.dispose();
+      await routeApp.close();
+    }
+  });
+
+  it("cancels a full-text scan when its streaming HTTP client disconnects", async () => {
+    const routeApp = Fastify({ logger: false });
+    const routeService = new CapturingRouteSessionService();
+    let releaseScan: () => void = () => undefined;
+    const scanReleased = new Promise<void>((resolve) => { releaseScan = resolve; });
+    const captured: { signal?: AbortSignal; finished: boolean } = { finished: false };
+    routeService.searchStream = async function* (request) {
+      const signal = request.signal;
+      if (signal === undefined) throw new Error("Missing search cancellation signal");
+      captured.signal = signal;
+      signal.addEventListener("abort", releaseScan, { once: true });
+      try {
+        yield { type: "progress", resultsCount: 0, scannedCount: 1 };
+        if (!signal.aborted) await scanReleased;
+      } finally {
+        signal.removeEventListener("abort", releaseScan);
+        captured.finished = true;
+      }
+    };
+    await routeApp.register(fastifyWebsocket);
+    registerSessionRoutes(routeApp, routeService, new SessionEventHub());
+    let client: ClientRequest | undefined;
+    try {
+      const address = await routeApp.listen({ host: "127.0.0.1", port: 0 });
+      const outgoing = get(`${address}/sessions/search/stream?q=nginx`, { agent: false });
+      client = outgoing;
+      const response = await new Promise<IncomingMessage>((resolve, reject) => {
+        outgoing.once("response", resolve);
+        outgoing.on("error", reject);
+      });
+      expect(response.statusCode).toBe(200);
+      await once(response, "data");
+      expect(captured.signal?.aborted).toBe(false);
+      expect(captured.finished).toBe(false);
+      response.destroy();
+      await vi.waitFor(() => {
+        expect(captured.signal?.aborted).toBe(true);
+        expect(captured.finished).toBe(true);
+      });
+    } finally {
+      client?.destroy();
+      // Release a stalled fixture on failure so a cancellation regression cannot hang teardown.
+      releaseScan();
+      routeApp.server.closeAllConnections();
+      await routeService.dispose();
+      await routeApp.close();
+    }
+  });
+
   it("forwards a create's optional correlation token alongside the normalized cwd", async () => {
     const routeApp = Fastify({ logger: false });
     await routeApp.register(fastifyWebsocket);
@@ -1493,6 +1585,7 @@ class CapturingRouteSessionService implements SessionRouteService {
   readonly answerDialogCalls: { lookup: SessionRouteRef; dialogId: string; value: ExtensionDialogAnswer }[] = [];
   readonly cancelDialogCalls: { lookup: SessionRouteRef; dialogId: string }[] = [];
   readonly startCalls: { cwd: string; startupToken: string | undefined }[] = [];
+  readonly searchCalls: Parameters<SessionRouteService["search"]>[0][] = [];
   askError: Error | undefined;
   dialogError: Error | undefined;
   reloadError: Error | undefined;
@@ -1594,6 +1687,16 @@ class CapturingRouteSessionService implements SessionRouteService {
   start(cwd: string, options?: { startupToken?: string }): Promise<ClientSession> {
     this.startCalls.push({ cwd, startupToken: options?.startupToken });
     return Promise.resolve({ id: "session-1", path: "/tmp/session-1.jsonl", cwd, created: "2026-06-25T00:00:00.000Z", modified: "2026-06-25T00:00:00.000Z", messageCount: 0, firstMessage: "" });
+  }
+
+  search(request: Parameters<SessionRouteService["search"]>[0]): Promise<SessionSearchResponse> {
+    this.searchCalls.push(request);
+    return Promise.resolve({ results: [], truncated: false });
+  }
+
+  searchStream(request: Parameters<SessionRouteService["searchStream"]>[0]): AsyncGenerator<SessionSearchStreamEvent> {
+    this.searchCalls.push(request);
+    return routeSearchStream();
   }
 
   dismissWarning(lookup: SessionRouteRef, dismissId: string): Promise<SessionStatus> {
@@ -1752,6 +1855,10 @@ class RejectingSessionManager implements PiSessionManagerGateway {
     return Promise.resolve([]);
   }
 
+  listSearchCandidates() {
+    return Promise.resolve([]);
+  }
+
   create(): never {
     this.calls.create += 1;
     throw new Error("Session manager should not create sessions for invalid prompt payloads");
@@ -1774,6 +1881,15 @@ class RejectingSessionManager implements PiSessionManagerGateway {
     this.calls.open += 1;
     throw new Error("Session manager should not open sessions for invalid prompt payloads");
   }
+}
+
+function parseJsonLine(line: string): unknown {
+  return JSON.parse(line);
+}
+
+async function* routeSearchStream(): AsyncGenerator<SessionSearchStreamEvent> {
+  await Promise.resolve();
+  yield { type: "done", resultsCount: 0, scannedCount: 0, truncated: false };
 }
 
 function notificationSnapshot(ref: SessionRef): SessionNotificationInboxSnapshot {

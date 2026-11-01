@@ -6,6 +6,7 @@ import { ContentRendererHost } from "../../src/client/src/components/ContentRend
 import { PromptEditor } from "../../src/client/src/components/PromptEditor";
 import { MachineSwitcher } from "../../src/client/src/components/MachineSwitcher";
 import { ModalSurface } from "../../src/client/src/components/ModalSurface";
+import { SessionSearchDialog } from "../../src/client/src/components/SessionSearchDialog";
 import { MessageActionsMenu } from "../../src/client/src/components/chat/MessageActionsMenu";
 import { StatusBar } from "../../src/client/src/components/StatusBar";
 import { SessionNoticesPanel } from "../../src/client/src/components/SessionNoticesPanel";
@@ -56,6 +57,20 @@ function switcher(): MachineSwitcher {
   result.selected = local;
   result.onRemove = () => undefined;
   return result;
+}
+
+function openSessionFinder(): void {
+  const finder = new SessionSearchDialog();
+  finder.onCancel = () => { finder.remove(); };
+  finder.onOpenSession = (result) => { document.body.dataset["openedSearchSession"] = result.session.id; finder.remove(); };
+  finder.performTitleSearch = (_query, _scope, onUpdate) => {
+    onUpdate({ results: Array.from({ length: 51 }, (_, index) => ({
+      session: { id: `full-session-${String(index)}`, path: `/s${String(index)}.jsonl`, cwd: "/repo", created: "2026-10-21T00:00:00Z", modified: "2026-10-21T00:00:00Z", messageCount: 1, firstMessage: `Session ${String(index)}` },
+      matches: [], totalMatches: 0,
+    })), truncated: false }, 51);
+    return { promise: Promise.resolve(), abort: () => undefined };
+  };
+  application.append(finder);
 }
 
 let modalNumber = 0;
@@ -114,6 +129,7 @@ document.body.append(root);
 render(html`
   <div class="toolbar">
     <button @click=${openModal}>Open dialog</button>
+    <button @click=${openSessionFinder}>Open session finder</button>
     <button @click=${openPluginModal}>Open plugin dialog</button>
     <button @click=${() => { layout.sending = !layout.sending; }}>Toggle activity</button>
     <button @click=${() => { layout.toggleAttribute("hidden"); }}>Toggle conversation</button>

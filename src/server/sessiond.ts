@@ -92,6 +92,7 @@ import { registerPluginBackendResourceRoutes } from "./sessiond/pluginBackendRes
 import { registerPairedPluginBackendRoutes } from "./sessiond/pluginBackendRoutes.js";
 import { registerWorkspaceRemovalRoutes } from "./sessiond/workspaceRemovalRoutes.js";
 import { createWorkspaceProviderRuntimeSnapshot } from "./workspaces/workspaceCatalog.js";
+import { mapWithConcurrency } from "../shared/mapWithConcurrency.js";
 import { WorkspaceRemovalService } from "./workspaces/workspaceRemovalService.js";
 import { createConfiguredMediaStore } from "./media/configuredMediaStore.js";
 import { createMediaReferenceExtension } from "./media/mediaReferenceExtension.js";
@@ -399,6 +400,14 @@ async function createSessionDaemonRuntime() {
         if (hasNewCompletion) projectLifecycle.scheduleCleanup();
       },
       catalogRefreshStatus: catalogRefresher,
+      listSearchWorkspaceCwds: async (signal) => {
+        const resolutions = await mapWithConcurrency(await projects.list(), 4, async (project) => {
+          const resolution = await workspaceProviders.resolve(project, signal);
+          if (resolution.status === "degraded") throw new Error(`Workspace discovery failed for ${project.name}`);
+          return resolution;
+        }, signal);
+        return [...new Set(resolutions.flatMap((resolution) => resolution.workspaces.map((workspace) => workspace.path)))];
+      },
       sessionManager: createPiSessionManagerGateway(sessionManagerOptions, sessionDirResolver),
     }));
     sessionsForFailedConstruction = sessions;

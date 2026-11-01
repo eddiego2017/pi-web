@@ -88,6 +88,8 @@ import type {
   SessionNotificationDismissAllRequest,
   SessionNotificationDismissRequest,
   SessionNotificationInboxSnapshot,
+  SessionSearchResponse,
+  SessionSearchStreamEvent,
   SessionModelScopeMode,
   SessionUnreadAcknowledgeRequest,
   SessionUnreadCatalogSnapshot,
@@ -128,6 +130,7 @@ import {
 import { plainTextTheme } from "./plainTextTheme.js";
 import { projectTranscriptMarkdown } from "./transcriptMarkdown.js";
 import { SessionUnreadStore, type SessionUnreadMutation } from "./sessionUnreadStore.js";
+import { searchSessions, searchSessionsStream, type SessionSearchRequest } from "./sessionSearchService.js";
 import { applyEnabledModelToggle, catalogWithEnabledFirst, modelScopeId, persistedEnabledModelPatterns, resolveEnabledModelIds, resolveSessionModelOptions, scopedModelsFromEnabledIds, type EnabledModelCatalogEntry } from "./sessionModelScope.js";
 
 /**
@@ -432,6 +435,8 @@ export interface PiSessionManagerGateway {
    * bodies or building a full workspace transcript listing.
    */
   resolveSessionFile(cwd: string, sessionId: string): Promise<ResolvedSessionFile | undefined>;
+  /** Search projection of the same SessionSummaryScanner and memo as listing. */
+  listSearchCandidates?(cwd: string, signal?: AbortSignal): Promise<Omit<PiSessionListEntry, "allMessagesText">[]>;
   /**
    * Drop any cached listing summary for a session file that was rewritten in
    * place (detach clears the header while keeping the inode): file identity
@@ -1205,6 +1210,8 @@ export interface PiSessionServiceDependencies {
    * a session is being constructed. Omit to report the startup phase alone.
    */
   catalogRefreshStatus?: CatalogRefreshStatus;
+  /** Provider-authoritative live workspace paths used by all-workspace search. */
+  listSearchWorkspaceCwds?: (signal?: AbortSignal) => Promise<readonly string[]>;
   /**
    * Live global config reader for attachments and automatic session naming.
    * Read fresh at request time so Settings edits apply without a daemon restart.
@@ -1314,6 +1321,7 @@ export class PiSessionService implements SessionRouteService {
   /** The parked extension Promise resolvers behind the store's open dialogs. */
   private readonly dialogWaiters = new ExtensionDialogWaiters();
   private readonly catalogRefreshStatus: CatalogRefreshStatus | undefined;
+  private readonly listSearchWorkspaceCwds: ((signal?: AbortSignal) => Promise<readonly string[]>) | undefined;
   private readonly config: Pick<PiWebConfigService, "read"> | undefined;
   private readonly sessionPins: PiSessionServiceDependencies["sessionPins"];
   private readonly unreadPublicationRetryInitialMs: number;
@@ -1347,6 +1355,7 @@ export class PiSessionService implements SessionRouteService {
     this.pendingExtensionDialogStore = deps.pendingExtensionDialogStore ?? new PendingExtensionDialogStore();
     this.extensionDialogsTimeoutMs = deps.extensionDialogsTimeoutMs ?? DEFAULT_EXTENSION_DIALOGS_TIMEOUT_MS;
     this.catalogRefreshStatus = deps.catalogRefreshStatus;
+    this.listSearchWorkspaceCwds = deps.listSearchWorkspaceCwds;
     this.config = deps.config;
     this.unreadPublicationRetryInitialMs = Math.max(
       0,
@@ -3343,6 +3352,22 @@ export class PiSessionService implements SessionRouteService {
       this.publishActivity(session, { kind: "bashFailed" }, "error", message);
       this.publishStatus(session);
     });
+  }
+
+  search(request: SessionSearchRequest): Promise<SessionSearchResponse> {
+    return searchSessions(this.searchSources(), request);
+  }
+
+  searchStream(request: SessionSearchRequest): AsyncGenerator<SessionSearchStreamEvent> {
+    return searchSessionsStream(this.searchSources(), request);
+  }
+
+  private searchSources() {
+    return {
+      listCandidates: (cwd: string, signal?: AbortSignal) => this.sessionManager.listSearchCandidates?.(cwd, signal) ?? this.sessionManager.list(cwd),
+      ...(this.listSearchWorkspaceCwds === undefined ? {} : { listWorkspaceCwds: this.listSearchWorkspaceCwds }),
+      listArchived: () => this.archiveStore.list(),
+    };
   }
 
   async runCommand(ref: PiSessionRef, text: string): Promise<ClientCommandResult> {
