@@ -12,7 +12,7 @@ beforeEach(async () => {
   app = Fastify({ logger: false });
   publishRealtime = vi.fn<(event: AppTabsUpdatedEvent) => void>();
   publisher = { publishRealtime };
-  registerAppTabsRoutes(app, new AppTabsStore(), publisher, "/api");
+  registerAppTabsRoutes(app, new AppTabsStore("daemon-a"), publisher, "/api");
   await app.ready();
 });
 
@@ -25,19 +25,20 @@ describe("app tabs routes", () => {
     const response = await app.inject({ method: "GET", url: "/api/tabs" });
 
     expect(response.statusCode).toBe(200);
-    expect(response.json<AppTabsSnapshot>()).toEqual({ revision: 0, tabs: [] });
+    expect(response.json<AppTabsSnapshot>()).toEqual({ epoch: "daemon-a", revision: 0, tabs: [] });
   });
 
   it("replaces tabs and publishes the accepted revision", async () => {
     const response = await app.inject({
       method: "PUT",
       url: "/api/tabs",
-      payload: { baseRevision: 0, tabs: [appTab("tab-1")] },
+      payload: { baseEpoch: "daemon-a", baseRevision: 0, tabs: [appTab("tab-1")] },
     });
 
     expect(response.statusCode).toBe(200);
     expect(response.json<AppTabsReplaceResponse>()).toEqual({
       accepted: true,
+      epoch: "daemon-a",
       revision: 1,
       tabs: [appTab("tab-1")],
     });
@@ -48,37 +49,54 @@ describe("app tabs routes", () => {
     }]]);
 
     const snapshotResponse = await app.inject({ method: "GET", url: "/api/tabs" });
-    expect(snapshotResponse.json<AppTabsSnapshot>()).toEqual({ revision: 1, tabs: [appTab("tab-1")] });
+    expect(snapshotResponse.json<AppTabsSnapshot>()).toEqual({ epoch: "daemon-a", revision: 1, tabs: [appTab("tab-1")] });
   });
 
-  it("returns the authoritative snapshot on conflict without publishing", async () => {
+  it.each([
+    { baseEpoch: "daemon-a", baseRevision: 0 },
+    { baseEpoch: "retired-daemon", baseRevision: 1 },
+  ])("returns the authoritative snapshot on conflict without publishing ($baseEpoch:$baseRevision)", async (base) => {
     await app.inject({
       method: "PUT",
       url: "/api/tabs",
-      payload: { baseRevision: 0, tabs: [appTab("tab-1")] },
+      payload: { baseEpoch: "daemon-a", baseRevision: 0, tabs: [appTab("tab-1")] },
     });
     publishRealtime.mockClear();
 
     const response = await app.inject({
       method: "PUT",
       url: "/api/tabs",
-      payload: { baseRevision: 0, tabs: [appTab("stale-tab")] },
+      payload: { ...base, tabs: [appTab("stale-tab")] },
     });
 
     expect(response.statusCode).toBe(200);
     expect(response.json<AppTabsReplaceResponse>()).toEqual({
       accepted: false,
+      epoch: "daemon-a",
       revision: 1,
       tabs: [appTab("tab-1")],
     });
     expect(publishRealtime).not.toHaveBeenCalled();
   });
 
+  it("rejects legacy epoch-less writes instead of accepting a coincidentally matching revision", async () => {
+    const response = await app.inject({
+      method: "PUT",
+      url: "/api/tabs",
+      payload: { baseRevision: 0, tabs: [appTab("legacy")] },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(publishRealtime).not.toHaveBeenCalled();
+    const snapshotResponse = await app.inject({ method: "GET", url: "/api/tabs" });
+    expect(snapshotResponse.json<AppTabsSnapshot>()).toEqual({ epoch: "daemon-a", revision: 0, tabs: [] });
+  });
+
   it("rejects malformed replacements without changing or publishing state", async () => {
     const response = await app.inject({
       method: "PUT",
       url: "/api/tabs",
-      payload: { baseRevision: 0, tabs: [{ ...appTab("tab-1"), navigation: null }] },
+      payload: { baseEpoch: "daemon-a", baseRevision: 0, tabs: [{ ...appTab("tab-1"), navigation: null }] },
     });
 
     expect(response.statusCode).toBe(400);
@@ -86,7 +104,7 @@ describe("app tabs routes", () => {
     expect(publishRealtime).not.toHaveBeenCalled();
 
     const snapshotResponse = await app.inject({ method: "GET", url: "/api/tabs" });
-    expect(snapshotResponse.json<AppTabsSnapshot>()).toEqual({ revision: 0, tabs: [] });
+    expect(snapshotResponse.json<AppTabsSnapshot>()).toEqual({ epoch: "daemon-a", revision: 0, tabs: [] });
   });
 });
 

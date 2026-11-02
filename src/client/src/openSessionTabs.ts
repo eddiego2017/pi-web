@@ -51,7 +51,11 @@ export class AppTabStore {
   private serverTabs: AppTab[] = [];
   private tabs: AppTab[] = [];
   private activeTabId = "";
+  private epoch = "";
+  private readonly retiredEpochs = new Set<string>();
   private revision = 0;
+  private requestSequence = 0;
+  private installedRequestSequence = 0;
   private loaded = false;
   private pending: TabMutation[] = [];
   private syncPromise: Promise<void> | undefined;
@@ -75,8 +79,9 @@ export class AppTabStore {
       return this.state();
     }
     const before = this.state();
+    const requestSequence = ++this.requestSequence;
     const snapshot = await this.api.snapshot();
-    this.installServerSnapshot(snapshot);
+    this.installServerSnapshot(snapshot, requestSequence);
     this.notifyIfChanged(before);
     this.scheduleSync();
     return this.state();
@@ -192,8 +197,16 @@ export class AppTabStore {
     return this.state();
   }
 
-  private installServerSnapshot(snapshot: AppTabsSnapshot): void {
-    if (!Number.isSafeInteger(snapshot.revision) || snapshot.revision < this.revision) return;
+  private installServerSnapshot(snapshot: AppTabsSnapshot, requestSequence: number, acknowledgedCount = 0): void {
+    // Revisions order snapshots only within an epoch. Request order also keeps
+    // a late read from joining an obsolete daemon after a newer read or write.
+    if (requestSequence < this.installedRequestSequence || this.retiredEpochs.has(snapshot.epoch)) return;
+    if (!Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0) return;
+    if (snapshot.epoch === this.epoch && snapshot.revision < this.revision) return;
+    if (snapshot.epoch !== this.epoch && this.epoch !== "") this.retiredEpochs.add(this.epoch);
+    this.installedRequestSequence = requestSequence;
+    this.pending.splice(0, acknowledgedCount);
+    this.epoch = snapshot.epoch;
     this.revision = snapshot.revision;
     this.serverTabs = snapshot.tabs.map(parseServerTab).filter((tab): tab is AppTab => tab !== undefined);
     this.tabs = this.pending.reduce((tabs, mutation) => mutation(tabs), this.serverTabs.map(cloneAppTab));
@@ -226,10 +239,10 @@ export class AppTabStore {
   private async syncPending(): Promise<void> {
     while (this.pending.length > 0) {
       const sentCount = this.pending.length;
-      const response = await this.api.replace({ baseRevision: this.revision, tabs: this.tabs.map(cloneAppTab) });
+      const requestSequence = ++this.requestSequence;
+      const response = await this.api.replace({ baseEpoch: this.epoch, baseRevision: this.revision, tabs: this.tabs.map(cloneAppTab) });
       const before = this.state();
-      if (response.accepted) this.pending.splice(0, sentCount);
-      this.installServerSnapshot(response);
+      this.installServerSnapshot(response, requestSequence, response.accepted ? sentCount : 0);
       this.notifyIfChanged(before);
     }
   }

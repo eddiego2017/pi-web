@@ -20,8 +20,9 @@ async function ready(page: Page): Promise<void> {
 async function mount(page: Page, tabs = [tab("alpha", alphaLabel), tab("beta", "Beta"), tab("gamma", "Gamma")]) {
   // One deterministic API boundary shared by separate pages, not fake stores or
   // a second tab-selection algorithm. Refresh is explicit: no daemon/socket.
+  const epoch = "fixture-daemon";
   let revision = 1;
-  let snapshot = JSON.stringify({ revision, tabs });
+  let snapshot = JSON.stringify({ epoch, revision, tabs });
   const writes: unknown[] = [];
   await page.context().route("**/favicon.svg", (route) => route.fulfill({
     contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"></svg>',
@@ -34,12 +35,12 @@ async function mount(page: Page, tabs = [tab("alpha", alphaLabel), tab("beta", "
     }
     if (method !== "PUT") throw new Error(`Unexpected tabs method: ${method}`);
     const body: unknown = route.request().postDataJSON();
-    if (typeof body !== "object" || body === null || !("baseRevision" in body) || !("tabs" in body) || !Array.isArray(body.tabs)) {
+    if (typeof body !== "object" || body === null || !("baseEpoch" in body) || !("baseRevision" in body) || !("tabs" in body) || !Array.isArray(body.tabs)) {
       throw new Error("Invalid tabs replacement");
     }
     writes.push(body);
-    const accepted = body.baseRevision === revision;
-    if (accepted) snapshot = JSON.stringify({ revision: ++revision, tabs: body.tabs });
+    const accepted = body.baseEpoch === epoch && body.baseRevision === revision;
+    if (accepted) snapshot = JSON.stringify({ epoch, revision: ++revision, tabs: body.tabs });
     const current: unknown = JSON.parse(snapshot);
     if (typeof current !== "object" || current === null) throw new Error("Invalid fixture snapshot");
     await route.fulfill({ json: { ...current, accepted } });

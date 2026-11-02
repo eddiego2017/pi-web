@@ -51,17 +51,18 @@ describe("shared app tabs API", () => {
   it("reads and replaces the daemon-owned tab list through the local endpoint", async () => {
     const tab = { id: "tab-1", machineId: "local", machineName: "local", navigation: { machineId: "local", surface: {} } };
     const fetchMock = stubSequenceFetch([
-      jsonResponse({ revision: 2, tabs: [tab] }),
-      jsonResponse({ accepted: true, revision: 3, tabs: [tab] }),
+      jsonResponse({ epoch: "daemon-a", revision: 2, tabs: [tab] }),
+      jsonResponse({ accepted: true, epoch: "daemon-a", revision: 3, tabs: [tab] }),
     ]);
 
-    await expect(tabsApi.snapshot()).resolves.toEqual({ revision: 2, tabs: [tab] });
-    await expect(tabsApi.replace({ baseRevision: 2, tabs: [tab] })).resolves.toEqual({ accepted: true, revision: 3, tabs: [tab] });
+    await expect(tabsApi.snapshot()).resolves.toEqual({ epoch: "daemon-a", revision: 2, tabs: [tab] });
+    await expect(tabsApi.replace({ baseEpoch: "daemon-a", baseRevision: 2, tabs: [tab] })).resolves.toEqual({ accepted: true, epoch: "daemon-a", revision: 3, tabs: [tab] });
 
     expect(fetchCall(fetchMock, 0)[0]).toBe("https://pi.example.test/api/tabs");
     expect(fetchCall(fetchMock, 0)[1]?.cache).toBe("no-store");
     expect(fetchCall(fetchMock, 1)[0]).toBe("https://pi.example.test/api/tabs");
     expect(fetchCall(fetchMock, 1)[1]?.method).toBe("PUT");
+    expect(JSON.parse(requestBody(fetchCall(fetchMock, 1)[1]))).toEqual({ baseEpoch: "daemon-a", baseRevision: 2, tabs: [tab] });
   });
 });
 

@@ -299,7 +299,7 @@ function selectSessionForPolling(app: PiWebApp, isStreaming = false): void {
  */
 function stubBackgroundRefreshes(app: PiWebApp): void {
   vi.spyOn(navigationOrderPort, "load").mockResolvedValue({ ids: [], revision: 0 });
-  vi.spyOn(tabsApi, "snapshot").mockResolvedValue({ revision: 0, tabs: [] });
+  vi.spyOn(tabsApi, "snapshot").mockResolvedValue({ epoch: "daemon-a", revision: 0, tabs: [] });
   const result = () => Promise.resolve();
   for (const name of [
     "refreshMachineStatusSnapshots",
