@@ -671,14 +671,16 @@ export interface AppTabDto {
   navigation: AppTabNavigationDto;
 }
 
-/** Daemon-owned shared tab list; revision is monotonic per daemon lifetime. */
+/** Daemon-owned shared tab list; revision is monotonic only within an epoch. */
 export interface AppTabsSnapshot {
+  epoch: string;
   revision: number;
   tabs: AppTabDto[];
 }
 
 /** Compare-and-set replacement of the whole tab list. */
 export interface AppTabsReplaceRequest {
+  baseEpoch: string;
   baseRevision: number;
   tabs: AppTabDto[];
 }
@@ -694,7 +696,7 @@ export interface AppTabsUpdatedEvent {
 }
 
 export interface AppTabsReplaceResponse extends AppTabsSnapshot {
-  /** False when `baseRevision` lost the compare-and-set race. */
+  /** False when `baseEpoch` or `baseRevision` no longer matches. */
   accepted: boolean;
 }
 

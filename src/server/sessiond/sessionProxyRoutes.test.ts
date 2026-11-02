@@ -161,13 +161,13 @@ describe("machine-scoped session proxy routes", () => {
 
   it("forwards shared tab snapshots and replacements through the session daemon", async () => {
     const snapshot = await app.inject({ method: "GET", url: "/api/machines/local/tabs" });
-    const replacement = await app.inject({ method: "PUT", url: "/api/machines/local/tabs", payload: { baseRevision: 0, tabs: [] } });
+    const replacement = await app.inject({ method: "PUT", url: "/api/machines/local/tabs", payload: { baseEpoch: "daemon-a", baseRevision: 0, tabs: [] } });
 
     expect(snapshot.statusCode).toBe(200);
     expect(replacement.statusCode).toBe(200);
     expect(daemon.requests).toEqual([
       { method: "GET", path: "/tabs", body: undefined },
-      { method: "PUT", path: "/tabs", body: { baseRevision: 0, tabs: [] } },
+      { method: "PUT", path: "/tabs", body: { baseEpoch: "daemon-a", baseRevision: 0, tabs: [] } },
     ]);
   });
 

@@ -10,10 +10,10 @@ import { AppTabsStore, parseAppTabsReplaceRequest } from "./appTabsStore.js";
 
 describe("AppTabsStore", () => {
   it("starts empty and clones replacements and snapshots", () => {
-    const store = new AppTabsStore();
-    const request: AppTabsReplaceRequest = { baseRevision: 0, tabs: [appTab("tab-1")] };
+    const store = new AppTabsStore("daemon-a");
+    const request: AppTabsReplaceRequest = { baseEpoch: "daemon-a", baseRevision: 0, tabs: [appTab("tab-1")] };
 
-    expect(store.snapshot()).toEqual({ revision: 0, tabs: [] });
+    expect(store.snapshot()).toEqual({ epoch: "daemon-a", revision: 0, tabs: [] });
 
     const result = store.replace(request);
     const requestTab = firstTab(request.tabs);
@@ -28,18 +28,18 @@ describe("AppTabsStore", () => {
     tags.push("mutated-snapshot");
 
     expect(result.accepted).toBe(true);
-    expect(store.snapshot()).toEqual({ revision: 1, tabs: [appTab("tab-1")] });
+    expect(store.snapshot()).toEqual({ epoch: "daemon-a", revision: 1, tabs: [appTab("tab-1")] });
   });
 
   it("accepts a matching revision and rejects a stale compare-and-set without changing state", () => {
-    const store = new AppTabsStore();
+    const store = new AppTabsStore("daemon-a");
 
-    expect(store.replace({ baseRevision: 0, tabs: [appTab("tab-1")] })).toMatchObject({
+    expect(store.replace({ baseEpoch: "daemon-a", baseRevision: 0, tabs: [appTab("tab-1")] })).toMatchObject({
       accepted: true,
       snapshot: { revision: 1, tabs: [{ id: "tab-1" }] },
     });
 
-    const conflict = store.replace({ baseRevision: 0, tabs: [appTab("stale-tab")] });
+    const conflict = store.replace({ baseEpoch: "daemon-a", baseRevision: 0, tabs: [appTab("stale-tab")] });
 
     expect(conflict).toMatchObject({
       accepted: false,
@@ -49,13 +49,37 @@ describe("AppTabsStore", () => {
   });
 });
 
+describe("AppTabsStore epochs", () => {
+  it("rejects an old epoch even when the restarted store has the same revision", () => {
+    const previous = new AppTabsStore();
+    const restarted = new AppTabsStore();
+    const before = restarted.snapshot();
+
+    expect(before.epoch).not.toBe(previous.snapshot().epoch);
+    expect(before.epoch).not.toBe("");
+    expect(restarted.replace({ baseEpoch: previous.snapshot().epoch, baseRevision: before.revision, tabs: [appTab("stale")] })).toEqual({
+      accepted: false,
+      snapshot: before,
+    });
+    expect(restarted.snapshot()).toEqual(before);
+    expect(restarted.replace({ baseEpoch: before.epoch, baseRevision: before.revision, tabs: [appTab("current")] })).toMatchObject({
+      accepted: true,
+      snapshot: { epoch: before.epoch, revision: 1, tabs: [{ id: "current" }] },
+    });
+  });
+});
+
 describe("parseAppTabsReplaceRequest", () => {
   it("round-trips contribution-owned file and terminal state without sharing query arrays", () => {
     const tab = appTab("tab-1");
-    const parsed = parseAppTabsReplaceRequest({ baseRevision: 0, tabs: [tab] });
-    expect(parsed.tabs).toEqual([tab]);
+    const parsed = parseAppTabsReplaceRequest({ baseEpoch: "daemon-a", baseRevision: 0, tabs: [tab] });
+    expect(parsed).toEqual({ baseEpoch: "daemon-a", baseRevision: 0, tabs: [tab] });
     expect(firstTab(parsed.tabs).navigation.surface.contributionQuery?.["pi-web.files.workspace.files--tag"])
       .not.toBe(tab.navigation.surface.contributionQuery?.["pi-web.files.workspace.files--tag"]);
+  });
+
+  it.each([undefined, null, "", 42, "x".repeat(APP_TAB_ID_MAX_LENGTH + 1)])("rejects a missing or invalid epoch: %j", (baseEpoch) => {
+    expect(() => parseAppTabsReplaceRequest({ baseEpoch, baseRevision: 0, tabs: [] })).toThrow("baseEpoch");
   });
 
   it.each([
@@ -65,6 +89,7 @@ describe("parseAppTabsReplaceRequest", () => {
   ])("rejects invalid contribution query state: %j", (contributionQuery) => {
     const tab = appTab("tab-1");
     expect(() => parseAppTabsReplaceRequest({
+      baseEpoch: "daemon-a",
       baseRevision: 0,
       tabs: [{ ...tab, navigation: { ...tab.navigation, surface: { contributionQuery } } }],
     })).toThrow();
@@ -72,6 +97,7 @@ describe("parseAppTabsReplaceRequest", () => {
 
   it("rejects duplicate tab ids", () => {
     expect(() => parseAppTabsReplaceRequest({
+      baseEpoch: "daemon-a",
       baseRevision: 0,
       tabs: [appTab("duplicate"), appTab("duplicate")],
     })).toThrow("tabs must have unique ids");
@@ -80,12 +106,14 @@ describe("parseAppTabsReplaceRequest", () => {
   it("enforces tab count and string length limits", () => {
     const tooManyTabs = Array.from({ length: APP_TABS_LIMIT + 1 }, (_, index) => appTab(`tab-${String(index)}`));
 
-    expect(() => parseAppTabsReplaceRequest({ baseRevision: 0, tabs: tooManyTabs })).toThrow("tabs exceeds the tab limit");
+    expect(() => parseAppTabsReplaceRequest({ baseEpoch: "daemon-a", baseRevision: 0, tabs: tooManyTabs })).toThrow("tabs exceeds the tab limit");
     expect(() => parseAppTabsReplaceRequest({
+      baseEpoch: "daemon-a",
       baseRevision: 0,
       tabs: [appTab("x".repeat(APP_TAB_ID_MAX_LENGTH + 1))],
     })).toThrow("Tab id exceeds its length limit");
     expect(() => parseAppTabsReplaceRequest({
+      baseEpoch: "daemon-a",
       baseRevision: 0,
       tabs: [{ ...appTab("tab-1"), machineName: "x".repeat(APP_TAB_STRING_MAX_LENGTH + 1) }],
     })).toThrow("Tab machineName exceeds its length limit");
@@ -94,12 +122,13 @@ describe("parseAppTabsReplaceRequest", () => {
   it.each([
     {
       name: "missing navigation",
-      request: { baseRevision: 0, tabs: [{ ...appTab("tab-1"), navigation: undefined }] },
+      request: { baseEpoch: "daemon-a", baseRevision: 0, tabs: [{ ...appTab("tab-1"), navigation: undefined }] },
       error: "Tab navigation must be an object",
     },
     {
       name: "a navigation for another machine",
       request: {
+        baseEpoch: "daemon-a",
         baseRevision: 0,
         tabs: [{ ...appTab("tab-1"), navigation: { ...appTab("tab-1").navigation, machineId: "other" } }],
       },
@@ -108,6 +137,7 @@ describe("parseAppTabsReplaceRequest", () => {
     {
       name: "navigation with a different session",
       request: {
+        baseEpoch: "daemon-a",
         baseRevision: 0,
         tabs: [{ ...appTab("tab-1"), navigation: { ...appTab("tab-1").navigation, sessionId: "other" } }],
       },
@@ -116,6 +146,7 @@ describe("parseAppTabsReplaceRequest", () => {
     {
       name: "an array surface",
       request: {
+        baseEpoch: "daemon-a",
         baseRevision: 0,
         tabs: [{ ...appTab("tab-1"), navigation: { ...appTab("tab-1").navigation, surface: [] } }],
       },
@@ -124,6 +155,7 @@ describe("parseAppTabsReplaceRequest", () => {
     {
       name: "an empty navigation machine id",
       request: {
+        baseEpoch: "daemon-a",
         baseRevision: 0,
         tabs: [{ ...appTab("tab-1"), navigation: { ...appTab("tab-1").navigation, machineId: "" } }],
       },

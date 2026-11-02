@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   APP_TAB_ID_MAX_LENGTH,
   APP_TAB_STRING_MAX_LENGTH,
@@ -19,19 +20,21 @@ export interface AppTabsReplaceResult {
  * convenience state, so a daemon restart starting from an empty list is
  * acceptable and avoids any persistence machinery.
  *
- * Clients replace the whole list through a compare-and-set on `revision`;
+ * Clients replace the whole list through a compare-and-set on epoch + revision;
  * a losing writer receives the current snapshot and reapplies its change.
  */
 export class AppTabsStore {
   private revision = 0;
   private tabs: AppTabDto[] = [];
 
+  constructor(private readonly epoch: string = randomUUID()) {}
+
   snapshot(): AppTabsSnapshot {
-    return { revision: this.revision, tabs: this.tabs.map(cloneTab) };
+    return { epoch: this.epoch, revision: this.revision, tabs: this.tabs.map(cloneTab) };
   }
 
   replace(request: AppTabsReplaceRequest): AppTabsReplaceResult {
-    if (request.baseRevision !== this.revision) return { accepted: false, snapshot: this.snapshot() };
+    if (request.baseEpoch !== this.epoch || request.baseRevision !== this.revision) return { accepted: false, snapshot: this.snapshot() };
     if (!Number.isSafeInteger(this.revision + 1)) throw new Error("App tabs revision exhausted");
     this.revision += 1;
     this.tabs = request.tabs.map(cloneTab);
@@ -41,6 +44,7 @@ export class AppTabsStore {
 
 export function parseAppTabsReplaceRequest(value: unknown): AppTabsReplaceRequest {
   const record = requireRecord(value, "Tabs request must be an object");
+  const baseEpoch = requireBoundedString(record, "baseEpoch", APP_TAB_ID_MAX_LENGTH);
   const baseRevision = record["baseRevision"];
   if (typeof baseRevision !== "number" || !Number.isSafeInteger(baseRevision) || baseRevision < 0) {
     throw new Error("baseRevision must be a non-negative safe integer");
@@ -51,7 +55,7 @@ export function parseAppTabsReplaceRequest(value: unknown): AppTabsReplaceReques
   const tabs = rawTabs.map(parseTab);
   const ids = new Set(tabs.map((tab) => tab.id));
   if (ids.size !== tabs.length) throw new Error("tabs must have unique ids");
-  return { baseRevision, tabs };
+  return { baseEpoch, baseRevision, tabs };
 }
 
 function parseTab(value: unknown): AppTabDto {

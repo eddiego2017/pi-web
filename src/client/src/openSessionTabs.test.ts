@@ -15,6 +15,7 @@ describe("AppTabStore", () => {
     await vi.waitFor(() => { expect(api.requests).toHaveLength(1); });
 
     expect(api.requests[0]).toEqual({
+      baseEpoch: "daemon-a",
       baseRevision: 0,
       tabs: [expect.objectContaining({ id: "tab-one" }), expect.objectContaining({ id: "tab-two" })],
     });
@@ -22,7 +23,7 @@ describe("AppTabStore", () => {
   });
 
   it("loads an authoritative server snapshot without browser persistence", async () => {
-    const api = controlledApi({ revision: 3, tabs: [appTab("server-tab", location("one"))] });
+    const api = controlledApi({ epoch: "daemon-a", revision: 3, tabs: [appTab("server-tab", location("one"))] });
     const store = new AppTabStore({ api });
 
     await store.refresh();
@@ -30,20 +31,125 @@ describe("AppTabStore", () => {
     expect(store.state()).toMatchObject({ activeTabId: "server-tab", tabs: [{ id: "server-tab", sessionId: "one" }] });
   });
 
-  it("rejects a late older snapshot without changing the window's active tab", async () => {
+  it.each([
+    { epoch: "daemon-a", revision: 1 },
+    { epoch: "daemon-a", revision: 9 },
+    { epoch: "retired-daemon", revision: 9 },
+    { epoch: "other-daemon", revision: 0 },
+  ])("rejects a late older request ($epoch:$revision) without changing the window's active tab", async (stale) => {
     let finishOlder: ((snapshot: AppTabsSnapshot) => void) | undefined;
     const older = new Promise<AppTabsSnapshot>((resolve) => { finishOlder = resolve; });
     let reads = 0;
     const api: AppTabsApi = {
-      snapshot: () => ++reads === 1 ? older : Promise.resolve({ revision: 2, tabs: [appTab("newer", location("two"))] }),
+      snapshot: () => ++reads === 1 ? older : Promise.resolve({ epoch: "daemon-a", revision: 2, tabs: [appTab("newer", location("two"))] }),
       replace: () => Promise.reject(new Error("Unexpected mutation")),
     };
     const store = new AppTabStore({ api });
     const staleRefresh = store.refresh();
     await store.refresh();
-    finishOlder?.({ revision: 1, tabs: [appTab("older", location("one"))] });
+    finishOlder?.({ ...stale, tabs: [appTab("older", location("one"))] });
     await staleRefresh;
     expect(store.state()).toMatchObject({ activeTabId: "newer", tabs: [{ id: "newer", sessionId: "two" }] });
+  });
+
+  it("ignores lower revisions within an epoch but refreshes an empty restarted daemon", async () => {
+    const snapshots: AppTabsSnapshot[] = [
+      { epoch: "daemon-a", revision: 8, tabs: [appTab("committed", location("one"))] },
+      { epoch: "daemon-a", revision: 7, tabs: [] },
+      { epoch: "daemon-b", revision: 0, tabs: [] },
+    ];
+    const replace = vi.fn(() => Promise.reject(new Error("Unexpected mutation")));
+    const api: AppTabsApi = {
+      snapshot: () => {
+        const snapshot = snapshots.shift();
+        if (snapshot === undefined) throw new Error("Unexpected read");
+        return Promise.resolve(snapshot);
+      },
+      replace,
+    };
+    const onRemoteChange = vi.fn();
+    const store = new AppTabStore({ api, onRemoteChange });
+    await store.refresh();
+    await store.refresh();
+    expect(store.state().tabs.map((tab) => tab.id)).toEqual(["committed"]);
+
+    await store.refresh();
+
+    expect(store.state()).toEqual({ tabs: [], activeTabId: "" });
+    expect(onRemoteChange).toHaveBeenLastCalledWith({ tabs: [], activeTabId: "" });
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it("rebases only pending changes after a daemon restart and rejects a late pre-restart read", async () => {
+    let finishOlder: ((snapshot: AppTabsSnapshot) => void) | undefined;
+    const older = new Promise<AppTabsSnapshot>((resolve) => { finishOlder = resolve; });
+    const committed = appTab("committed", location("committed"));
+    const requests: AppTabsReplaceRequest[] = [];
+    let reads = 0;
+    const api: AppTabsApi = {
+      snapshot: () => ++reads === 1 ? Promise.resolve({ epoch: "daemon-a", revision: 8, tabs: [committed] }) : older,
+      replace: (request) => {
+        requests.push(request);
+        // Bound the original infinite stale-CAS retry failure.
+        if (requests.length > 3) return Promise.reject(new Error("CAS did not converge"));
+        if (request.baseEpoch !== "daemon-b") return Promise.resolve({ accepted: false, epoch: "daemon-b", revision: 0, tabs: [] });
+        return Promise.resolve({ accepted: true, epoch: "daemon-b", revision: request.baseRevision + 1, tabs: request.tabs });
+      },
+    };
+    const onBackgroundError = vi.fn();
+    const store = new AppTabStore({ api, createId: idSequence("pending", "next"), onBackgroundError });
+    await store.refresh();
+    const staleRefresh = store.refresh();
+    store.create(location("local"));
+    await vi.waitFor(() => { expect(requests).toHaveLength(2); });
+
+    expect(requests[0]).toMatchObject({ baseEpoch: "daemon-a", baseRevision: 8, tabs: [{ id: "committed" }, { id: "pending" }] });
+    expect(requests[1]).toMatchObject({ baseEpoch: "daemon-b", baseRevision: 0, tabs: [{ id: "pending" }] });
+    finishOlder?.({ epoch: "daemon-a", revision: 99, tabs: [committed] });
+    await staleRefresh;
+    expect(store.state()).toMatchObject({ activeTabId: "pending", tabs: [{ id: "pending" }] });
+    expect(store.state().tabs).toHaveLength(1);
+
+    store.create(location("next"));
+    await vi.waitFor(() => { expect(requests).toHaveLength(3); });
+    expect(requests[2]).toMatchObject({ baseEpoch: "daemon-b", baseRevision: 1, tabs: [{ id: "pending" }, { id: "next" }] });
+    expect(onBackgroundError).not.toHaveBeenCalled();
+  });
+
+  it("retries a mutation acknowledged by a retired daemon after a concurrent refresh discovers the restart", async () => {
+    let finishRefresh: ((snapshot: AppTabsSnapshot) => void) | undefined;
+    const refreshSnapshot = new Promise<AppTabsSnapshot>((resolve) => { finishRefresh = resolve; });
+    let finishReplace: ((response: AppTabsReplaceResponse) => void) | undefined;
+    const oldResponse = new Promise<AppTabsReplaceResponse>((resolve) => { finishReplace = resolve; });
+    const committed = appTab("committed", location("committed"));
+    const requests: AppTabsReplaceRequest[] = [];
+    let reads = 0;
+    const api: AppTabsApi = {
+      snapshot: () => ++reads === 1 ? Promise.resolve({ epoch: "daemon-a", revision: 8, tabs: [committed] }) : refreshSnapshot,
+      replace: (request) => {
+        requests.push(request);
+        if (requests.length > 2) return Promise.reject(new Error("CAS did not converge"));
+        if (requests.length === 1) return oldResponse;
+        return Promise.resolve({ accepted: true, epoch: "daemon-b", revision: 1, tabs: request.tabs });
+      },
+    };
+    const onBackgroundError = vi.fn();
+    const store = new AppTabStore({ api, createId: () => "pending", onBackgroundError });
+    await store.refresh();
+    const refresh = store.refresh();
+    store.create(location("local"));
+    await vi.waitFor(() => { expect(requests).toHaveLength(1); });
+
+    finishRefresh?.({ epoch: "daemon-b", revision: 0, tabs: [] });
+    await refresh;
+    finishReplace?.({ accepted: true, epoch: "daemon-a", revision: 9, tabs: requests[0]?.tabs ?? [] });
+    await vi.waitFor(() => { expect(requests).toHaveLength(2); });
+
+    expect(requests[1]).toMatchObject({ baseEpoch: "daemon-b", baseRevision: 0, tabs: [{ id: "pending" }] });
+    expect(requests[1]?.tabs).toHaveLength(1);
+    expect(store.state()).toMatchObject({ activeTabId: "pending", tabs: [{ id: "pending" }] });
+    expect(store.state().tabs).toHaveLength(1);
+    expect(onBackgroundError).not.toHaveBeenCalled();
   });
 
   it("retains repeated contribution query values across server projection and detached reads", async () => {
@@ -53,7 +159,7 @@ describe("AppTabStore", () => {
       "pi-web.terminal.workspace.terminal--terminal": "terminal-1",
       "git.workspace.git--diff": ["one.ts", "two.ts"],
     };
-    const store = new AppTabStore({ api: controlledApi({ revision: 1, tabs: [candidate] }) });
+    const store = new AppTabStore({ api: controlledApi({ epoch: "daemon-a", revision: 1, tabs: [candidate] }) });
     await store.refresh();
     const values = store.state().tabs[0]?.navigation.surface.contributionQuery?.["git.workspace.git--diff"];
     if (!Array.isArray(values)) throw new Error("Expected repeated query values");
@@ -65,12 +171,13 @@ describe("AppTabStore", () => {
     let attempts = 0;
     const requests: AppTabsReplaceRequest[] = [];
     const api: AppTabsApi = {
-      snapshot: () => Promise.resolve({ revision: 1, tabs: [appTab("remote-one", location("remote-one"))] }),
+      snapshot: () => Promise.resolve({ epoch: "daemon-a", revision: 1, tabs: [appTab("remote-one", location("remote-one"))] }),
       replace: (request) => {
         requests.push(request);
         attempts += 1;
-        if (attempts === 1) return Promise.resolve({ accepted: false, revision: 2, tabs: [appTab("remote-two", location("remote-two"))] });
-        return Promise.resolve({ accepted: true, revision: 3, tabs: request.tabs });
+        if (attempts > 2) return Promise.reject(new Error("CAS did not converge"));
+        if (attempts === 1) return Promise.resolve({ accepted: false, epoch: "daemon-a", revision: 2, tabs: [appTab("remote-two", location("remote-two"))] });
+        return Promise.resolve({ accepted: true, epoch: "daemon-a", revision: 3, tabs: request.tabs });
       },
     };
     const store = new AppTabStore({ api, createId: () => "local-tab" });
@@ -81,6 +188,7 @@ describe("AppTabStore", () => {
 
     expect(requests[0]?.baseRevision).toBe(1);
     expect(requests[1]).toMatchObject({
+      baseEpoch: "daemon-a",
       baseRevision: 2,
       tabs: [{ id: "remote-two" }, { id: "local-tab" }],
     });
@@ -95,14 +203,14 @@ describe("AppTabStore", () => {
       snapshot: () => snapshot,
       replace: (request) => {
         requests.push(request);
-        return Promise.resolve({ accepted: true, revision: 1, tabs: request.tabs });
+        return Promise.resolve({ accepted: true, epoch: "daemon-a", revision: 1, tabs: request.tabs });
       },
     };
     const store = new AppTabStore({ api, createId: () => "local-tab" });
     const refresh = store.refresh();
     store.create(location("local"));
 
-    resolveSnapshot?.({ revision: 0, tabs: [] });
+    resolveSnapshot?.({ epoch: "daemon-a", revision: 0, tabs: [] });
     await refresh;
     await vi.waitFor(() => { expect(requests).toHaveLength(1); });
 
@@ -201,7 +309,7 @@ describe("appTabLocationFromState", () => {
   });
 });
 
-function controlledApi(initial: AppTabsSnapshot = { revision: 0, tabs: [] }) {
+function controlledApi(initial: AppTabsSnapshot = { epoch: "daemon-a", revision: 0, tabs: [] }) {
   let snapshot = initial;
   const requests: AppTabsReplaceRequest[] = [];
   const api: AppTabsApi & { requests: AppTabsReplaceRequest[] } = {
@@ -209,7 +317,7 @@ function controlledApi(initial: AppTabsSnapshot = { revision: 0, tabs: [] }) {
     snapshot: () => Promise.resolve(snapshot),
     replace: (request): Promise<AppTabsReplaceResponse> => {
       requests.push(request);
-      snapshot = { revision: snapshot.revision + 1, tabs: request.tabs };
+      snapshot = { epoch: snapshot.epoch, revision: snapshot.revision + 1, tabs: request.tabs };
       return Promise.resolve({ accepted: true, ...snapshot });
     },
   };

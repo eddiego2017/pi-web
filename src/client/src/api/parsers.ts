@@ -590,6 +590,7 @@ function parseSessionStreamToolSnapshotEvent(value: unknown): SessionStreamSnaps
 export function parseAppTabsSnapshot(value: unknown): AppTabsSnapshot {
   const record = requireRecord(value);
   return {
+    epoch: requireNonEmptyString(record, "epoch"),
     revision: requireNonNegativeSafeInteger(record, "revision"),
     tabs: arrayOf(parseAppTabDto)(record["tabs"]),
   };
