@@ -1,4 +1,4 @@
-import { api as defaultApi, type AskUserSubmission, type CommandResult, type ExtensionDialogAnswer, type ExtensionDialogCloseReason, type ExtensionDialogCloseResponse, type ExtensionDialogOutcome, type MessagePage, type PendingExtensionDialog, type PromptAttachment, type QueuedSessionMessage, type SessionActivity, type SessionBulkFailure, type SessionCleanupExecuteResponse, type SessionInfo, type SessionModelCatalogEntry, type SessionModelScopeMode, type SessionRef, type SessionStatus, type SessionStreamSnapshot, type SessionTreeForkResult, type SessionTreeNavigateResult, type SessionTreeSnapshot, type SessionTreeSummaryChoice, type Workspace } from "../api";
+import { api as defaultApi, type AskUserSubmission, type CommandResult, type ExtensionDialogAnswer, type ExtensionDialogCloseReason, type ExtensionDialogCloseResponse, type ExtensionDialogOutcome, type MessagePage, type PendingExtensionDialog, type PromptAttachment, type QueuedSessionMessage, type SessionActivity, type SessionBulkFailure, type SessionCleanupExecuteResponse, type SessionInfo, type SessionModelCatalogResponse, type SessionModelScopeMode, type SessionRef, type SessionStatus, type SessionStreamSnapshot, type SessionTreeForkResult, type SessionTreeNavigateResult, type SessionTreeSnapshot, type SessionTreeSummaryChoice, type Workspace } from "../api";
 import type { AppState, ClosedExtensionDialog } from "../appState";
 import { NetworkRequestError } from "../api/http";
 import { BrowserErrorReporter, sessionBrowserErrorScope, workspaceBrowserErrorScope, type SessionBrowserErrorOwner } from "../browserErrors";
@@ -82,6 +82,8 @@ export interface SessionControllerDependencies {
   observeSessionSnapshot?: (machineId: string, sessionId: string) => (status: SessionStatus) => void;
   /** Selection can be restored without joining a transcript hidden by the shell. */
   isChatVisible?: () => boolean;
+  /** Authorize a fresh join only when the selected row belongs to the current route. */
+  canRejoinSelectedSession?: () => boolean;
   onModelScopeChanged?: (revision: number) => void;
 }
 
@@ -164,6 +166,7 @@ export class SessionController {
   private readonly onWorkspaceSessionsLoaded: NonNullable<SessionControllerDependencies["onWorkspaceSessionsLoaded"]>;
   private readonly observeSessionSnapshot: SessionControllerDependencies["observeSessionSnapshot"];
   private readonly isChatVisible: () => boolean;
+  private readonly canRejoinSelectedSession: () => boolean;
   private selectedSessionLoadDeferred = false;
   private readonly onModelScopeChanged: SessionControllerDependencies["onModelScopeChanged"];
   private readonly captureNavigation: SessionControllerDependencies["captureNavigation"];
@@ -174,6 +177,8 @@ export class SessionController {
   // current, its loaded state/socket can outlive changes to the URL spelling.
   private selectedSessionJoinNavigation: NavigationFreshness | undefined;
   private disposed = false;
+  // Ownership survives transport reconnects, but not a terminal socket close.
+  private selectedSessionSubscriptionSeq: number | undefined;
   private sessionConnectionOpen = false;
   // Join-time stream watermark for the selected session. `seq` is the
   // `SessionEventHub` sequence captured together with the seeded partial by the
@@ -222,6 +227,7 @@ export class SessionController {
     this.onWorkspaceSessionsLoaded = deps.onWorkspaceSessionsLoaded ?? (() => undefined);
     this.observeSessionSnapshot = deps.observeSessionSnapshot;
     this.isChatVisible = deps.isChatVisible ?? (() => true);
+    this.canRejoinSelectedSession = deps.canRejoinSelectedSession ?? (() => true);
     this.onModelScopeChanged = deps.onModelScopeChanged;
     this.captureNavigation = deps.captureNavigation;
     this.beginNavigationOperation = deps.beginNavigationOperation;
@@ -244,7 +250,7 @@ export class SessionController {
     if (this.getState().pendingTreeActions.length > 0) this.setState({ pendingTreeActions: [] });
     this.selectionSeq += 1;
     this.selectedSessionJoinNavigation = undefined;
-    this.socket.close();
+    this.closeSessionSubscription();
     this.clearPendingUpdates();
   }
 
@@ -253,7 +259,7 @@ export class SessionController {
     this.selectedSessionLoadDeferred = false;
     this.selectionSeq += 1;
     this.selectedSessionJoinNavigation = undefined;
-    this.socket.close();
+    this.closeSessionSubscription();
     this.notifications?.clearSelectedSession();
     this.streamWatermark = undefined;
     this.clearPendingUpdates();
@@ -307,8 +313,17 @@ export class SessionController {
   }
 
   async startSession(options?: { updateUrl?: boolean | undefined }) {
+    await this.beginSessionStart(options)?.completion;
+  }
+
+  /**
+   * Select a temporary session immediately and start its backend creation.
+   * Returns the selected temporary identity so callers can target UI that
+   * belongs to it; `completion` settles when the backend start is reconciled.
+   */
+  beginSessionStart(options?: { updateUrl?: boolean | undefined }): { machineId: string; sessionId: string; completion: Promise<void> } | undefined {
     const workspace = this.getState().selectedWorkspace;
-    if (!workspace) return;
+    if (!workspace) return undefined;
     const machineId = selectedMachineId(this.getState());
     const pendingUrlPublished = options?.updateUrl !== false;
     const pending = this.createPendingSessionStart(workspace, machineId, this.navigationSelection(), pendingUrlPublished);
@@ -320,11 +335,15 @@ export class SessionController {
     // publication is part of this operation's setup. The URL guard authorizes
     // published-token handoffs; freshness also protects unpublished starts.
     pending.navigation = this.beginNavigationOperation?.(PENDING_SESSION_START_SCOPE);
+    return { machineId, sessionId: pending.tempId, completion: this.completePendingSessionStart(pending.tempId, workspace.path, machineId) };
+  }
+
+  private async completePendingSessionStart(tempId: string, cwd: string, machineId: string): Promise<void> {
     try {
-      const session = await this.api.startSession(workspace.path, machineId, pending.tempId);
-      await this.resolvePendingSessionStart(pending.tempId, session);
+      const session = await this.api.startSession(cwd, machineId, tempId);
+      await this.resolvePendingSessionStart(tempId, session);
     } catch (error) {
-      this.failPendingSessionStart(pending.tempId, error);
+      this.failPendingSessionStart(tempId, error);
     }
   }
 
@@ -377,8 +396,7 @@ export class SessionController {
     const seq = ++this.selectionSeq;
     this.cancelSelectedSessionReads();
     this.selectedSessionJoinNavigation = options?.navigation;
-    this.socket.close();
-    this.sessionConnectionOpen = false;
+    this.closeSessionSubscription();
     this.streamWatermark = undefined;
     this.clearPendingUpdates();
     this.selectedSessionLoadDeferred = options?.deferChatLoading === true || !this.isChatVisible();
@@ -411,7 +429,6 @@ export class SessionController {
       if (options?.updateUrl !== false) this.updateUrl();
       return;
     }
-    let socketConnected = false;
     try {
       if (session.archived === true) {
         const recoveryError = this.browserErrors.captureRecovery(sessionBrowserErrorScope(machineId, session.id, errorOwner), "session-refresh");
@@ -436,7 +453,7 @@ export class SessionController {
           if (this.isCurrentSessionSelection(session.id, machineId, seq)) this.updateSubscriptionState(state);
         },
       );
-      socketConnected = true;
+      this.selectedSessionSubscriptionSeq = seq;
       const refreshTarget: SelectedSessionRefreshTarget = {
         session,
         machineId,
@@ -478,9 +495,10 @@ export class SessionController {
       // reached the controller. Release our socket in that gap, but retain its
       // stale token so restoration knows this selected row needs another join.
       // Never close a socket already owned by a newer controller selection.
-      if (socketConnected && !navigationCurrent
+      if (this.selectedSessionSubscriptionSeq === seq && !navigationCurrent
         && this.isCurrentSessionSelection(session.id, machineId, seq)) {
-        this.socket.close();
+        this.closeSessionSubscription();
+        this.updateSubscriptionState("connecting");
       }
     }
   }
@@ -1189,8 +1207,14 @@ export class SessionController {
     const restored = { ...session };
     delete restored.archived;
     delete restored.archivedAt;
-    const wasSelected = this.getState().selectedSession?.id === restored.id;
-    this.replaceSession(restored);
+    const state = this.getState();
+    const wasSelected = state.selectedSession?.id === restored.id;
+    // Match the server listing order instead of retaining the archived row's position.
+    const sessions = state.sessions
+      .map((candidate) => candidate.id === restored.id ? restored : candidate)
+      .sort((a, b) => Number(a.archived === true) - Number(b.archived === true)
+        || Date.parse(b.modified) - Date.parse(a.modified));
+    this.setState({ sessions, selectedSession: wasSelected ? restored : state.selectedSession });
     if (wasSelected) {
       await this.selectSession(restored, {
         updateUrl: false,
@@ -1213,6 +1237,13 @@ export class SessionController {
     } catch (error) {
       this.reportSessionError(session, machineId, error, errorOwner);
     }
+  }
+
+  async renameSession(session: SessionRef, name: string, machineId: string): Promise<void> {
+    await this.api.setSessionName(session, name, machineId);
+    // Live events update connected clients; refresh the listing in case we missed
+    // the event. A failed refresh must not make a successful save look like it failed.
+    if (selectedMachineId(this.getState()) === machineId) void this.refreshCurrentWorkspaceSessions(machineId);
   }
 
   async detachParent(session = this.getState().selectedSession) {
@@ -1243,16 +1274,16 @@ export class SessionController {
     }
   }
 
-  async listModelCatalog() {
+  async listModelCatalog(): Promise<SessionModelCatalogResponse> {
     const session = this.getState().selectedSession;
-    if (!session || session.archived === true) return [];
+    if (!session || session.archived === true) return { models: [] };
     const machineId = selectedMachineId(this.getState());
     const errorOwner = this.captureSessionErrorOwner(session);
     try {
-      return (await this.api.modelCatalog(session, machineId)).models;
+      return await this.api.modelCatalog(session, machineId);
     } catch (error) {
       this.reportSessionError(session, machineId, error, errorOwner);
-      return [];
+      return { models: [] };
     }
   }
 
@@ -1261,28 +1292,28 @@ export class SessionController {
    * updated catalog on success and `undefined` on failure, so the caller can
    * leave (or revert) the row's control when the edit did not apply.
    */
-  async setModelEnabled(provider: string, modelId: string, enabled: boolean): Promise<SessionModelCatalogEntry[] | undefined> {
+  async setModelEnabled(provider: string, modelId: string, enabled: boolean): Promise<SessionModelCatalogResponse | undefined> {
     const session = this.getState().selectedSession;
     if (!session || session.archived === true) return undefined;
     const machineId = selectedMachineId(this.getState());
     const errorOwner = this.captureSessionErrorOwner(session);
     try {
-      return (await this.api.setModelEnabled(session, provider, modelId, enabled, machineId)).models;
+      return await this.api.setModelEnabled(session, provider, modelId, enabled, machineId);
     } catch (error) {
       this.reportSessionError(session, machineId, error, errorOwner);
       return undefined;
     }
   }
 
-  /** Atomically switch between an unrestricted catalog and the current model alone. */
-  async setModelScope(mode: SessionModelScopeMode): Promise<SessionModelCatalogEntry[] | undefined> {
+  /** Atomically change availability mode or apply a manual-selection preset. */
+  async setModelScope(mode: SessionModelScopeMode): Promise<SessionModelCatalogResponse | undefined> {
     const state = this.getState();
     const session = state.selectedSession;
     if (!session || session.archived === true) return undefined;
     const machineId = selectedMachineId(state);
     const errorOwner = this.captureSessionErrorOwner(session);
     try {
-      return (await this.api.setModelScope(session, mode, machineId)).models;
+      return await this.api.setModelScope(session, mode, machineId);
     } catch (error) {
       this.reportSessionError(session, machineId, error, errorOwner);
       return undefined;
@@ -1584,6 +1615,16 @@ export class SessionController {
   }
 
   resumeSelectedSession(options?: { reconnect?: boolean }): Promise<void> {
+    const session = this.getState().selectedSession;
+    if (this.disposed || this.selectedSessionLoadDeferred || session === undefined
+      || session.archived === true || isClientPendingStartSessionInfo(session)) return Promise.resolve();
+    if (this.selectedSessionSubscriptionSeq !== this.selectionSeq) {
+      // close() is terminal: reconnect cannot revive an abandoned join. Start
+      // from the current selection, never from the retired join's captured row.
+      if (!this.isChatVisible() || !this.canRejoinSelectedSession()) return Promise.resolve();
+      const navigation = this.beginNavigationOperation?.(SESSION_RESTORE_SCOPE);
+      return this.selectSession(session, { updateUrl: false, navigation });
+    }
     if (options?.reconnect !== false) {
       const wasOpen = this.sessionConnectionOpen;
       this.socket.reconnect();
@@ -1592,6 +1633,12 @@ export class SessionController {
       if (wasOpen) return Promise.resolve();
     }
     return this.refreshSelectedSession(undefined, { recoverNetwork: true });
+  }
+
+  private closeSessionSubscription(): void {
+    this.selectedSessionSubscriptionSeq = undefined;
+    this.sessionConnectionOpen = false;
+    this.socket.close();
   }
 
   private updateSubscriptionState(state: SessionConnectionState): void {
@@ -1980,7 +2027,7 @@ export class SessionController {
     this.sessionSelection.rememberSession({ ...session, cwd: this.workspaceSelectionKey(session.cwd) });
     this.selectionSeq += 1;
     this.selectedSessionJoinNavigation = undefined;
-    this.socket.close();
+    this.closeSessionSubscription();
     this.notifications?.clearSelectedSession();
     this.streamWatermark = undefined;
     this.clearPendingUpdates();
@@ -2150,7 +2197,7 @@ export class SessionController {
     // failed row could never be answered) and drop the early-subscribed socket
     // so it stops reconnecting against a session that may not exist.
     pending.discarded = true;
-    if (this.getState().selectedSession?.id === tempId) this.socket.close();
+    if (this.getState().selectedSession?.id === tempId) this.closeSessionSubscription();
     const releasedCreatedSessions = this.takeSuppressedCreatedSessionsFor(pending.cwd, pending.machineId);
     const isCurrentPendingStart = this.isCurrentPendingStart(pending);
     if (wasDiscarded) {

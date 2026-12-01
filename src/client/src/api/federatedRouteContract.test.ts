@@ -184,6 +184,8 @@ describe("federated route contract", () => {
       ignoreParseFailure(noticesApi.dismiss(machineId, "daemon-a", "notice-1")),
       ignoreParseFailure(projectsApi.projects(machineId)),
       ignoreParseFailure(projectsApi.addProject("/repo", "Repo", false, machineId)),
+      ignoreParseFailure(projectsApi.projectSettings("p 1", machineId)),
+      ignoreParseFailure(projectsApi.updateProjectSettings("p 1", { set: { name: "Repo" } }, machineId)),
       ignoreParseFailure(projectsApi.closeProject("p 1", machineId)),
       ignoreParseFailure(projectsApi.projectDirectories("/r", machineId)),
       ignoreParseFailure(workspacesApi.workspaces("p 1", machineId)),
@@ -192,6 +194,7 @@ describe("federated route contract", () => {
       ignoreParseFailure(workspacesApi.workspaceFile("p 1", "w 1", "README.md", machineId)),
       ignoreParseFailure(workspacesApi.writeWorkspaceFile("p 1", "w 1", "README.md", "hello", { overwrite: false }, machineId)),
       ignoreParseFailure(workspacesApi.deleteWorkspaceFile("p 1", "w 1", "README.md", machineId)),
+      ignoreParseFailure(workspacesApi.deleteWorkspaceDirectory("p 1", "w 1", "docs", { recursive: true }, machineId)),
       ignoreParseFailure(workspacesApi.moveWorkspaceFile("p 1", "w 1", "README.md", "docs/README.md", { overwrite: false }, machineId)),
       ignoreParseFailure(trustApi.workspaceTrust("p 1", "w 1", machineId)),
       ignoreParseFailure(trustApi.setWorkspaceTrust("p 1", "w 1", true, machineId)),
@@ -229,6 +232,7 @@ describe("federated route contract", () => {
       ignoreParseFailure(sessionsApi.thinkingLevels(session, machineId)),
       ignoreParseFailure(sessionsApi.setThinkingLevel(session, "medium", machineId)),
       ignoreParseFailure(sessionsApi.cycleThinkingLevel(session, machineId)),
+      ignoreParseFailure(sessionsApi.setSessionName(session, "Release notes", machineId)),
       ignoreParseFailure(sessionsApi.commands(session, machineId)),
       ignoreParseFailure(sessionsApi.prompt(session, "hello", "followUp", machineId)),
       ignoreParseFailure(sessionsApi.saveAttachments(session, [{ kind: "image", mimeType: "image/png", data: "QUJD", name: "shot.png" }], machineId, "uploads")),
@@ -284,11 +288,19 @@ describe("federated route contract", () => {
       await expect(sessions[operation](selection)).resolves.toBeUndefined();
     }
 
+    for (const operation of ["abort", "close"] as const) {
+      const command = sessions[operation];
+      if (command === undefined) throw new Error(`Expected browser ${operation} support`);
+      await command(selection);
+      const path = `/plugin-sessions/projects/:projectId/workspaces/:workspaceId/sessions/:sessionId/${operation}`;
+      expect(FEDERATED_HTTP_ROUTES.find((route) => route.path === path))
+        .toEqual({ method: "POST", path, propagateCancellation: true });
+    }
     const routes = fetchMock.mock.calls.map((call) => fetchCallToRoute(call, sessions.machineId));
-    expect(routes).toHaveLength(6);
+    expect(routes).toHaveLength(8);
     expect(routes.every((route) => matchesHttpRoute(route, FEDERATED_HTTP_ROUTES))).toBe(true);
     expect(fetchMock.mock.calls.map(([url]) => toUrl(url).pathname)).toEqual(
-      ["", "/pin", "/unpin", "/archive", "/restore", ""].map((suffix) =>
+      ["", "/pin", "/unpin", "/archive", "/restore", "", "/abort", "/close"].map((suffix) =>
         `/nested/app/api/machines/remote%2Fa%25/plugin-sessions/projects/p%20%2F%25/workspaces/w%20%3F%23/sessions/s%20%2F%25${suffix}`),
     );
   });

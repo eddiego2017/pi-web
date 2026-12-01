@@ -1,7 +1,16 @@
+import { MachineSwitcher } from "../../src/client/src/components/MachineSwitcher";
+import { pluginStyles, stylesheetIntegrationCapability } from "../../src/client/src/plugins/styles";
+import { localization } from "../../src/client/src/localization/browser";
+import { createPluginLocalization } from "../../src/client/src/plugins/localization";
+import { createPluginCatalog } from "../../src/client/src/plugins/catalog";
+import { openWorktreeDialog } from "../../pi-packages/workflows/browser/worktreeDialog";
+import worktreeMessages from "../../pi-packages/workflows/browser/workflows.messages";
 import { ProjectList } from "../../src/client/src/components/ProjectList";
+import { ProjectSettingsDialog } from "../../src/client/src/components/ProjectSettingsDialog";
 import { WorkspaceList } from "../../src/client/src/components/WorkspaceList";
 import { SessionList } from "../../src/client/src/components/SessionList";
-import { trustApi, type SessionInfo } from "../../src/client/src/api";
+import { SessionRenameDialog } from "../../src/client/src/components/SessionRenameDialog";
+import { trustApi, workspacesApi, type SessionInfo } from "../../src/client/src/api";
 import type { MachineStatusSnapshot } from "../../src/shared/machineStatus";
 
 // Real components and deterministic local data; no app runtime or session daemon.
@@ -28,11 +37,25 @@ projects.projects = [
   { id: "p1", name: longName, path: "/repo/very-long-project-path", createdAt: "2026-10-01" },
   { id: "p2", name: "Second project", path: "/repo/second", createdAt: "2026-10-01" },
 ];
+workspacesApi.workspaces = (projectId) => Promise.resolve(projects.projects
+  .filter((project) => project.id === projectId)
+  .map((project) => ({ id: `${projectId}-root`, projectId, path: project.path, label: "Root", isMain: true, effectiveConfig: {} })));
+trustApi.setWorkspaceTrust = (_projectId, _workspaceId, trusted) => Promise.resolve({ path: "/repo", decision: trusted, trusted });
 const selectedProject = projects.projects[0];
 if (selectedProject === undefined) throw new Error("Missing project fixture");
 projects.selected = selectedProject;
 projects.statusSnapshot = snapshot;
 projects.onSelect = (project) => { projects.selected = project; result.textContent = `projects:${project.id}`; };
+projects.onProjectSettings = (project) => {
+  const dialog = new ProjectSettingsDialog();
+  dialog.loadSettings = () => Promise.resolve({
+    project,
+    worktreeFolder: { path: `/mnt/worktrees/${"long-directory-name-".repeat(6)}project`, source: "machine" },
+  });
+  dialog.onCancel = () => { dialog.remove(); };
+  dialog.onSubmit = () => { dialog.remove(); return Promise.resolve(); };
+  document.body.append(dialog);
+};
 projects.onMove = () => undefined;
 projects.collapsible = true;
 projects.onToggleCollapsed = () => { projects.collapsed = !projects.collapsed; };
@@ -51,6 +74,38 @@ workspaces.onSelect = (workspace) => { workspaces.selected = workspace; result.t
 workspaces.onMove = () => undefined;
 workspaces.collapsible = true;
 workspaces.onToggleCollapsed = () => { workspaces.collapsed = !workspaces.collapsed; };
+const workflowLocalization = createPluginLocalization(localization, "workflows", "workflows", new AbortController().signal);
+const workflowMessages = workflowLocalization.registerMessages("worktree", worktreeMessages);
+workspaces.createAction = { title: workflowMessages.t("title"), run: () => {
+  openWorktreeDialog({
+    state: { selectedProject }, refreshAppData: () => undefined,
+    catalog: createPluginCatalog("local", undefined, () => Promise.resolve(workspaces.workspaces)),
+    navigate: ({ machineId, projectId, workspaceId, sessionId, view }) => {
+      const workspace = workspaces.workspaces.find((entry) => entry.projectId === projectId && entry.id === workspaceId);
+      if (machineId !== "local" || workspace === undefined || (sessionId !== undefined && view !== "chat")) {
+        return Promise.reject(new Error("Unexpected navigation destination in fixture"));
+      }
+      workspaces.onSelect?.(workspace);
+      if (typeof sessionId === "string") result.textContent = `sessions:${sessionId}`;
+      return Promise.resolve();
+    },
+    projects: {
+      machineId: "remote", listProjects: () => Promise.resolve([selectedProject]),
+      suggestDirectories: (query) => Promise.resolve(query === "/mnt/" ? [{ path: "/mnt/team/" }] : []),
+      getWorktreeFolder: () => Promise.resolve({ path: "/mnt/worktrees", configured: true }),
+    },
+  }, { request: (operation, input) => {
+    if (operation === "prepare") return Promise.resolve({ workspacePath: "/repo", branches: ["main"], defaultBase: "main", manual: { startingRefs: ["refs/heads/main"] } });
+    if (operation === "dispatch") return Promise.resolve({ workspaceId: selectedWorkspace.id, sessionId: "fresh-conversation" });
+    if (operation !== "create-worktree" || input === null || typeof input !== "object" || Array.isArray(input)) return Promise.reject(new Error("Unexpected fixture request"));
+    const path: unknown = Reflect.get(input, "destination");
+    if (typeof path !== "string") return Promise.reject(new Error("Missing destination"));
+    workspaces.workspaces = [...workspaces.workspaces, {
+      id: "created-worktree", projectId: selectedProject.id, path, label: "Created worktree", isMain: false, effectiveConfig: {},
+    }];
+    return Promise.resolve({ path });
+  } }, "manual", workflowLocalization, workflowMessages, stylesheetIntegrationCapability, () => undefined);
+} };
 
 function session(id: string, firstMessage: string, extra: Partial<SessionInfo> = {}): SessionInfo {
   return { id, cwd: "/repo", path: `/sessions/${id}.jsonl`, created: "2026-10-01", modified: "2026-10-01", messageCount: 2, firstMessage, persisted: true, ...extra };
@@ -62,29 +117,53 @@ sessions.selected = parent;
 sessions.sessionFlags = { s1: { "core:working": true } };
 sessions.unreadSessionIds = new Set([parent.id]);
 sessions.onSelect = (session) => { sessions.selected = session; result.textContent = `sessions:${session.id}`; };
+sessions.onRename = (session) => {
+  const dialog = new SessionRenameDialog();
+  dialog.initialName = session.name ?? "";
+  dialog.onCancel = () => { dialog.remove(); };
+  dialog.onSubmit = (name) => {
+    sessions.sessions = sessions.sessions.map((candidate) => candidate.id === session.id ? { ...candidate, name } : candidate);
+    dialog.remove();
+    return Promise.resolve();
+  };
+  document.body.append(dialog);
+};
 sessions.collapsible = true;
 sessions.onToggleCollapsed = () => { sessions.collapsed = !sessions.collapsed; };
-main.append(projects, workspaces, sessions);
+const machines = new MachineSwitcher();
+machines.machines = [
+  { id: "local", name: "Local fixture", kind: "local", status: "online", createdAt: "", updatedAt: "" },
+  { id: "remote", name: "Remote fixture", kind: "remote", baseUrl: "https://remote.invalid", status: "online", createdAt: "", updatedAt: "" },
+];
+const selectedMachine = machines.machines[0];
+if (selectedMachine === undefined) throw new Error("Missing machine fixture");
+machines.selected = selectedMachine;
+machines.onSelect = (machine) => { machines.selected = machine; result.textContent = `machines:${machine.id}`; };
+main.append(machines, projects, workspaces, sessions);
 document.body.append(main, result);
-await Promise.all([projects.updateComplete, workspaces.updateComplete, sessions.updateComplete]);
+await Promise.all([machines.updateComplete, projects.updateComplete, workspaces.updateComplete, sessions.updateComplete]);
 
-// Deliberately generic and less specific than legacy unread/session selectors.
-// Supported hooks must still win over all base-layer defaults in each root.
-const sheet = new CSSStyleSheet();
-sheet.replaceSync(`
-  .ui-nav-row-label { color: rgb(200, 210, 220); white-space: normal; }
-  .ui-nav-row-main { padding-inline-start: 24px; }
-`);
 declare global {
-  interface Window { navigationFixture: { applyTheme: () => void }; }
+  interface Window {
+    navigationFixture: {
+      applyTheme: (url: string) => Promise<void>;
+      clearTheme: () => void;
+      intervention: (unread: boolean) => Promise<void>;
+    };
+  }
 }
 window.navigationFixture = {
-  applyTheme: () => {
-    for (const component of [projects, workspaces, sessions]) {
-      const root = component.shadowRoot;
-      if (!root) throw new Error("Missing navigation root");
-      root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
-    }
+  applyTheme: (url) => pluginStyles.setTheme([{ id: "fixture:theme", url }], () => undefined),
+  clearTheme: () => { pluginStyles.clearTheme(); },
+  intervention: async (unread) => {
+    const flags = { "core:working": true, "core:intervention-required": true, "core:unread": unread };
+    const interventionSnapshot = { ...snapshot, machine: flags, projects: { p1: flags }, workspaces: { w1: flags } };
+    machines.statusSnapshots = { local: interventionSnapshot };
+    projects.statusSnapshot = interventionSnapshot;
+    workspaces.statusSnapshot = interventionSnapshot;
+    sessions.sessionFlags = { s1: flags, agent: flags };
+    sessions.unreadSessionIds = new Set(unread ? ["s1", "agent"] : []);
+    await Promise.all([machines.updateComplete, projects.updateComplete, workspaces.updateComplete, sessions.updateComplete]);
   },
 };
 document.body.dataset["ready"] = "true";

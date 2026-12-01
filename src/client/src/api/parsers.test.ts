@@ -2,14 +2,26 @@ import { describe, expect, it } from "vitest";
 import { ASK_USER_COMMENT_MAX_LENGTH, ASK_USER_TEXT_MAX_LENGTH, EXTENSION_DIALOG_TEXT_MAX_LENGTH, SESSION_NOTIFICATION_LIMIT, SESSION_NOTIFICATION_MESSAGE_BYTES, SESSION_UNREAD_CATALOG_ID_MAX_LENGTH } from "../../../shared/apiTypes";
 import { parseAskUserRequest, parseAskUserOutcome, parseAuthProvidersResponse, parseCommandResult, parseExtensionDialogCloseResponse, parseFileContentResponse, parseFileSuggestion, parseMachine, parseMachineRuntime, parseMessagePage, parseMcpAuthServersResponse, parseOAuthFlowState, parsePiPackageMutationResponse, parsePiPackagesResponse, parsePiWebConfigResponse, parsePiWebPluginsResponse, parsePiWebRuntimeResponse, parsePiWebStatusResponse, parseRealtimeStreamEvent, parseSessionBulkArchiveResponse, parseSessionBulkDeleteArchivedResponse, parseSessionCleanupExecuteResponse, parseSessionCleanupPreviewResponse, parseSessionInfo, parseSessionSearchResponse, parseSessionSearchStreamEvent, parseSessionModelCatalogResponse, parseSessionNotificationInboxEvent, parseSessionNotificationInboxSnapshot, parseSessionStartupProgressEvent, parseSessionStatus, parseSessionStreamEvent, parseSessionStreamSnapshot, parseSessionTreeForkResult, parseSessionTreeNavigateResult, parseSessionTreeSnapshot, parseSessionUnreadCatalogSnapshot, parseSessionUnreadEvent, parseSlashCommand, parseWorkspace, parseWorkspaceProviderResolution } from "./parsers";
 
-import { KNOWN_THINKING_LEVELS } from "../../../shared/thinkingLevels";
-
 const legacyActivityWarning = {
   severity: "info", source: "PI-WEB",
   message: "Recently active in another PI-WEB instance. Avoid working on this session in both instances at once.",
 };
 
 describe("API parsers", () => {
+  it("preserves optional intervention state and validates live transitions", () => {
+    const info = { id: "s", path: "/s.jsonl", cwd: "/repo", created: "now", modified: "now", messageCount: 1, firstMessage: "hi" };
+    for (const interventionRequired of [true, false]) {
+      expect(parseSessionInfo({ ...info, interventionRequired }).interventionRequired).toBe(interventionRequired);
+      expect(parseSessionStatus({ ...statusWire(), interventionRequired }).interventionRequired).toBe(interventionRequired);
+      const event = parseRealtimeStreamEvent({ type: "status.update", status: { ...statusWire(), interventionRequired } });
+      expect(event.type === "status.update" && event.status.interventionRequired).toBe(interventionRequired);
+    }
+    expect(parseSessionInfo(info).interventionRequired).toBeUndefined();
+    expect(parseSessionStatus(statusWire()).interventionRequired).toBeUndefined();
+    expect(() => parseSessionInfo({ ...info, interventionRequired: "yes" })).toThrow("interventionRequired");
+    expect(() => parseSessionStatus({ ...statusWire(), interventionRequired: 1 })).toThrow("interventionRequired");
+  });
+
   it("preserves remote naming metadata and supports older machine responses", () => {
     const machine = { id: "remote", name: "Alias", kind: "remote", createdAt: "now", updatedAt: "now" };
     expect(parseMachine(machine)).toEqual(machine);
@@ -78,10 +90,28 @@ describe("API parsers", () => {
   });
 
   it("retains deployment defaults and setting source metadata, rejecting malformed metadata", () => {
-    const response = { path: "config.json", exists: true, config: {}, effectiveConfig: {}, envOverrides: { host: false, port: false, allowedHosts: false, spawnSessions: false, subsessions: false, sessionMessages: false, askUser: false }, defaultsConfig: { basePaths: [], environmentFacts: false, extensionDialogsTimeoutMs: 0 }, defaultsPath: "defaults.json", enforcedSettings: { "/quietMode": "PI_WEB_QUIET_MODE" }, configSources: { "/basePaths": "defaults" } };
+    const response = { path: "config.json", exists: true, config: {}, effectiveConfig: {}, envOverrides: { host: false, port: false, allowedHosts: false, spawnSessions: false, subsessions: false, sessionMessages: false, askUser: false }, defaultsConfig: { basePaths: [], environmentFacts: false, extensionDialogsTimeoutMs: 0, logLevel: "debug", httpAccessLog: false }, defaultsPath: "defaults.json", enforcedSettings: { "/quietMode": "PI_WEB_QUIET_MODE" }, configSources: { "/basePaths": "defaults" } };
     expect(parsePiWebConfigResponse(response)).toEqual(response);
     expect(() => parsePiWebConfigResponse({ ...response, enforcedSettings: { "/quietMode": true } })).toThrow("configuration source");
     expect(() => parsePiWebConfigResponse({ ...response, defaultsConfig: { basePaths: [42] } })).toThrow();
+  });
+
+  it("preserves explicit Host decisions and active runtime state without inventing choices for older servers", () => {
+    const response = { path: "config.json", exists: true, config: {}, effectiveConfig: {}, envOverrides: { host: false, port: false, allowedHosts: false, spawnSessions: false, subsessions: false, sessionMessages: false, askUser: false } };
+    expect(parsePiWebConfigResponse(response)).not.toHaveProperty("activeHostAccess");
+    expect(parsePiWebConfigResponse({ ...response, activeHostAccess: null }).activeHostAccess).toBeNull();
+    for (const hostAccess of [{ mode: "restricted", hosts: [] }, { mode: "restricted", hosts: ["gateway.local"] }, { mode: "any" }]) {
+      for (const field of ["config", "effectiveConfig", "defaultsConfig"] as const) {
+        expect(parsePiWebConfigResponse({ ...response, [field]: { hostAccess, allowedHosts: true } })[field]).toEqual({ hostAccess, allowedHosts: true });
+      }
+      expect(parsePiWebConfigResponse({ ...response, activeHostAccess: hostAccess }).activeHostAccess).toEqual(hostAccess);
+    }
+    // The shared validator owns the schema matrix; prove each response boundary uses it.
+    for (const field of ["config", "effectiveConfig", "defaultsConfig"] as const) {
+      expect(() => parsePiWebConfigResponse({ ...response, [field]: { hostAccess: null } })).toThrow("hostAccess");
+      expect(() => parsePiWebConfigResponse({ ...response, [field]: { hostAccess: { mode: "restricted" } } })).toThrow("hostAccess");
+    }
+    expect(() => parsePiWebConfigResponse({ ...response, activeHostAccess: { mode: "any", hosts: [] } })).toThrow("activeHostAccess");
   });
 
   it("parses and validates installation identity in config responses", () => {
@@ -174,25 +204,15 @@ describe("API parsers", () => {
     }
   });
 
-  it("preserves naming configuration and rejects malformed naming fields", () => {
+  it("rejects the retired sessionNaming key in every config response layer", () => {
     const response = {
       path: "/tmp/config.json", exists: true, config: {}, effectiveConfig: {},
       envOverrides: { host: false, port: false, allowedHosts: false, spawnSessions: false, subsessions: false, sessionMessages: false, askUser: false },
     };
-    for (const field of ["config", "effectiveConfig"] as const) {
-      for (const sessionNaming of [{}, { model: "openai/gpt-5" }, { maxTokens: 48 }, { timeoutMs: 1 }, { timeoutMs: 10000 }, { timeoutMs: 2147483647 }, { model: "openai/gpt-5", maxTokens: 32, thinkingLevel: "off", timeoutMs: 15000 }, ...KNOWN_THINKING_LEVELS.map((thinkingLevel) => ({ thinkingLevel }))]) {
-        expect(parsePiWebConfigResponse({ ...response, [field]: { sessionNaming } })[field]).toEqual({ sessionNaming });
+    for (const field of ["config", "effectiveConfig", "defaultsConfig"] as const) {
+      for (const sessionNaming of [{ model: "openai/gpt-5" }, {}, null, undefined]) {
+        expect(() => parsePiWebConfigResponse({ ...response, [field]: { sessionNaming } })).toThrow("Retired PI WEB sessionNaming config field");
       }
-      for (const sessionNaming of [[], "model", { model: 42 }, { model: "no-provider" }, { maxTokens: 0 }, { maxTokens: -1 }, { maxTokens: 1.5 }]) {
-        expect(() => parsePiWebConfigResponse({ ...response, [field]: { sessionNaming } })).toThrow();
-      }
-      for (const thinkingLevel of ["", "ultra", "MINIMAL", " minimal ", null, false, 42, {}, []]) {
-        expect(() => parsePiWebConfigResponse({ ...response, [field]: { sessionNaming: { thinkingLevel } } })).toThrow();
-      }
-      for (const timeoutMs of [0, -1, 1.5, 2147483648, Number.MAX_SAFE_INTEGER, NaN, Infinity, -Infinity, "10000", null, false, {}, []]) {
-        expect(() => parsePiWebConfigResponse({ ...response, [field]: { sessionNaming: { timeoutMs } } })).toThrow();
-      }
-      expect(parsePiWebConfigResponse(response)[field]).not.toHaveProperty("sessionNaming");
     }
   });
 
@@ -299,11 +319,11 @@ describe("API parsers", () => {
       .toThrow("Invalid PI WEB deprecated agent inputs");
   });
 
-  it("parses messaging settings in every configuration layer and rejects non-booleans", () => {
-    const response = { path: "config.json", exists: true, config: { sessionMessages: false }, effectiveConfig: { sessionMessages: true }, defaultsConfig: { sessionMessages: true }, envOverrides: { host: false, port: false, allowedHosts: false, spawnSessions: false, subsessions: false, sessionMessages: true, askUser: false } };
+  it.each(["sessionMessages", "crossProjectSessionMessages"])("parses %s in every configuration layer and rejects non-booleans", (key) => {
+    const response = { path: "config.json", exists: true, config: { [key]: false }, effectiveConfig: { [key]: true }, defaultsConfig: { [key]: true }, envOverrides: { host: false, port: false, allowedHosts: false, spawnSessions: false, subsessions: false, sessionMessages: true, askUser: false } };
     expect(parsePiWebConfigResponse(response)).toEqual(response);
     for (const layer of ["config", "effectiveConfig", "defaultsConfig"] as const) {
-      expect(() => parsePiWebConfigResponse({ ...response, [layer]: { sessionMessages: "false" } })).toThrow();
+      expect(() => parsePiWebConfigResponse({ ...response, [layer]: { [key]: "false" } })).toThrow();
     }
   });
 
@@ -791,7 +811,19 @@ describe("API parsers", () => {
     });
   });
 
+  it.each(["all", "manual"] as const)("preserves the catalog's explicit %s scope independently of row membership", (scope) => {
+    const models = [{ provider: "p", id: "m", enabled: true }];
+    expect(parseSessionModelCatalogResponse({ models, scope })).toEqual({ models, scope });
+    expect(parseSessionModelCatalogResponse({ models: [], scope })).toEqual({ models: [], scope });
+  });
+
+  it("leaves an older server's availability mode unknown instead of inferring it from checked rows", () => {
+    const models = [{ provider: "p", id: "m", enabled: true }];
+    expect(parseSessionModelCatalogResponse({ models })).toEqual({ models });
+  });
+
   it("rejects malformed model catalog entries", () => {
+    expect(() => parseSessionModelCatalogResponse({ models: [], scope: true })).toThrow("Invalid model catalog scope");
     expect(() => parseSessionModelCatalogResponse({ models: [{ id: "m", enabled: true }] })).toThrow("Expected string field: provider");
     expect(() => parseSessionModelCatalogResponse({ models: [{ provider: "p", enabled: true }] })).toThrow("Expected string field: id");
     expect(() => parseSessionModelCatalogResponse({ models: [{ provider: "p", id: "m", enabled: "yes" }] })).toThrow("Expected boolean field: enabled");

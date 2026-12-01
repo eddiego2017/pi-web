@@ -10,6 +10,7 @@ import { ChatMessageActionController } from "./ChatMessageActionController";
 import { ChatMessageEditingController } from "./ChatMessageEditingController";
 import * as transcript from "./chatTranscriptTemplates";
 import type { TranscriptRenderContext } from "./chatTranscriptTemplates";
+import type { QuestionActionsCallback } from "./questionActions";
 import { ChatDisclosureController } from "../chatDisclosure";
 import { writeClipboardText } from "../clipboard";
 import { type QueuedMessageAction, type QueuedMessageActionTarget } from "../queuedMessageActions";
@@ -17,17 +18,18 @@ import { chatQueuedMessageSections, renderQueuedMessageSection, type QueuedMessa
 export { chatQueuedMessageSections, chatQueuedSectionShowsClearAction, type QueuedMessageSection } from "./chat/QueuedMessages";
 import type { DisplayedMessageActionAvailabilityContext, MessageActionAvailabilityContext, MessageActionResult } from "../../../plugin-api";
 import type { RegisteredMessageAction } from "../plugins/messageActions";
+import { selectTranscriptToolRenderer, type RegisteredTranscriptRenderer, type TranscriptToolRendererSelection } from "../plugins/transcriptRenderers";
+import type { TranscriptRendererScope, TranscriptToolEntry } from "../../../plugin-api";
 import { machineSessionKey } from "../machineKeys";
 import { canonicalEntryActionHeaders, groupChatMessages, groupConsecutiveImageOutputs, type ChatDisplayGroup, type ChatGroup } from "../chatGroups";
 import { openTranscriptQuestion, transcriptQuestionOutcomes } from "../chatQuestions";
 import { ChatScrollFlows } from "../ChatScrollFlows";
+import { chatScrollScopeKey } from "../chatScrollPosition";
 import { ChatRenderKeys } from "../chatRenderKeys";
 import { adjacentMessageNavigationEntry, currentMessageNavigationEntry, messageNavigationEntries, resolveMessageNavigationEntry, type MessageNavigationEntry } from "../messageNavigator";
 import { DEFAULT_CHAT_BEHAVIORS, type ChatBehaviors } from "../chatBehaviors";
 import type { AskUserSubmission, PendingExtensionDialog, QueuedSessionMessage, SessionActivity, SessionRef, SessionStatus } from "../api";
 import type { ClosedExtensionDialog } from "../appState";
-import type { SelectedSessionNotificationView } from "../sessionNotifications";
-import "./SessionNotificationTray";
 import type { ChatLine, ChatPart } from "../chatTypes";
 import { chatStyles } from "./chat/chatStyles";
 import "./AskUserCard";
@@ -38,6 +40,7 @@ import type { ImageGalleryDialog } from "./ImageGalleryDialog";
 import "./FormattedText";
 import type { MarkdownWorkspaceContext } from "../formatting/workspaceLinks";
 import "./ToolExecutionView";
+import "./TranscriptRendererHost";
 import { transcriptImageSource } from "./TranscriptImage";
 import type { ImageOpenDetail } from "./ImagePresentation";
 
@@ -125,6 +128,8 @@ export class ChatView extends LitElement {
   @property() sessionCwd = "";
   @property({ attribute: false }) workspaceContext: MarkdownWorkspaceContext | undefined;
   @property({ attribute: false }) contentRendering: import("../formatting/contentRendering").ChatContentRendering | undefined;
+  @property({ attribute: false }) transcriptRenderers: readonly RegisteredTranscriptRenderer[] = [];
+  private rendererScope: TranscriptRendererScope | undefined;
   @property() machineId = "local";
   @property({ attribute: false }) messageActions: readonly RegisteredMessageAction[] = [];
   @property({ attribute: false }) messageActionContext?: Omit<MessageActionAvailabilityContext, "message">;
@@ -152,19 +157,22 @@ export class ChatView extends LitElement {
   @property({ attribute: false }) status?: SessionStatus;
   @property({ attribute: false }) activity?: SessionActivity;
   @property({ attribute: false }) askDraftSessionId = "";
+  @property({ attribute: false }) onQuestionActionsChange: QuestionActionsCallback | undefined;
+  private readonly handleQuestionActionsChange: QuestionActionsCallback = (actions) => {
+    if (actions?.key === JSON.stringify([this.askDraftSessionId, this.openQuestion()?.askId])) {
+      this.onQuestionActionsChange?.(actions);
+    }
+  };
   @property({ attribute: false }) onSubmitAsk: ((askId: string, submission: AskUserSubmission) => void | Promise<void>) | undefined;
   @property({ attribute: false }) pendingDialogs: PendingExtensionDialog[] = [];
   @property({ attribute: false }) closedDialogs: ClosedExtensionDialog[] = [];
   @property({ attribute: false }) onAnswerDialog?: ExtensionDialogAnswerCallback;
   @property({ attribute: false }) onCancelDialog?: ExtensionDialogCancelCallback;
   @property({ attribute: false }) onDismissClosedDialog?: ExtensionDialogDismissCallback;
-  @property({ attribute: false }) notificationInbox?: SelectedSessionNotificationView;
   @property({ attribute: false }) onClearServerQueue?: () => void;
   @property({ attribute: false }) onQueuedMessageAction?: (target: QueuedMessageActionTarget) => Promise<void>;
   @property({ type: Boolean }) queuedMessageActionPending = false;
   @state() private queuedCopyFailed = false;
-  @property({ attribute: false }) onDismissNotification?: (notificationId: string) => void;
-  @property({ attribute: false }) onDismissAllNotifications?: () => void;
   @property({ attribute: false }) onLoadMore?: () => void;
   @property({ attribute: false }) onOpenMessageNavigator?: () => void;
   @property({ attribute: false }) onEditMessage?: (entryId: string, partIndex: number | undefined, text: string) => Promise<void> | void;
@@ -196,7 +204,7 @@ export class ChatView extends LitElement {
     getScroller: () => this.chat ?? undefined,
     onFollowingChange: (following) => { this.followingLive = following; },
     getAnchors: () => this.scrollAnchorElements(),
-    getSessionId: () => this.scrollKey || machineSessionKey(this.machineId, this.sessionId),
+    getScopeKey: () => this.scrollKey || chatScrollScopeKey(this.machineId, this.sessionId),
     getBehaviors: () => this.behaviors,
     hasMore: () => this.hasMore,
     isHistoryReady: () => this.historyReady,
@@ -211,8 +219,10 @@ export class ChatView extends LitElement {
   private lastOpenQuestionId: string | undefined;
   private questionOutcomes = transcriptQuestionOutcomes([]);
   private questionIds: ReadonlySet<string> = new Set();
-  private groupedMessagesInput?: ChatLine[];
+  private groupedMessagesInput: ChatLine[] | undefined;
   private groupedMessagesStart = 0;
+  private groupedRenderers: readonly RegisteredTranscriptRenderer[] | undefined;
+  private toolRendererSelections = new WeakMap<TranscriptToolEntry, TranscriptToolRendererSelection>();
   private groupedMessagesCache: ChatGroup[] = [];
   private messageMetaCache = new WeakMap<ChatLine, string>();
   private navigationLocalizationChanged = false;
@@ -222,6 +232,9 @@ export class ChatView extends LitElement {
   private readonly onViewportResize = () => { this.scrollFlows.onViewportResize(); };
   // Formatting completes independently of message updates. Reuse the existing
   // layout/restore flow without making content loading wait for enhancement.
+  private readonly onContentLayoutChanging = (event: CustomEvent<HTMLElement>) => {
+    this.scrollFlows.onContentLayoutChanging(event.detail);
+  };
   private readonly onContentLayoutChanged = () => { this.scrollFlows.onViewportResize(); };
   private readonly handleScroll = () => {
     this.scrollFlows.onScroll();
@@ -249,6 +262,20 @@ export class ChatView extends LitElement {
     this.touchY = y;
   };
   private readonly handleTouchEnd = () => { this.touchY = undefined; };
+  private readonly handlePointerDown = () => { this.scrollFlows.onInteraction(); };
+  private readonly handleScrollKeyDown = (event: KeyboardEvent) => {
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+    const space = event.key === " ";
+    const upward = ["ArrowUp", "PageUp", "Home"].includes(event.key) || (space && event.shiftKey);
+    if (!upward && !space && !["ArrowDown", "PageDown", "End"].includes(event.key)) return;
+    // Let editors and native controls own caret/selection and activation keys.
+    if (event.composedPath().some((node) => node instanceof HTMLElement && (
+      node.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(node.tagName)
+      || (space && (node.matches("button, a, summary, [role=button]")))
+    ))) return;
+    if (upward) this.scrollFlows.onUpIntent();
+    else this.scrollFlows.onInteraction();
+  };
   private readonly handleJumpTop = () => { this.scrollFlows.jumpToTop(); };
   private readonly handleJumpEnd = () => { this.scrollFlows.jumpToEnd(); };
   private readonly openImageZoom = (image: ImageOpenDetail): void => {
@@ -288,7 +315,7 @@ export class ChatView extends LitElement {
   }
 
   private prepareSessionUiState(): void {
-    if (this.behaviors.rememberDisclosures) this.disclosures.syncSession(this.sessionId);
+    if (this.behaviors.rememberDisclosures) this.disclosures.syncSession(this.sessionId, this.machineId);
     this.currentMessageKey = undefined;
     this.highlightedMessageKey = undefined;
     clearTimeout(this.highlightTimer);
@@ -296,6 +323,10 @@ export class ChatView extends LitElement {
   }
 
   protected override willUpdate(changed: Map<string, unknown>): void {
+    if (changed.has("transcriptRenderers") || changed.has("machineId") || changed.has("sessionId") || changed.has("workspaceContext")) {
+      this.toolRendererSelections = new WeakMap();
+      this.groupedMessagesInput = undefined;
+    }
     if (changed.has("messages")) {
       this.questionOutcomes = transcriptQuestionOutcomes(this.messages);
       this.questionIds = new Set(this.messages.flatMap((line) => line.parts.flatMap((part) => part.type === "askUserQuestion" ? [part.ask.askId] : [])));
@@ -322,22 +353,20 @@ export class ChatView extends LitElement {
     }
     if (changed.has("behaviors")) {
       this.scrollFlows.configure();
-      if (this.behaviors.rememberDisclosures) this.disclosures.syncSession(this.sessionId);
+      if (this.behaviors.rememberDisclosures) this.disclosures.syncSession(this.sessionId, this.machineId);
     }
   }
 
   protected override update(changed: Map<string, unknown>): void {
     const previousStart = changed.get("messageStart");
     const previousScrollKey = changed.has("scrollKey") ? changed.get("scrollKey") : this.scrollKey;
-    const previousMachineId = changed.has("machineId") ? changed.get("machineId") : this.machineId;
     const previousSessionId = changed.has("sessionId") ? changed.get("sessionId") : this.sessionId;
+    const previousMachineId = changed.has("machineId") ? changed.get("machineId") : this.machineId;
     this.scrollFlows.beforeRender({
       sessionChanged: changed.has("sessionId") || changed.has("machineId") || changed.has("scrollKey"),
-      previousSessionId: typeof previousScrollKey === "string" && previousScrollKey !== "" ? previousScrollKey
-        : machineSessionKey(
-          typeof previousMachineId === "string" ? previousMachineId : "local",
-          typeof previousSessionId === "string" ? previousSessionId : "",
-        ),
+      previousScopeKey: typeof previousScrollKey === "string" && previousScrollKey !== "" ? previousScrollKey
+        : typeof previousSessionId === "string" && typeof previousMachineId === "string"
+          ? chatScrollScopeKey(previousMachineId, previousSessionId) : undefined,
       prepend: typeof previousStart === "number" && this.messageStart < previousStart,
     });
     super.update(changed);
@@ -347,6 +376,9 @@ export class ChatView extends LitElement {
     if (changed.has("loadingMore") && !this.loadingMore) this.loadMoreRequested = false;
     if (changed.has("hasMore") && !this.hasMore) this.loadMoreRequested = false;
     const openQuestionId = this.openQuestion()?.askId;
+    if (openQuestionId === undefined || openQuestionId !== this.lastOpenQuestionId || changed.has("askDraftSessionId")) {
+      this.onQuestionActionsChange?.(undefined);
+    }
     this.scrollFlows.afterRender({
       sessionChanged: changed.has("sessionId") || changed.has("machineId") || changed.has("scrollKey"),
       contentChanged: this.scrollContentChanged(changed),
@@ -387,14 +419,16 @@ export class ChatView extends LitElement {
       };
     }));
     return html`
-      ${this.renderTopNotices()}
       <div class=${this.behaviors.visualEffects ? "chat-wrap" : "chat-wrap plain"}>
         ${this.renderMessageNavigation()}
         <div class="chat" @image-open=${(event: CustomEvent<ImageOpenDetail>) => { this.openImageZoom(event.detail); }}
           @scroll=${this.handleScroll}
           @toggle=${this.behaviors.followTail ? this.handleDisclosureToggle : undefined}
+          @content-layout-changing=${this.onContentLayoutChanging}
           @content-layout-changed=${this.onContentLayoutChanged}
           @wheel=${this.handlesScrollIntent ? this.handleWheel : undefined}
+          @pointerdown=${this.handlesScrollIntent ? this.handlePointerDown : undefined}
+          @keydown=${this.handlesScrollIntent ? this.handleScrollKeyDown : undefined}
           @touchstart=${this.handlesScrollIntent ? this.handleTouchStart : undefined}
           @touchmove=${this.handlesScrollIntent ? this.handleTouchMove : undefined}
           @touchend=${this.handlesScrollIntent ? this.handleTouchEnd : undefined}
@@ -490,23 +524,25 @@ export class ChatView extends LitElement {
     this.currentMessageKey = current?.dataset["messageNavigationKey"];
   }
 
-  private renderTopNotices() {
-    return html`<div class="top-notices">
-      <session-notification-tray
-        .sessionId=${this.sessionId}
-        .notificationInbox=${this.notificationInbox}
-        .onDismissNotification=${this.onDismissNotification}
-        .onDismissAllNotifications=${this.onDismissAllNotifications}
-      ></session-notification-tray>
-    </div>`;
-  }
-
   private groupedMessages(): ChatGroup[] {
-    if (this.groupedMessagesInput === this.messages && this.groupedMessagesStart === this.messageStart) return this.groupedMessagesCache;
+    if (this.groupedMessagesInput === this.messages && this.groupedMessagesStart === this.messageStart && this.groupedRenderers === this.transcriptRenderers) return this.groupedMessagesCache;
     this.groupedMessagesInput = this.messages;
     this.groupedMessagesStart = this.messageStart;
-    this.groupedMessagesCache = groupChatMessages(this.messages, this.messageStart);
+    this.groupedRenderers = this.transcriptRenderers;
+    this.groupedMessagesCache = groupChatMessages(this.messages, this.messageStart,
+      (customType) => customType === "session.message"
+        || this.transcriptRenderers.some((renderer) => renderer.target === "custom-message" && renderer.customType === customType),
+      (part) => this.toolRendererSelection(part).renderer?.placement === "standalone");
     return this.groupedMessagesCache;
+  }
+
+  private toolRendererSelection(entry: TranscriptToolEntry): TranscriptToolRendererSelection {
+    let selection = this.toolRendererSelections.get(entry);
+    if (selection === undefined) {
+      selection = selectTranscriptToolRenderer(entry.toolName, this.transcriptRenderers);
+      this.toolRendererSelections.set(entry, selection);
+    }
+    return selection;
   }
 
   private isLiveTailGroup(groups: readonly ChatDisplayGroup[], index: number): boolean {
@@ -646,6 +682,12 @@ export class ChatView extends LitElement {
   }
 
   private transcriptRenderContext(): TranscriptRenderContext {
+    const workspace = this.workspaceContext?.machineId === this.machineId ? this.workspaceContext : undefined;
+    if (this.rendererScope?.machineId !== this.machineId || this.rendererScope.sessionId !== this.sessionId
+      || this.rendererScope.projectId !== workspace?.projectId || this.rendererScope.workspaceId !== workspace?.workspaceId) {
+      this.rendererScope = Object.freeze({ machineId: this.machineId, sessionId: this.sessionId,
+        ...(workspace === undefined ? {} : { projectId: workspace.projectId, workspaceId: workspace.workspaceId }) });
+    }
     return {
       machineId: this.machineId,
       sessionId: this.sessionId,
@@ -654,6 +696,9 @@ export class ChatView extends LitElement {
       messageStart: this.messageStart,
       behaviors: this.behaviors,
       contentRendering: this.contentRendering,
+      transcriptRenderers: this.transcriptRenderers,
+      toolRendererSelection: (entry) => this.toolRendererSelection(entry),
+      rendererScope: this.rendererScope,
       workspaceContext: this.workspaceContext,
       anchors: { message: chatMessageAnchorKey, event: chatEventAnchorKey },
       navigation: {
@@ -676,6 +721,7 @@ export class ChatView extends LitElement {
       questionIds: this.questionIds,
       askDraftSessionId: this.askDraftSessionId,
       onSubmitAsk: this.onSubmitAsk,
+      onQuestionActionsChange: this.onQuestionActionsChange === undefined ? undefined : this.handleQuestionActionsChange,
       openImageGallery: (images, index) => { this.openToolImageGallery(images, index); },
     };
   }
@@ -732,11 +778,11 @@ export class ChatView extends LitElement {
   }
 
   private get handlesScrollIntent(): boolean {
-    return this.behaviors.followTail || this.behaviors.rememberPosition;
+    return this.behaviors.followTail || this.behaviors.rememberPosition || this.behaviors.anchorPrepends || this.behaviors.anchorEnhancements;
   }
 
   private scrollContentChanged(changed: Map<string, unknown>): boolean {
-    return changed.has("messages") || changed.has("historyReady") || changed.has("messageEnd") || changed.has("messageTotal") || changed.has("onSubmitAsk") || changed.has("pendingDialogs") || changed.has("closedDialogs");
+    return changed.has("messages") || changed.has("transcriptRenderers") || changed.has("historyReady") || changed.has("messageEnd") || changed.has("messageTotal") || changed.has("onSubmitAsk") || changed.has("pendingDialogs") || changed.has("closedDialogs");
   }
 
   private requestLoadMore(): void {
@@ -762,13 +808,14 @@ export class ChatView extends LitElement {
     return typeof previousOldest !== "object" || previousOldest === null || Reflect.get(previousOldest, "dialogId") !== oldest.dialogId;
   }
 
-  /** Public navigation hooks; the position-memory flow owns their effects. */
+  /** Public navigation hooks delegate to the viewport owner. */
   restoreScrollPosition(): void {
     this.scrollFlows.restorePosition();
   }
 
-  saveScrollPosition(sessionId = this.scrollKey || machineSessionKey(this.machineId, this.sessionId)): void {
-    this.scrollFlows.savePosition(sessionId);
+  saveScrollPosition(sessionId = this.sessionId): void {
+    this.scrollFlows.savePosition(sessionId === this.sessionId && this.scrollKey !== ""
+      ? this.scrollKey : chatScrollScopeKey(this.machineId, sessionId));
   }
 
   private scrollAnchorElements(): HTMLElement[] {

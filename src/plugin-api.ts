@@ -2,6 +2,8 @@ import type { ReactiveController, ReactiveControllerHost, TemplateResult } from 
 import type { LocalizationReader, LocalizedMessages, MessageDefinitions, TranslationContribution } from "./shared/localization.js";
 export type * from "./shared/localization.js";
 export type { TerminalTitlePresentation } from "./shared/terminalTitlePresentation.js";
+export type { MarkdownExtensionContribution, MarkdownExtensionToken, MarkdownRenderRequest, MarkdownRenderingCapability } from "./shared/markdownTypes.js";
+import type { MarkdownExtensionContribution } from "./shared/markdownTypes.js";
 
 /** Localization registrations and observers are released when this activation ends. */
 export interface PluginLocalization extends LocalizationReader {
@@ -14,7 +16,7 @@ export interface PluginLocalization extends LocalizationReader {
   /** Attach live language/catalog updates to a Lit host. */
   controller(host: ReactiveControllerHost): ReactiveController;
 }
-import type { DeleteWorkspaceFileResponse, FileContentResponse, FileTreeResponse, MachineKind, PluginBackend, PluginPeer, MoveWorkspaceFileOptions, MoveWorkspaceFileResponse, PiWebStatusResponse, PluginCapability, PluginCapabilityProvision, MaintenanceTerminalCommandRun, TerminalCommandRunHandle, WorkspaceProviderMetadata, WorkspaceRemovalPresentation, WriteWorkspaceFileOptions, WriteWorkspaceFileResponse } from "./shared/pluginApiTypes.js";
+import type { DeleteWorkspaceDirectoryOptions, DeleteWorkspaceFileResponse, FileContentResponse, FileTreeResponse, MachineKind, PluginBackend, PluginPeer, MoveWorkspaceFileOptions, MoveWorkspaceFileResponse, PiWebStatusResponse, PluginCapability, PluginCapabilityProvision, MaintenanceTerminalCommandRun, TerminalCommandRunHandle, WorkspaceTerminalCommandRunHandle, WorkspaceProviderMetadata, WorkspaceRemovalPresentation, WorkspaceTreeMetadataMode, WriteWorkspaceFileOptions, WriteWorkspaceFileResponse } from "./shared/pluginApiTypes.js";
 
 export type {
   FileContentMediaType,
@@ -50,12 +52,15 @@ export type {
   MaintenanceTerminalCommandRun,
   TerminalCommandRun,
   TerminalCommandRunHandle,
+  WorkspaceTerminalCommandRunHandle,
   TerminalCommandRunStatus,
   WorkspaceProviderCapabilities,
   WorkspaceProviderMetadata,
   WorkspaceRemovalPresentation,
+  WorkspaceTreeMetadataMode,
   WriteWorkspaceFileOptions,
   WriteWorkspaceFileResponse,
+  DeleteWorkspaceDirectoryOptions,
   DeleteWorkspaceFileResponse,
   MoveWorkspaceFileOptions,
   MoveWorkspaceFileResponse,
@@ -63,10 +68,10 @@ export type {
 
 export type { PluginCatalogV1, PluginCatalogProject, PluginCatalogWorkspace, PluginSessionSnapshot, PluginWorkspaceSelection, PluginSessionSelection, PluginCatalogReadOptions } from "./shared/pluginCatalogTypes.js";
 import type { PluginCatalogV1 } from "./shared/pluginCatalogTypes.js";
-export type { PluginSessionLifecycleV1, PluginSessionLifecycleState, PluginSessionLifecycleOptions } from "./shared/pluginSessionLifecycleTypes.js";
-import type { PluginSessionLifecycleV1 } from "./shared/pluginSessionLifecycleTypes.js";
+export type { PluginSessionLifecycleV1, PluginSessionLifecycleV2, PluginSessionLifecycleState, PluginSessionLifecycleOptions } from "./shared/pluginSessionLifecycleTypes.js";
+import type { PluginSessionLifecycleV1, PluginSessionLifecycleV2 } from "./shared/pluginSessionLifecycleTypes.js";
 
-// eslint-disable-next-line @typescript-eslint/no-deprecated -- The host intentionally accepts supported legacy entries.
+// oxlint-disable-next-line typescript/no-deprecated -- The host intentionally accepts supported legacy entries.
 export type PiWebPlugin = LegacyPiWebPlugin | PiWebPluginV5;
 
 /** Current browser entrypoint. Existing contribution kinds and lifecycle behavior are unchanged. */
@@ -87,6 +92,14 @@ export interface PluginCatalog extends PluginCatalogV1 {
 
 export interface PluginSessionLifecycle extends PluginSessionLifecycleV1 {
   readonly machineId: string;
+  /** Interrupt current work without closing the runtime. Omitted by older browser hosts;
+   * an older target daemon may still reject the request. No persistent pause or descendant control.
+   */
+  readonly abort?: PluginSessionLifecycleV2["abort"];
+  /** Stop work and unload the runtime, preserving any saved conversation.
+   * Omitted by older browser hosts; an older target daemon may still reject the request.
+   */
+  readonly close?: PluginSessionLifecycleV2["close"];
 }
 
 export interface PluginDiscoveryContext {
@@ -96,8 +109,8 @@ export interface PluginDiscoveryContext {
   readonly backend?: PluginBackend;
 }
 
-export type PluginRuntimeContextV5 = PluginRuntimeContext & PluginDiscoveryContext;
-export type ApplicationPanelContextV5 = ApplicationPanelContext & PluginDiscoveryContext;
+export type PluginRuntimeContextV5 = PluginRuntimeContext & PluginDiscoveryContext & { readonly lifecycle?: MachineLifecycle };
+export type ApplicationPanelContextV5 = ApplicationPanelContext & PluginDiscoveryContext & { readonly lifecycle?: MachineLifecycle };
 export type WorkspacePanelContextV5 = WorkspacePanelContext & PluginDiscoveryContext;
 export type WorkspaceLabelContextV5 = WorkspaceLabelContext & PluginDiscoveryContext;
 export type SessionLabelContextV5 = SessionLabelContext & PluginDiscoveryContext;
@@ -114,8 +127,10 @@ export type DisplayedMessageActionContextV5 = DisplayedMessageActionContext & Pl
 export interface PluginContributionsV5 extends Omit<PluginContributions, "actions" | "applicationPanels" | "workspacePanels" | "workspaceLabels" | "sessionLabels" | "messageActions" | "contentRenderers" | "themes"> {
   stylesheets?: StylesheetContribution[];
   syntaxHighlighters?: SyntaxHighlighterContribution[];
+  markdownExtensions?: MarkdownExtensionContribution[];
   filePreviewers?: FilePreviewerContribution[];
   contentRenderers?: ContentRendererContributionV5[];
+  transcriptRenderers?: TranscriptRendererContribution[];
   /** @deprecated Declare static themes in package.json piWeb.plugins[].themes with browserRoot and stylesheet paths. */
   themes?: ThemeContributionV5[];
   fileIconThemes?: FileIconThemeContribution[];
@@ -252,6 +267,81 @@ export interface ContentRendererContributionV5 extends Omit<ContentRendererContr
   supports?(request: Readonly<ContentRenderRequest>): boolean;
   render(input: ContentRendererInputV5): TemplateResult;
 }
+
+export interface TranscriptRendererScope {
+  readonly machineId: string;
+  readonly sessionId: string;
+  readonly projectId?: string;
+  readonly workspaceId?: string;
+}
+
+export interface TranscriptToolEntry {
+  readonly toolCallId?: string;
+  readonly toolName: string;
+  readonly args?: unknown;
+  readonly status: "pending" | "running" | "success" | "error";
+  readonly content?: unknown;
+  readonly details?: unknown;
+  readonly resultText?: string;
+}
+
+export interface TranscriptMessageEntry {
+  readonly entryId?: string;
+  readonly customType: string;
+  readonly content: unknown;
+  readonly details?: unknown;
+}
+
+export interface TranscriptRendererInput {
+  readonly scope: TranscriptRendererScope;
+  /** This renderer's paired backend on the entry's machine; revoked with signal. */
+  readonly backend?: PluginBackend;
+  /** Aborted when the entry, selection, mounting, or plugin lifetime changes. */
+  readonly signal: AbortSignal;
+  /** Report asynchronous failure; calls from obsolete renders are ignored. */
+  readonly fail: (error: unknown) => void;
+}
+
+export interface TranscriptToolRendererInput extends TranscriptRendererInput {
+  readonly entry: TranscriptToolEntry;
+}
+
+export interface TranscriptMessageRendererInput extends TranscriptRendererInput {
+  readonly entry: TranscriptMessageEntry;
+}
+
+/**
+ * Render synchronously; undefined retains the host's generic view, without continuing the chain.
+ * Treat inputs as read-only and honor signal for component-owned asynchronous work.
+ */
+export interface TranscriptToolRenderer {
+  /** Defaults to activity. Standalone keeps the entry outside collapsed activity, including its fallback. */
+  readonly placement?: "activity" | "standalone";
+  render(input: TranscriptToolRendererInput): TemplateResult | undefined;
+}
+
+/**
+ * Resolve synchronously; call next() to delegate to the remaining tool resolvers.
+ * The web transcript supplies its core default renderer at the chain tail. next() may
+ * return undefined when another resolver stops the chain or a caller supplies no base.
+ * Returning undefined retains the host's generic view. Resolvers receive no entry payloads.
+ */
+export type TranscriptToolRendererResolver = (
+  toolName: string,
+  next: () => TranscriptToolRenderer | undefined,
+) => TranscriptToolRenderer | undefined;
+
+/** Tools resolve in discovery order; custom messages use the first exact customType match. */
+export type TranscriptRendererContribution = {
+  id: LocalContributionId;
+  target: "tool";
+  resolve: TranscriptToolRendererResolver;
+} | {
+  id: LocalContributionId;
+  target: "custom-message";
+  customType: string;
+  render(input: TranscriptMessageRendererInput): TemplateResult | undefined;
+};
 
 export interface FilePreviewRequest {
   readonly machineId: string;
@@ -451,6 +541,8 @@ export interface PluginProjects {
   listProjects(): Promise<readonly PluginProject[]>;
   /** Suggest directories matching a path query using the host's project picker rules. */
   suggestDirectories(query: string): Promise<readonly PluginProjectDirectorySuggestion[]>;
+  /** Parent folder resolved on this machine. A suggestion is not a saved convention. Absent on older hosts. */
+  getWorktreeFolder?(projectId: string): Promise<{ readonly path: string; readonly configured: boolean }>;
 }
 
 /** Selected conversation snapshot, scoped to PluginRuntimeState.selectedMachine. */
@@ -572,6 +664,31 @@ export interface PluginNavigate {
   (destination: PluginNavigationPatchDestination, options: PluginNavigationOptions & { mode: "patch" }): Promise<void>;
 }
 
+export type RestartServices = "web" | "sessiond" | "both";
+
+/** Terminal acceptance is not service restart completion or health. */
+export type RestartResult = "cancelled" | "launched";
+
+/** Direct restarts require an explicit service choice. Confirmation is the default. */
+export type RestartRequest =
+  | { services?: RestartServices; confirm?: true }
+  | { services: RestartServices; confirm: false };
+
+/** Host-owned lifecycle operations, bound to this context's machine. */
+export interface MachineLifecycle {
+  /**
+   * Open restart confirmation, or launch directly with confirm: false.
+   * Direct controls must identify the machine/services and warn about interruption.
+   * Returns "cancelled" when confirmation is dismissed, or "launched" when the
+   * terminal accepts the command; neither reports restart completion or health.
+   * Direct launch failures are reported by the host and reject. Confirmation
+   * errors stay in the dialog for retry or cancellation; if the dialog is removed
+   * during a launch, its promise still reports launch acceptance or rejects.
+   * Older hosts may omit this capability.
+   */
+  requestRestart(options?: RestartRequest): Promise<RestartResult>;
+}
+
 export interface PluginRuntimeContext {
   /** Navigate using host restoration defaults. Route failures appear in the host UI. */
   navigate: PluginNavigate;
@@ -593,6 +710,8 @@ export interface PluginRuntimeContext {
   /** Invalidate plugin workspace-panel data for the selected workspace, optionally targeting one qualified panel id. */
   refreshWorkspacePanels: (panelId?: QualifiedContributionId) => void | Promise<void>;
   refreshAppData: () => void | Promise<void>;
+  /** Re-list the project captured by this context on its machine without navigating. Absent on older hosts. */
+  refreshProjectWorkspaces?: () => void | Promise<void>;
   /** Force a fresh PI WEB release check on the selected machine. Optional for compatibility with older hosts. */
   checkForPiWebUpdates?: () => void | Promise<void>;
   reloadPage: () => void;
@@ -638,7 +757,7 @@ export interface MessageActionFeedback {
   readonly icon?: TemplateResult;
 }
 
-// eslint-disable-next-line @typescript-eslint/no-invalid-void-type -- Preserve existing void callbacks while allowing opt-in feedback.
+// oxlint-disable-next-line typescript/no-invalid-void-type -- Preserve existing void callbacks while allowing opt-in feedback.
 export type MessageActionResult = void | MessageActionFeedback;
 
 interface MessageActionDefinition<AvailabilityContext, Context> {
@@ -691,6 +810,8 @@ export interface PluginAction {
   /** Former qualified action ids whose saved shortcut preference should still apply. */
   shortcutAliases?: QualifiedContributionId[];
   group?: string;
+  /** The first enabled workspace-create action also appears as a + in the Workspaces heading. */
+  placement?: "workspace-create";
   enabled?: (context: PluginRuntimeContext) => boolean;
   /** Explain why a disabled action is visible but unavailable. */
   disabledReason?: (context: PluginRuntimeContext) => string | undefined;
@@ -710,6 +831,8 @@ export interface Workspace {
 
 export interface WorkspaceFileRequestOptions {
   readonly signal?: AbortSignal;
+  /** Directory listing detail. `none` skips per-entry size and modification time. */
+  readonly metadata?: WorkspaceTreeMetadataMode;
 }
 
 export interface WorkspaceFileReferenceOptions {
@@ -765,6 +888,10 @@ export interface WorkspaceFilesCapabilityV1 extends WorkspaceFiles {
   readonly maxInlinePreviewBytes: number;
   readFile(path: string, options?: WorkspaceFileRequestOptions): Promise<FileContentResponse>;
   listFiles(path: string, options?: WorkspaceFileRequestOptions): Promise<FileTreeResponse>;
+  /** Delete an empty workspace directory, or opt in to removing its contents with `recursive: true`.
+   *  The workspace root is refused. Symlinks are unlinked without deleting their targets.
+   *  A missing entry returns `{ existed: false }`. Feature-detect on older hosts. */
+  deleteDirectory?(path: string, options?: DeleteWorkspaceDirectoryOptions): Promise<DeleteWorkspaceFileResponse>;
   /** Return a browser-ready URL already resolved by the host for this deployment and machine. */
   previewUrl(path: string, options?: WorkspaceFileReferenceOptions): string;
   /** Return a browser-ready download URL already resolved by the host for this deployment and machine. */
@@ -804,7 +931,7 @@ export interface WorkspaceTerminalCommandInput {
 
 export interface WorkspacePanelTerminal {
   open(options?: { terminalId?: string | undefined }): void;
-  runCommand(input: WorkspaceTerminalCommandInput): Promise<TerminalCommandRunHandle>;
+  runCommand(input: WorkspaceTerminalCommandInput): Promise<WorkspaceTerminalCommandRunHandle>;
 }
 
 export interface MaintenanceTerminal {
@@ -819,6 +946,8 @@ export interface WorkspacePanelNavigationV1 {
   readonly contributionId: QualifiedContributionId;
   readonly query: Readonly<Record<string, string | readonly string[]>>;
   set(key: string, value: ContributionQueryValue | undefined | null, options?: { replace?: boolean | undefined }): void;
+  /** Update several local keys in one history entry. Null or undefined removes a key. Omitted by older hosts. */
+  patch?(values: Readonly<Record<string, ContributionQueryValue | undefined | null>>, options?: { replace?: boolean | undefined }): void;
 }
 
 export interface WorkspacePanelContext extends WorkspaceContext {
@@ -842,7 +971,7 @@ export interface ApplicationPanelContext {
   terminal?: WorkspacePanelTerminal;
   /** Runs on this machine in PI WEB's maintenance directory, independent of workspace selection. Omitted by older hosts. */
   maintenanceTerminal?: MaintenanceTerminal;
-  /** Contribution-scoped workspace queries; present only when a workspace is selected. */
+  /** Contribution-scoped query state. Without a workspace, present for the selected or default panel. Older hosts require a workspace. */
   navigation?: WorkspacePanelNavigationV1;
   navigate: PluginNavigate;
   prompt: PluginPromptEditor;

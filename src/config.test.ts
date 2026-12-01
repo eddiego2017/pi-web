@@ -2,9 +2,7 @@ import { chmod, lstat, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile 
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { DEFAULT_ATTACHMENT_FOLDER, DEFAULT_EXTENSION_DIALOGS_TIMEOUT_MS, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_UPLOADS_FOLDER, AGENT_SESSION_DIR_ENV_KEYS, agentSessionDirEnvOverride, askUserEnabled, detectDeprecatedAgentInputs, effectiveAgentConfig, environmentFactsEnabled, effectivePiWebConfig, loadPiWebConfig, maxUploadBytes, offlineModeEnabled, savePiWebConfig, sessionArchiveDirectory, sessionMessagesEnabled, spawnSessionsEnabled, subsessionsEnabled, applyPiWebConfigEnv, overlayPiWebConfig, piWebConfigSources, piWebConfigEnforcedSettings, resolveEffectivePiWebConfig } from "./config.js";
-
-import { KNOWN_THINKING_LEVELS } from "./shared/thinkingLevels.js";
+import { DEFAULT_ATTACHMENT_FOLDER, DEFAULT_EXTENSION_DIALOGS_TIMEOUT_MS, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_UPLOADS_FOLDER, AGENT_SESSION_DIR_ENV_KEYS, agentSessionDirEnvOverride, askUserEnabled, detectDeprecatedAgentInputs, effectiveAgentConfig, environmentFactsEnabled, effectivePiWebConfig, loadPiWebConfig, maxUploadBytes, offlineModeEnabled, savePiWebConfig, sessionArchiveDirectory, sessionMessagesEnabled, spawnSessionsEnabled, subsessionsEnabled, applyPiWebConfigEnv, overlayPiWebConfig, piWebConfigSources, piWebConfigEnforcedSettings, resolveEffectivePiWebConfig, examplePiWebConfig } from "./config.js";
 
 let tempDir: string;
 let configPath: string;
@@ -34,6 +32,81 @@ describe("configuration save integrity", () => {
   it("validates bootstrap boolean policies before resolving effective configuration", () => {
     expect(() => effectivePiWebConfig({ env: { PI_WEB_CONFIG: configPath, PI_WEB_SKIP_VERSION_CHECK: "perhaps" } })).toThrow("PI_WEB_SKIP_VERSION_CHECK");
     expect(() => effectivePiWebConfig({ env: { PI_WEB_CONFIG: configPath, PI_WEB_OFFLINE: "yes" } })).toThrow("PI_WEB_OFFLINE");
+  });
+});
+
+describe("service logging", () => {
+  it("defaults to info without HTTP access logs", () => {
+    expect(effectivePiWebConfig(testOptions()).config).toMatchObject({ logLevel: "info", httpAccessLog: false });
+    expect(loadPiWebConfig(testOptions()).config).toEqual({});
+  });
+
+  it.each(["trace", "debug", "info", "warn", "error", "fatal", "silent"])("accepts logLevel %s", (level) => {
+    expect(applyPiWebConfigEnv({}, { PI_WEB_LOG_LEVEL: level }).logLevel).toBe(level);
+  });
+
+  it.each([
+    ["logLevel", "PI_WEB_LOG_LEVEL", "verbose"],
+    ["logLevel", "PI_WEB_LOG_LEVEL", ""],
+    ["httpAccessLog", "PI_WEB_HTTP_ACCESS_LOG", "yes"],
+  ])("rejects invalid %s in files and environment with the source", async (key, envName, value) => {
+    await writeFile(configPath, JSON.stringify({ [key]: value }));
+    expect(() => loadPiWebConfig(testOptions())).toThrow(configPath);
+    expect(() => applyPiWebConfigEnv({}, { [envName]: value })).toThrow(envName);
+  });
+});
+
+describe("Host access decision", () => {
+  it("leaves fresh installs undecided without writing an override", async () => {
+    expect(effectivePiWebConfig(testOptions()).config).not.toHaveProperty("hostAccess");
+    expect(await readdir(tempDir)).not.toContain("config.json");
+    expect(JSON.parse(examplePiWebConfig())).not.toHaveProperty("hostAccess");
+  });
+
+  it.each([[], ["old.example.test"], true].map((allowedHosts) => ({ allowedHosts })))("keeps legacy allowedHosts $allowedHosts undecided without rewriting the file", async ({ allowedHosts }) => {
+    const original = JSON.stringify({ allowedHosts });
+    await writeFile(configPath, original);
+    expect(effectivePiWebConfig(testOptions()).config).toMatchObject({ allowedHosts });
+    expect(effectivePiWebConfig(testOptions()).config).not.toHaveProperty("hostAccess");
+    expect(await readFile(configPath, "utf8")).toBe(original);
+  });
+
+  it.each([{ mode: "any" as const }, { mode: "restricted" as const, hosts: [] }, { mode: "restricted" as const, hosts: [".example.test"] }])("persists and resolves an explicit %j decision", (hostAccess) => {
+    savePiWebConfig({ hostAccess }, testOptions());
+    expect(loadPiWebConfig(testOptions()).config.hostAccess).toEqual(hostAccess);
+    expect(effectivePiWebConfig(testOptions()).config.hostAccess).toEqual(hostAccess);
+    expect(piWebConfigSources(loadPiWebConfig(testOptions()), testOptions())).toMatchObject({ "/hostAccess": "config" });
+  });
+
+  it("replaces defaults, writable and enforced objects atomically and resets to absence", async () => {
+    const defaults = join(tempDir, "defaults.json");
+    const restricted = { mode: "restricted" as const, hosts: ["default.test"] };
+    await writeFile(defaults, JSON.stringify({ hostAccess: restricted }));
+    const options = { env: { ...testOptions().env, PI_WEB_DEFAULTS_CONFIG: defaults } };
+    expect(effectivePiWebConfig(options).config.hostAccess).toEqual(restricted);
+    savePiWebConfig({ hostAccess: { mode: "any" } }, options);
+    expect(effectivePiWebConfig(options).config.hostAccess).toEqual({ mode: "any" });
+    const enforced = { env: { ...options.env, PI_WEB_HOST_ACCESS: JSON.stringify({ mode: "restricted", hosts: [] }) } };
+    expect(effectivePiWebConfig(enforced).config.hostAccess).toEqual({ mode: "restricted", hosts: [] });
+    expect(loadPiWebConfig(enforced).config.hostAccess).toEqual({ mode: "any" });
+    expect(piWebConfigEnforcedSettings(enforced.env)["/hostAccess"]).toBe("PI_WEB_HOST_ACCESS");
+    savePiWebConfig({}, options);
+    expect(effectivePiWebConfig(options).config.hostAccess).toEqual(restricted);
+    expect(effectivePiWebConfig(testOptions()).config).not.toHaveProperty("hostAccess");
+  });
+
+  it("rejects malformed saved and deployment policy even when the environment overrides it", async () => {
+    await writeFile(configPath, JSON.stringify({ hostAccess: { mode: "restricted" } }));
+    expect(() => effectivePiWebConfig({ env: { ...testOptions().env, PI_WEB_HOST_ACCESS: '{"mode":"any"}' } })).toThrow("hostAccess");
+    expect(() => effectivePiWebConfig({ env: { PI_WEB_CONFIG: join(tempDir, "missing.json"), PI_WEB_DEFAULTS_CONFIG: configPath } })).toThrow("hostAccess");
+  });
+
+  it("keeps legacy enforcement independent from hostAccess", () => {
+    const hostAccess = { mode: "restricted" as const, hosts: [] };
+    const env = { ...testOptions().env, PI_WEB_ALLOWED_HOSTS: "true" };
+    savePiWebConfig({ hostAccess }, { env });
+    expect(effectivePiWebConfig({ env }).config.hostAccess).toEqual(hostAccess);
+    expect(piWebConfigEnforcedSettings(env)).toEqual({ "/allowedHosts": "PI_WEB_ALLOWED_HOSTS" });
   });
 });
 
@@ -103,41 +176,6 @@ describe("sessionArchive config", () => {
     expect(sessionArchiveDirectory({ ...env, PI_WEB_SESSION_ARCHIVE_DIR: "" }, config, tempDir)).toBe(join(tempDir, "configured"));
     expect(sessionArchiveDirectory({}, { sessionArchive: { directory: tempDir } }, resolve(tempDir, "other"))).toBe(tempDir);
     expect(sessionArchiveDirectory(env, { sessionArchive: {} }, tempDir)).toBe(join(tempDir, "state", "archived-sessions"));
-  });
-});
-
-describe("sessionNaming config", () => {
-  it.each([{}, { model: "provider/model" }, { maxTokens: 24 }, { timeoutMs: 1 }, { timeoutMs: 10000 }, { timeoutMs: 2147483647 }, { model: "provider/org/model", maxTokens: Number.MAX_SAFE_INTEGER }, ...KNOWN_THINKING_LEVELS.map((thinkingLevel) => ({ thinkingLevel }))])("round-trips overrides %j without adding defaults", (sessionNaming) => {
-    savePiWebConfig({ sessionNaming }, testOptions());
-    expect(loadPiWebConfig(testOptions()).config.sessionNaming).toEqual(sessionNaming);
-    expect(effectivePiWebConfig(testOptions()).config.sessionNaming).toEqual(sessionNaming);
-  });
-
-  it("preserves overrides on unrelated saves and resets with an empty object", async () => {
-    const sessionNaming = { model: "provider/model", maxTokens: 80, thinkingLevel: "off" as const, timeoutMs: 15000 };
-    savePiWebConfig({ sessionNaming }, testOptions());
-    savePiWebConfig({ ...loadPiWebConfig(testOptions()).config, port: 9000 }, testOptions());
-    expect(loadPiWebConfig(testOptions()).config.sessionNaming).toEqual(sessionNaming);
-    savePiWebConfig({ ...loadPiWebConfig(testOptions()).config, sessionNaming: {} }, testOptions());
-    expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual({ port: 9000, sessionNaming: {} });
-    savePiWebConfig({}, testOptions());
-    expect(loadPiWebConfig(testOptions()).config).not.toHaveProperty("sessionNaming");
-    expect(effectivePiWebConfig(testOptions()).config).not.toHaveProperty("sessionNaming");
-  });
-
-  it.each([
-    null, [], "provider/model", { unknown: true },
-    ...["", "model", "/model", "provider/", " provider/model", "provider/model ", "provider /model", 42, null].map((model) => ({ model })),
-    ...[0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "24", null].map((maxTokens) => ({ maxTokens })),
-    ...["", "ultra", "MINIMAL", " minimal ", null, false, 42, {}, []].map((thinkingLevel) => ({ thinkingLevel })),
-    ...[0, -1, 1.5, 2147483648, Number.MAX_SAFE_INTEGER, "10000", null, false, {}, []].map((timeoutMs) => ({ timeoutMs })),
-  ])("rejects invalid overrides %j when loading", async (sessionNaming) => {
-    await writeFile(configPath, JSON.stringify({ sessionNaming }), "utf8");
-    expect(() => loadPiWebConfig(testOptions())).toThrow("PI WEB config sessionNaming");
-  });
-
-  it.each([NaN, Infinity, -Infinity, 0, 2147483648])("rejects invalid timeout %s before saving", (timeoutMs) => {
-    expect(() => savePiWebConfig({ sessionNaming: { timeoutMs } }, testOptions())).toThrow("sessionNaming.timeoutMs");
   });
 });
 
@@ -552,6 +590,31 @@ describe("sessionMessages configuration", () => {
   });
 });
 
+describe("crossProjectSessionMessages configuration", () => {
+  it("defaults off and resolves deployment, saved, and enforced choices without enabling messaging", async () => {
+    expect(effectivePiWebConfig(testOptions()).config.crossProjectSessionMessages).toBe(false);
+    const defaultsPath = join(tempDir, "defaults.json");
+    await writeFile(defaultsPath, JSON.stringify({ crossProjectSessionMessages: true }));
+    const options = { env: { ...testOptions().env, PI_WEB_DEFAULTS_CONFIG: defaultsPath } };
+    expect(effectivePiWebConfig(options).config.crossProjectSessionMessages).toBe(true);
+    savePiWebConfig({ crossProjectSessionMessages: false, sessionMessages: false }, options);
+    expect(loadPiWebConfig(options).config.crossProjectSessionMessages).toBe(false);
+    expect(effectivePiWebConfig(options).config.crossProjectSessionMessages).toBe(false);
+    const enforcedOptions = { env: { ...options.env, PI_WEB_CROSS_PROJECT_SESSION_MESSAGES: "1" } };
+    expect(effectivePiWebConfig(enforcedOptions).config).toMatchObject({ crossProjectSessionMessages: true, sessionMessages: false });
+    expect(loadPiWebConfig(enforcedOptions).config.crossProjectSessionMessages).toBe(false);
+    expect(piWebConfigSources(loadPiWebConfig(enforcedOptions), enforcedOptions)["/crossProjectSessionMessages"]).toBe("PI_WEB_CROSS_PROJECT_SESSION_MESSAGES");
+    savePiWebConfig({}, options);
+    expect(loadPiWebConfig(options).config).not.toHaveProperty("crossProjectSessionMessages");
+    expect(effectivePiWebConfig(options).config.crossProjectSessionMessages).toBe(true);
+  });
+
+  it.each([null, "true", 1, {}, []])("rejects nonboolean file value %j", async (crossProjectSessionMessages) => {
+    await writeFile(configPath, JSON.stringify({ crossProjectSessionMessages }));
+    expect(() => loadPiWebConfig(testOptions())).toThrow("crossProjectSessionMessages must be a boolean");
+  });
+});
+
 describe("spawnSessionsEnabled", () => {
   it("is on by default when nothing is configured", () => {
     expect(spawnSessionsEnabled({}, {})).toBe(true);
@@ -705,9 +768,9 @@ describe("configuration layers", () => {
   });
 
   it("overlays namespaces but replaces ordinary object and array settings", () => {
-    const base = { basePaths: ["/base"], shortcuts: { one: "a" }, defaultTheme: { themeId: "themes:light", auto: true }, sessionNaming: { maxTokens: 10 }, defaultLocalization: { language: "de" }, plugins: { git: { enabled: false, settings: { value: { old: 1 }, keep: [1] } } } };
-    const result = overlayPiWebConfig(base, { basePaths: [], shortcuts: {}, sessionNaming: {}, defaultLocalization: {}, plugins: { git: { settings: { value: {} } } } });
-    expect(result).toMatchObject({ basePaths: [], shortcuts: {}, sessionNaming: { maxTokens: 10 }, defaultLocalization: { language: "de" }, plugins: { git: { enabled: false, settings: { value: {}, keep: [1] } } } });
+    const base = { basePaths: ["/base"], shortcuts: { one: "a" }, defaultTheme: { themeId: "themes:light", auto: true }, defaultLocalization: { language: "de" }, plugins: { git: { enabled: false, settings: { value: { old: 1 }, keep: [1] } } } };
+    const result = overlayPiWebConfig(base, { basePaths: [], shortcuts: {}, defaultLocalization: {}, plugins: { git: { settings: { value: {} } } } });
+    expect(result).toMatchObject({ basePaths: [], shortcuts: {}, defaultLocalization: { language: "de" }, plugins: { git: { enabled: false, settings: { value: {}, keep: [1] } } } });
     expect(base.plugins.git.settings.value).toEqual({ old: 1 });
   });
 });
@@ -734,13 +797,13 @@ describe("environment setting resolution", () => {
 
   it("supports every core setting with source-aware validators", () => {
     const config = {
-      installationName: "Deployment", host: "0.0.0.0", port: 9001, allowedHosts: ["host"],
+      installationName: "Deployment", host: "0.0.0.0", port: 9001, allowedHosts: ["host"], hostAccess: { mode: "any" as const },
       shortcuts: { stop: null }, defaultTheme: { themeId: "themes:pi-web-light", auto: false },
       defaultLocalization: { language: "de" }, defaultStreamingBehavior: "followUp" as const,
       quietMode: true, plugins: { git: { enabled: false, settings: { key: { value: 1 } } } },
       basePaths: [], pathAccess: { allowedPaths: ["/a,b"] }, uploads: {}, attachments: {},
-      maxUploadBytes: 100, sessionNaming: { timeoutMs: 10 }, sessionArchive: { directory: "archive" },
-      spawnSessions: false, sessionMessages: false, subsessions: false, askUser: false, environmentFacts: false, extensionDialogsTimeoutMs: 0,
+      maxUploadBytes: 100, sessionArchive: { directory: "archive" },
+      spawnSessions: false, sessionMessages: false, crossProjectSessionMessages: true, subsessions: false, askUser: false, environmentFacts: false, extensionDialogsTimeoutMs: 0,
     };
     const env = Object.fromEntries(Object.entries(config).map(([key, value]) => [
       `PI_WEB_${key.replace(/[A-Z]/g, (letter) => `_${letter}`).toUpperCase()}`,
@@ -760,19 +823,17 @@ describe("environment setting resolution", () => {
   it("enforces only supplied fields in schema-declared settings containers", () => {
     const env = {
       PI_WEB_UPLOADS: "{}", PI_WEB_ATTACHMENTS: '{"defaultFolder":"forced"}',
-      PI_WEB_SESSION_NAMING: '{"model":"provider/forced"}', PI_WEB_SESSION_ARCHIVE: "{}",
+      PI_WEB_SESSION_ARCHIVE: "{}",
       PI_WEB_PATH_ACCESS: '{"allowedPaths":[]}',
     };
     expect(piWebConfigEnforcedSettings(env)).toEqual({
-      "/attachments/defaultFolder": "PI_WEB_ATTACHMENTS", "/sessionNaming/model": "PI_WEB_SESSION_NAMING", "/pathAccess/allowedPaths": "PI_WEB_PATH_ACCESS",
+      "/attachments/defaultFolder": "PI_WEB_ATTACHMENTS", "/pathAccess/allowedPaths": "PI_WEB_PATH_ACCESS",
     });
     expect(applyPiWebConfigEnv({
       uploads: { defaultFolder: "deployed" }, attachments: { defaultFolder: "saved" },
-      sessionNaming: { model: "provider/saved", maxTokens: 48, thinkingLevel: "minimal" },
       sessionArchive: { directory: "/archive" }, pathAccess: { allowedPaths: ["/saved"] },
     }, env)).toMatchObject({
       uploads: { defaultFolder: "deployed" }, attachments: { defaultFolder: "forced" },
-      sessionNaming: { model: "provider/forced", maxTokens: 48, thinkingLevel: "minimal" },
       sessionArchive: { directory: "/archive" }, pathAccess: { allowedPaths: [] },
     });
   });
@@ -790,12 +851,14 @@ describe("environment setting resolution", () => {
 
   it.each([
     ["PI_WEB_SESSION_MESSAGES", "yes"], ["PI_WEB_SESSION_MESSAGES", ""],
+    ["PI_WEB_CROSS_PROJECT_SESSION_MESSAGES", "yes"], ["PI_WEB_CROSS_PROJECT_SESSION_MESSAGES", ""],
     ["PI_WEB_QUIET_MODE", "yes"], ["PI_WEB_SPAWN_SESSIONS", "no"], ["PI_WEB_SUBSESSIONS", "2"],
     ["PI_WEB_QUIET_MODE", ""], ["PI_WEB_SPAWN_SESSIONS", ""], ["PI_WEB_SUBSESSIONS", ""],
     ["PI_WEB_ASK_USER", ""], ["PI_WEB_ENVIRONMENT_FACTS", ""], ["PI_WEB_INSTALLATION_NAME", "bad\nname"],
     ["PI_WEB_ASK_USER", "enabled"], ["PI_WEB_ENVIRONMENT_FACTS", "null"],
     ["PI_WEB_BASE_PATHS", "/a,/b"], ["PI_WEB_PATH_ACCESS", "[]"], ["PI_WEB_UPLOADS", "null"],
     ["PI_WEB_ALLOWED_HOSTS", "[broken"], ["PI_WEB_MAX_UPLOAD_BYTES", "0"],
+    ["PI_WEB_HOST_ACCESS", ""], ["PI_WEB_HOST_ACCESS", "false"], ["PI_WEB_HOST_ACCESS", "unknown"], ["PI_WEB_HOST_ACCESS", '{"mode":"restricted"}'],
     ["PI_WEB_EXTENSION_DIALOGS_TIMEOUT_MS", "-1"], ["PI_WEB_DEFAULT_THEME", "{}"],
   ])("rejects invalid %s with variable context", (key, value) => {
     expect(() => applyPiWebConfigEnv({}, { [key]: value })).toThrow(key);
@@ -804,6 +867,7 @@ describe("environment setting resolution", () => {
   it.each(["TRUE", "true", "1", "FALSE", "false", "0"])("parses strict boolean %s consistently", (value) => {
     const expected = /^(true|1)$/i.test(value);
     expect(applyPiWebConfigEnv({}, { PI_WEB_QUIET_MODE: value }).quietMode).toBe(expected);
+    expect(applyPiWebConfigEnv({}, { PI_WEB_CROSS_PROJECT_SESSION_MESSAGES: value }).crossProjectSessionMessages).toBe(expected);
     expect(spawnSessionsEnabled({ PI_WEB_SPAWN_SESSIONS: value })).toBe(expected);
     expect(sessionMessagesEnabled({ PI_WEB_SESSION_MESSAGES: value }, { sessionMessages: !expected })).toBe(expected);
     expect(subsessionsEnabled({ PI_WEB_SUBSESSIONS: value })).toBe(expected);
@@ -813,5 +877,5 @@ describe("environment setting resolution", () => {
 });
 
 function testOptions(): { env: NodeJS.ProcessEnv } {
-  return { env: { PI_WEB_CONFIG: configPath } };
+  return { env: { PI_WEB_CONFIG: configPath, PI_CODING_AGENT_DIR: join(tempDir, "agent") } };
 }

@@ -78,6 +78,8 @@ export type RunTerminalCommandOptions = TerminalScope & {
   metadata?: unknown;
   /** Private host-composition intent; never accepted from the paired browser protocol. */
   failureNotice?: TerminalCommandFailureNotice;
+  /** Private host-composition intent; never accepted from the paired browser protocol. */
+  onSettled?: () => void;
   cols?: number;
   rows?: number;
 }
@@ -119,6 +121,9 @@ export function snapshotMaintenanceExecutionContext(value: unknown): Maintenance
 export class TerminalService {
   private readonly terminals = new Map<string, TerminalRecord>();
   private readonly commandRuns = new Map<string, TerminalCommandRun>();
+  // Kept out of run snapshots and history. Only the start request receives the credential.
+  private readonly dismissalTokens = new Map<string, string>();
+  private readonly commandSettlements = new Map<string, () => void>();
   private activitySink: TerminalActivitySink | undefined;
   private disposed = false;
 
@@ -187,6 +192,12 @@ export class TerminalService {
     const createdAt = new Date().toISOString();
     const metadata = parseMetadata(options.metadata);
     const failureNotice = parseFailureNotice(options.failureNotice);
+    if (options.onSettled !== undefined && typeof options.onSettled !== "function") {
+      throw new Error("Terminal command settlement callback must be a function");
+    }
+    if (options.onSettled !== undefined && this.recordNotice === undefined) {
+      throw new Error("Terminal command settlement notices are unavailable");
+    }
     if (failureNotice !== undefined && this.recordNotice === undefined) {
       throw new Error("Terminal command failure notices are unavailable");
     }
@@ -204,6 +215,7 @@ export class TerminalService {
     };
     const running: TerminalCommandRun = { ...queued, status: "running", startedAt: new Date().toISOString() };
     this.commandRuns.set(commandRunId, running);
+    if (options.onSettled !== undefined) this.commandSettlements.set(commandRunId, options.onSettled);
 
     try {
       this.createTerminal({
@@ -220,10 +232,34 @@ export class TerminalService {
       });
     } catch (error) {
       this.commandRuns.delete(commandRunId);
+      this.commandSettlements.delete(commandRunId);
       throw error;
     }
 
     return copyCommandRun(this.commandRuns.get(commandRunId) ?? running);
+  }
+
+  runDismissibleWorkspaceCommand(options: RunTerminalCommandOptions): { run: TerminalCommandRun; dismissalToken: string } {
+    if (options.scope === "maintenance") throw new Error("Dismissible terminal commands require a workspace");
+    const dismissalToken = randomUUID();
+    const run = this.runCommand(options);
+    this.dismissalTokens.set(run.id, dismissalToken);
+    return { run, dismissalToken };
+  }
+
+  dismissWorkspaceCommandRun(scope: TerminalScope, runId: string, dismissalToken: string): void {
+    validateScope(scope);
+    const run = this.commandRuns.get(runId);
+    if (scope.scope === "maintenance" || run === undefined || !matchesIdentity(run, scope)
+      || this.dismissalTokens.get(runId) !== dismissalToken) {
+      throw new Error("Terminal command run is not dismissible with this credential");
+    }
+    if (!isTerminalCommandRunFinal(run.status)) throw new Error("Terminal command run has not completed");
+    const terminal = this.terminals.get(run.terminalId);
+    // Continuing a finished run detaches it from the new interactive shell.
+    if (terminal?.commandRunId === runId) this.closeRecord(terminal);
+    this.commandRuns.delete(runId);
+    this.dismissalTokens.delete(runId);
   }
 
   listCommandRuns(filter: TerminalCommandRunFilter = {}): TerminalCommandRun[] {
@@ -444,6 +480,18 @@ export class TerminalService {
       completedAt: new Date().toISOString(),
     };
     this.commandRuns.set(runId, completed);
+    const onSettled = this.commandSettlements.get(runId);
+    this.commandSettlements.delete(runId);
+    try {
+      onSettled?.();
+    } catch (error) {
+      this.recordNotice?.({
+        severity: "error",
+        message: "Terminal command follow-up failed. Refresh the workspace list.",
+        ...(completed.scope === "maintenance" ? {} : { scope: { projectId: completed.projectId } }),
+        context: { commandRunId: completed.id, detail: error instanceof Error ? error.message : String(error) },
+      });
+    }
     if (!this.disposed && completed.status === "failed" && failureNotice !== undefined) {
       this.recordNotice?.({
         severity: "error",

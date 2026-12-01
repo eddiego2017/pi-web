@@ -89,6 +89,22 @@ describe("workspace sidebar styling contract", () => {
     expect(list.onSelect).toHaveBeenCalledExactlyOnceWith(second);
   });
 
+  it("keeps intervention attention independent from actual work and unread", async () => {
+    const first = workspace("first");
+    const list = await mountWorkspaceList([first], machineStatusSnapshot({ workspaces: { first: { "core:intervention-required": true, "core:working": true, "core:unread": true } } }));
+    const row = rowFor(list, "first");
+    expect(row.getAttribute("data-activity")).toBe("intervention-required");
+    expect(row.getAttribute("data-busy")).toBe("true");
+    expect(row.querySelector(".unread-ring .intervention-required .activity-indicator.session")).not.toBeNull();
+    list.statusSnapshot = machineStatusSnapshot({ workspaces: { first: { "core:intervention-required": true } } });
+    await list.updateComplete;
+    expect(row.getAttribute("data-activity")).toBe("intervention-required");
+    expect(row.getAttribute("data-busy")).toBe("false");
+    expect(row.querySelector(".unread-ring")).toBeNull();
+    expect(row.querySelector(".activity-indicator.intervention-required")?.getAttribute("title")).toBe("Needs input");
+    expect(row.querySelector(".activity-indicator.session")).toBeNull();
+  });
+
   it("refreshes current, activity, busy and unread hooks without replacing the row", async () => {
     const first = workspace("first");
     const second = workspace("second");
@@ -119,7 +135,7 @@ describe("workspace sidebar styling contract", () => {
     expect(row.getAttribute("data-busy")).toBe("false");
     expect(row.getAttribute("data-unread")).toBe("false");
 
-    list.deletingWorkspaceIds = [first.id];
+    list.workspaceRemovalStatuses = new Map([[first.id, "removing"]]);
     await list.updateComplete;
     expect(row.getAttribute("data-busy")).toBe("true");
     expect(row.getAttribute("data-activity")).toBe("terminal");
@@ -127,7 +143,7 @@ describe("workspace sidebar styling contract", () => {
     await list.updateComplete;
     expect(row.getAttribute("data-activity")).toBe("idle");
     expect(row.getAttribute("data-busy")).toBe("true");
-    list.deletingWorkspaceIds = [];
+    list.workspaceRemovalStatuses = new Map();
     await list.updateComplete;
     expect(row.getAttribute("data-activity")).toBe("idle");
     expect(row.getAttribute("data-busy")).toBe("false");
@@ -250,7 +266,91 @@ function moveButton(list: WorkspaceList, label: string): HTMLButtonElement {
   return button;
 }
 
+describe("workspace drag ordering", () => {
+  it("forwards a drop without selecting or changing order before acknowledgement", async () => {
+    const workspaces = [workspace("a"), workspace("b"), workspace("c")];
+    const list = await mountWorkspaceList(workspaces);
+    const onReorder = vi.fn();
+    const onSelect = vi.fn();
+    list.onReorder = onReorder;
+    list.onSelect = onSelect;
+    await list.updateComplete;
+    stubWorkspaceDragGeometry(list);
+    const row = rowFor(list, "c");
+    workspacePointer(row, "pointerdown", 125);
+    workspacePointer(row, "pointermove", 10);
+    await list.updateComplete;
+    workspacePointer(row, "pointerup", 10);
+    row.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(onReorder).toHaveBeenCalledExactlyOnceWith(workspaces[2], workspaces[0], "before");
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(list.workspaces).toBe(workspaces);
+  });
+
+  it("keeps a drag across status refreshes but cancels when the project scope changes", async () => {
+    const list = await mountWorkspaceList([workspace("a"), workspace("b")]);
+    list.onReorder = vi.fn();
+    await list.updateComplete;
+    stubWorkspaceDragGeometry(list);
+    const row = rowFor(list, "b");
+    workspacePointer(row, "pointerdown", 75);
+    workspacePointer(row, "pointermove", 10);
+    list.workspaces = list.workspaces.map((item) => ({ ...item }));
+    list.statusSnapshot = machineStatusSnapshot({ workspaces: { a: { "core:working": true } } });
+    await list.updateComplete;
+    expect(list.shadowRoot?.querySelector(".list-drag-preview")).not.toBeNull();
+    list.projectId = "another-project";
+    await list.updateComplete;
+    expect(list.shadowRoot?.querySelector(".list-drag-preview")).toBeNull();
+    workspacePointer(row, "pointerup", 10);
+    expect(list.onReorder).not.toHaveBeenCalled();
+    list.onReorder = undefined;
+    await list.updateComplete;
+    expect(list.shadowRoot?.querySelector("[data-reorder-id]")).toBeNull();
+  });
+});
+
+function stubWorkspaceDragGeometry(list: WorkspaceList): void {
+  const body = list.shadowRoot?.querySelector(".list-body");
+  if (body === null || body === undefined) throw new Error("Missing workspace scroll body");
+  vi.spyOn(body, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 150));
+  list.shadowRoot?.querySelectorAll("[data-workspace-id]").forEach((row, index) => {
+    vi.spyOn(row, "getBoundingClientRect").mockReturnValue(new DOMRect(0, index * 50, 200, 50));
+  });
+}
+
+function workspacePointer(target: Element, type: string, clientY: number): void {
+  target.dispatchEvent(new PointerEvent(type, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 40, clientY, bubbles: true, composed: true }));
+}
+
 describe("workspace-list removal actions", () => {
+  it("keeps output available after failure and lets the user retry without selecting the row", async () => {
+    const target = workspace("feature", { isMain: false, removal: {
+      actionLabel: "Delete workspace", confirmation: "Delete workspace?", precondition: "v1.token",
+    } });
+    const list = await mountWorkspaceList([target]);
+    list.onSelect = vi.fn();
+    list.onViewRemovalOutput = vi.fn();
+    list.workspaceRemovalStatuses = new Map([[target.id, "removing"]]);
+    openMenu(list, target.label);
+    await expectTrustLoaded(list, true);
+    const row = rowFor(list, target.label);
+    const remove = row.querySelector<HTMLButtonElement>(".workspace-menu-actions .danger");
+    expect(remove?.disabled).toBe(true);
+
+    list.workspaceRemovalStatuses = new Map([[target.id, "failed"]]);
+    await list.updateComplete;
+    expect(row.querySelector(".workspace-status[role=status]")?.textContent).toContain("failed");
+    expect(remove?.disabled).toBe(false);
+    const viewOutput = [...row.querySelectorAll<HTMLButtonElement>(".workspace-menu-actions button")]
+      .find((button) => button.textContent === "View output");
+    if (viewOutput === undefined) throw new Error("Expected an action to view removal output");
+    viewOutput.click();
+    await list.updateComplete;
+    expect(list.onViewRemovalOutput).toHaveBeenCalledExactlyOnceWith(target);
+    expect(list.onSelect).not.toHaveBeenCalled();
+    expect(row.querySelector("[popover]")).toBeNull();
+  });
   it("updates the open Git removal action live and preserves its callback target", async () => {
     const removable = workspace("review", { isMain: false, removal: {
       actionLabel: "Delete workspace", confirmation: "Raw Git fallback", precondition: "v1.token",
@@ -319,10 +419,9 @@ describe("workspace-list removal actions", () => {
     list.shadowRoot?.querySelectorAll<HTMLButtonElement>(".action-menu-toggle")[1]?.click();
     await expectTrustLoaded(list, false);
     expect(trust.mock.calls).toEqual([["project-1", "neutral", "local"], ["project-1", "plain", "local"]]);
-    // The actions block stays visible for the project-trust toggle, but it
-    // must not offer a removal action without removal metadata.
-    expect(list.shadowRoot?.querySelector(".workspace-menu-actions")).not.toBeNull();
-    expect(list.shadowRoot?.querySelector(".workspace-menu-actions .danger")).toBeNull();
+    // Trust remains available even when there are no workspace actions.
+    expect(list.shadowRoot?.querySelector(".workspace-menu-trust")).not.toBeNull();
+    expect(list.shadowRoot?.querySelector(".workspace-menu-actions")).toBeNull();
   });
 });
 

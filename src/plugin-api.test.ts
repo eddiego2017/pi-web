@@ -6,6 +6,7 @@ import type {
   FilePreviewerContribution,
   FilePreviewingCapability,
   PluginContributionsV5,
+  DeleteWorkspaceDirectoryOptions,
   DeleteWorkspaceFileResponse,
   FileContentResponse,
   FileTreeResponse,
@@ -207,6 +208,14 @@ describe("public browser plugin API", () => {
     expectTypeOf<ReadonlyKeys<Pick<WorkspaceFilesCapabilityV1, "capabilityVersion" | "defaultUploadFolder" | "maxInlinePreviewBytes">>>().toEqualTypeOf<"capabilityVersion" | "defaultUploadFolder" | "maxInlinePreviewBytes">();
   });
 
+  it("lets plugins detect directory deletion independently on versioned files contexts", () => {
+    expectTypeOf<WorkspaceFilesCapabilityV1["deleteDirectory"]>().toEqualTypeOf<
+      ((path: string, options?: DeleteWorkspaceDirectoryOptions) => Promise<DeleteWorkspaceFileResponse>) | undefined
+    >();
+    expectTypeOf<DeleteWorkspaceDirectoryOptions>().toEqualTypeOf<{ recursive?: boolean }>();
+    expectTypeOf<IsOptional<WorkspaceFilesCapabilityV1, "deleteDirectory">>().toEqualTypeOf<true>();
+  });
+
   it("exposes only package peers and models their capabilities as valid detectable combinations", () => {
     type PeerIsOptional = IsOptional<WorkspaceContext, "peer">;
     type PeerRequestIsOptional = IsOptional<PluginPeer, "request">;
@@ -215,7 +224,7 @@ describe("public browser plugin API", () => {
     type PeerChannel = NonNullable<PluginPeer["openChannel"]>;
     type PeerResource = NonNullable<PluginPeer["resourceUrl"]>;
     type ResourceOnlyIsValid = { resourceUrl: PeerResource } extends PluginPeer ? true : false;
-    // eslint-disable-next-line @typescript-eslint/no-generated-empty-object-type -- Record<never, never> deliberately probes that an empty object does not satisfy the peer contract.
+    // oxlint-disable-next-line typescript/no-generated-empty-object-type -- Record<never, never> deliberately probes that an empty object does not satisfy the peer contract.
     type EmptyPeerIsValid = Record<never, never> extends PluginPeer ? true : false;
     type RequestOnlyIsValid = { request: PeerRequest } extends PluginPeer ? true : false;
     type ChannelOnlyIsValid = { openChannel: PeerChannel } extends PluginPeer ? true : false;

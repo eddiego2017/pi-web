@@ -1,14 +1,18 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, resolve } from "node:path";
+import { requireLogLevel, type PiWebLogLevel } from "./shared/logLevel.js";
 import type { PiWebConfigValues, PiWebDeprecatedAgentInput } from "./shared/apiTypes.js";
 import { isPiWebPluginId, piWebPluginIdPattern } from "./shared/pluginIds.js";
 import { requireDefaultThemePreference } from "./shared/themePreference.js";
 import { requireDefaultLocalization } from "./shared/defaultLocalization.js";
 import { requireDefaultStreamingBehavior } from "./shared/streamingBehavior.js";
-import { isKnownThinkingLevel } from "./shared/thinkingLevels.js";
+import { migrateSessionNamingConfig } from "./configSessionNamingMigration.js";
 import { requireInstallationName } from "./shared/installationName.js";
+import { requireWorktreeFolder } from "./shared/worktreeFolder.js";
+import { requireHostAccess } from "./shared/hostAccess.js";
+import { readConfigDocument, updateConfigDocument } from "./configFileStorage.js";
 
 import { PI_WEB_CONFIG_DEFINITIONS, overlayPiWebConfig, parsePiWebEnvBoolean, piWebConfigEnvName, piWebConfigNamespaceFields, piWebConfigSettingPointers } from "./shared/configResolution.js";
 import { versionChecksDisabled } from "./shared/versionCheckPolicy.js";
@@ -27,11 +31,14 @@ export interface LoadedPiWebConfig {
   deprecatedAgentInputs: readonly DeprecatedAgentInput[];
 }
 
-export interface EffectivePiWebConfig extends Omit<PiWebConfig, "uploads" | "attachments" | "spawnSessions" | "sessionMessages" | "subsessions" | "askUser" | "dockerEnvironmentFacts" | "agent" | "extensionDialogsTimeoutMs"> {
+export interface EffectivePiWebConfig extends Omit<PiWebConfig, "uploads" | "attachments" | "spawnSessions" | "sessionMessages" | "crossProjectSessionMessages" | "subsessions" | "askUser" | "dockerEnvironmentFacts" | "agent" | "extensionDialogsTimeoutMs"> {
+  logLevel: PiWebLogLevel;
+  httpAccessLog: boolean;
   uploads: NonNullable<PiWebConfig["uploads"]>;
   attachments: NonNullable<PiWebConfig["attachments"]>;
   spawnSessions: boolean;
   sessionMessages: boolean;
+  crossProjectSessionMessages: boolean;
   subsessions: boolean;
   askUser: boolean;
   environmentFacts: boolean;
@@ -63,6 +70,9 @@ export function defaultPiWebDataDir(): string {
  * per-image inline limit so several images fit in one request).
  */
 export const DEFAULT_MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
+
+export const DEFAULT_LOG_LEVEL = "info" satisfies PiWebLogLevel;
+export const DEFAULT_HTTP_ACCESS_LOG = false;
 
 export const DEFAULT_UPLOADS_FOLDER = ".pi-web/uploads";
 
@@ -186,9 +196,29 @@ export function loadPiWebConfig(options: LoadOptions = {}): LoadedPiWebConfig {
   const defaultsSelector = envValue(env, "PI_WEB_DEFAULTS_CONFIG");
   const defaultsPath = defaultsSelector === undefined ? undefined : resolve(options.cwd ?? process.cwd(), defaultsSelector);
   // A selected defaults file is deployment policy: a missing or corrupt file fails visibly.
-  const defaultsConfig = defaultsPath === undefined ? undefined : readConfig(defaultsPath);
+  const defaultsRecord = defaultsPath === undefined ? undefined : readConfigObject(defaultsPath);
+  const defaultsConfig = defaultsRecord === undefined ? undefined : parseFileConfig(defaultsRecord, defaultsPath ?? path);
   const exists = existsSync(path);
-  const config = exists ? readConfig(path) : {};
+  const record = exists ? readConfigObject(path) : {};
+  const config = parseFileConfig(record, path);
+  if (Object.hasOwn(record, "sessionNaming") || (defaultsRecord !== undefined && Object.hasOwn(defaultsRecord, "sessionNaming"))) {
+    migrateSessionNamingConfig({
+      agentDir: effectiveAgentConfig(env, overlayPiWebConfig(defaultsConfig ?? {}, config)).dir,
+      saved: { path, record },
+      ...(defaultsPath !== undefined && defaultsRecord !== undefined ? { defaults: { path: defaultsPath, record: defaultsRecord } } : {}),
+      cleanup: () => {
+        if (defaultsPath !== undefined && realpathSync(path) === realpathSync(defaultsPath)) {
+          throw new Error(`Writable config selects deployment defaults; remove obsolete sessionNaming manually: ${path}`);
+        }
+        const current = readConfigObject(path);
+        if (JSON.stringify(current["sessionNaming"]) !== JSON.stringify(record["sessionNaming"])) {
+          throw new Error(`sessionNaming changed during migration: ${path}`);
+        }
+        Reflect.deleteProperty(current, "sessionNaming");
+        writeWritableConfig(path, current);
+      },
+    });
+  }
   return {
     path, exists, config,
     ...(defaultsPath !== undefined && defaultsConfig !== undefined ? { defaultsPath, defaultsConfig } : {}),
@@ -211,12 +241,15 @@ export function resolveEffectivePiWebConfig(loaded: LoadedPiWebConfig, options: 
     ...loaded,
     config: {
       ...config,
+      logLevel: config.logLevel ?? DEFAULT_LOG_LEVEL,
+      httpAccessLog: config.httpAccessLog ?? DEFAULT_HTTP_ACCESS_LOG,
       uploads: effectiveUploadsConfig(config),
       attachments: effectiveAttachmentsConfig(config),
       // Always resolved (on by default) so the effective config is the single
       // source of truth for the runtime state and the settings UI toggle.
       spawnSessions: spawnSessionsEnabled({}, config),
       sessionMessages: sessionMessagesEnabled({}, config),
+      crossProjectSessionMessages: config.crossProjectSessionMessages ?? false,
       // Resolved on by default like the other capabilities,
       // so the effective config is the single source of truth for the runtime
       // state and the settings UI toggle.
@@ -233,23 +266,27 @@ export function resolveEffectivePiWebConfig(loaded: LoadedPiWebConfig, options: 
 }
 
 export function savePiWebConfig(config: PiWebConfig, options: LoadOptions = {}): LoadedPiWebConfig {
+  rejectRetiredSessionNaming(config, "save request");
   const env = options.env ?? process.env;
   const path = piWebConfigPath(env, options.cwd ?? process.cwd());
   const defaultsSelector = envValue(env, "PI_WEB_DEFAULTS_CONFIG");
+  let defaultsConfig: PiWebConfig = {};
   if (defaultsSelector !== undefined) {
     const defaultsPath = resolve(options.cwd ?? process.cwd(), defaultsSelector);
     const canonicalPath = (candidate: string): string => existsSync(candidate) ? realpathSync(candidate) : resolve(candidate);
     if (canonicalPath(path) === canonicalPath(defaultsPath)) throw new Error("PI_WEB_CONFIG must not select the PI_WEB_DEFAULTS_CONFIG file");
     // Validate deployment policy before touching the writable file.
-    readConfig(defaultsPath);
+    defaultsConfig = parseFileConfig(readConfigObject(defaultsPath), defaultsPath);
   }
   const normalized = parsePiWebConfig(piWebConfigRecord(config), path);
+  // Reject malformed environment policy before publishing a write.
+  applyPiWebConfigEnv(overlayPiWebConfig(defaultsConfig, normalized), env);
   effectiveAgentConfig(env, normalized);
-  const existing = readExistingConfigObject(path);
-  if (existing["agent"] !== undefined) parseAgentConfig(existing["agent"], path);
-  for (const key of [...Object.keys(PI_WEB_CONFIG_DEFINITIONS), "agent", "respectProjectTrust"]) Reflect.deleteProperty(existing, key);
-  const merged = { ...existing, ...piWebConfigRecord(normalized) };
-  writeWritableConfig(path, merged);
+  updateConfigDocument(path, ({ record: existing }) => {
+    if (existing["agent"] !== undefined) parseAgentConfig(existing["agent"], path);
+    for (const key of [...Object.keys(PI_WEB_CONFIG_DEFINITIONS), "agent", "respectProjectTrust"]) Reflect.deleteProperty(existing, key);
+    return { ...existing, ...piWebConfigRecord(normalized) };
+  });
   return loadPiWebConfig(options);
 }
 
@@ -268,10 +305,20 @@ function writeWritableConfig(path: string, config: Record<string, unknown>): voi
   }
 }
 
-function readConfig(path: string): PiWebConfig {
-  const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-  if (!isRecord(parsed)) throw new Error(`PI WEB config must be a JSON object: ${path}`);
-  return parsePiWebConfig(parsed, path);
+function readConfigObject(path: string): Record<string, unknown> {
+  const document = readConfigDocument(path);
+  if (document.content === undefined) throw new Error(`PI WEB config does not exist: ${path}`);
+  return document.record;
+}
+
+function parseFileConfig(record: Record<string, unknown>, path: string): PiWebConfig {
+  const sanitized = { ...record };
+  Reflect.deleteProperty(sanitized, "sessionNaming");
+  return parsePiWebConfig(sanitized, path);
+}
+
+function rejectRetiredSessionNaming(value: object, path: string): void {
+  if (Object.hasOwn(value, "sessionNaming")) throw new Error(`PI WEB config sessionNaming is retired; use the Session naming Pi package config: ${path}`);
 }
 
 function parseEnvJson(value: string, source: string): unknown {
@@ -336,13 +383,6 @@ export function piWebConfigSources(loaded: LoadedPiWebConfig, options: LoadOptio
   return sources;
 }
 
-function readExistingConfigObject(path: string): Record<string, unknown> {
-  if (!existsSync(path)) return {};
-  const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-  if (!isRecord(parsed)) throw new Error(`PI WEB config must be a JSON object: ${path}`);
-  return parsed;
-}
-
 function piWebConfigRecord(config: PiWebConfig): Record<string, unknown> {
   return Object.fromEntries(Object.entries(config).filter(([key, value]) => value !== undefined && (Object.hasOwn(PI_WEB_CONFIG_DEFINITIONS, key) || key === "agent")));
 }
@@ -357,11 +397,15 @@ function requireNamespaceKeys(value: Record<string, unknown>, key: string, path:
 }
 
 export function parsePiWebConfig(value: Record<string, unknown>, path = "request", pathHost: AgentPathHost = "current"): PiWebConfig {
-  return {
+  rejectRetiredSessionNaming(value, path);
+  const config: PiWebConfig = {
     ...(value["installationName"] !== undefined ? { installationName: requireInstallationName(value["installationName"], `PI WEB config installationName: ${path}`) } : {}),
     ...(value["host"] !== undefined ? { host: parseString(value["host"], "host", path) } : {}),
     ...(value["port"] !== undefined ? { port: parsePort(value["port"], "port", path) } : {}),
+    ...(value["logLevel"] !== undefined ? { logLevel: requireLogLevel(value["logLevel"], path) } : {}),
+    ...(value["httpAccessLog"] !== undefined ? { httpAccessLog: parseBooleanKey(value["httpAccessLog"], "httpAccessLog", path) } : {}),
     ...(value["allowedHosts"] !== undefined ? { allowedHosts: parseAllowedHosts(value["allowedHosts"], path) } : {}),
+    ...(value["hostAccess"] !== undefined ? { hostAccess: requireHostAccess(value["hostAccess"], `PI WEB config hostAccess: ${path}`) } : {}),
     ...(value["shortcuts"] !== undefined ? { shortcuts: parseShortcuts(value["shortcuts"], path) } : {}),
     ...(value["defaultTheme"] !== undefined ? { defaultTheme: requireDefaultThemePreference(value["defaultTheme"], path) } : {}),
     ...(value["defaultLocalization"] !== undefined ? { defaultLocalization: requireDefaultLocalization(value["defaultLocalization"], path) } : {}),
@@ -374,16 +418,18 @@ export function parsePiWebConfig(value: Record<string, unknown>, path = "request
     ...(value["media"] !== undefined ? { media: parseMediaConfig(value["media"], path) } : {}),
     ...(value["attachments"] !== undefined ? { attachments: parseAttachmentsConfig(value["attachments"], path) } : {}),
     ...(value["maxUploadBytes"] !== undefined ? { maxUploadBytes: parseMaxUploadBytes(value["maxUploadBytes"], "maxUploadBytes", path) } : {}),
-    ...(value["sessionNaming"] !== undefined ? { sessionNaming: parseSessionNamingConfig(value["sessionNaming"], path) } : {}),
+    ...(value["defaultWorktreeFolder"] !== undefined ? { defaultWorktreeFolder: requireWorktreeFolder(value["defaultWorktreeFolder"], `PI WEB config defaultWorktreeFolder: ${path}`) } : {}),
     ...(value["sessionArchive"] !== undefined ? { sessionArchive: parseSessionArchiveConfig(value["sessionArchive"], path) } : {}),
     ...(value["spawnSessions"] !== undefined ? { spawnSessions: parseSpawnSessions(value["spawnSessions"], path) } : {}),
     ...(value["sessionMessages"] !== undefined ? { sessionMessages: parseBooleanKey(value["sessionMessages"], "sessionMessages", path) } : {}),
+    ...(value["crossProjectSessionMessages"] !== undefined ? { crossProjectSessionMessages: parseBooleanKey(value["crossProjectSessionMessages"], "crossProjectSessionMessages", path) } : {}),
     ...(value["subsessions"] !== undefined ? { subsessions: parseSubsessions(value["subsessions"], path) } : {}),
     ...(value["askUser"] !== undefined ? { askUser: parseAskUser(value["askUser"], path) } : {}),
     ...(value["environmentFacts"] !== undefined ? { environmentFacts: parseBooleanKey(value["environmentFacts"], "environmentFacts", path) } : {}),
     ...(value["extensionDialogsTimeoutMs"] !== undefined ? { extensionDialogsTimeoutMs: parseExtensionDialogsTimeoutMs(value["extensionDialogsTimeoutMs"], path) } : {}),
     ...(value["agent"] !== undefined ? { agent: parseAgentConfig(value["agent"], path, pathHost) } : {}),
   };
+  return config;
 }
 
 export function parseSessionArchiveConfig(value: unknown, path: string): NonNullable<PiWebConfigValues["sessionArchive"]> {
@@ -395,33 +441,6 @@ export function parseSessionArchiveConfig(value: unknown, path: string): NonNull
     throw new Error(`PI WEB config sessionArchive.directory must be a non-empty path: ${path}`);
   }
   return { directory };
-}
-
-export function parseSessionNamingConfig(value: unknown, path: string): NonNullable<PiWebConfigValues["sessionNaming"]> {
-  if (!isRecord(value)) throw new Error(`PI WEB config sessionNaming must be an object: ${path}`);
-  requireNamespaceKeys(value, "sessionNaming", path);
-  const model = value["model"];
-  const maxTokens = value["maxTokens"];
-  const thinkingLevel = value["thinkingLevel"];
-  const timeoutMs = value["timeoutMs"];
-  if (model !== undefined && (typeof model !== "string" || !/^[^/\s]+\/\S+$/.test(model))) {
-    throw new Error(`PI WEB config sessionNaming.model must be an exact provider/model-id with non-empty parts: ${path}`);
-  }
-  if (maxTokens !== undefined && (typeof maxTokens !== "number" || !Number.isSafeInteger(maxTokens) || maxTokens <= 0)) {
-    throw new Error(`PI WEB config sessionNaming.maxTokens must be a positive safe integer: ${path}`);
-  }
-  if (thinkingLevel !== undefined && (typeof thinkingLevel !== "string" || !isKnownThinkingLevel(thinkingLevel))) {
-    throw new Error(`PI WEB config sessionNaming.thinkingLevel must be a known thinking level: ${path}`);
-  }
-  if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMER_TIMEOUT_MS)) {
-    throw new Error(`PI WEB config sessionNaming.timeoutMs must be an integer from 1 to 2147483647: ${path}`);
-  }
-  return {
-    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-    ...(model !== undefined ? { model } : {}),
-    ...(maxTokens !== undefined ? { maxTokens } : {}),
-    ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
-  };
 }
 
 function parseMaxUploadBytes(value: unknown, key: string, path = "environment"): number {
@@ -761,6 +780,6 @@ function isNonEmptyStringArray(value: unknown): value is string[] {
 }
 
 export function examplePiWebConfig(config: PiWebConfig = {}): string {
-  return `${JSON.stringify({ host: config.host ?? "127.0.0.1", port: config.port ?? 8504, allowedHosts: config.allowedHosts ?? [] }, null, 2)}\n`;
+  return `${JSON.stringify({ host: config.host ?? "127.0.0.1", port: config.port ?? 8504, allowedHosts: config.allowedHosts ?? [], ...(config.hostAccess === undefined ? {} : { hostAccess: config.hostAccess }) }, null, 2)}\n`;
 }
 

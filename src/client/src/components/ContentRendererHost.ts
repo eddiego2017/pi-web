@@ -58,8 +58,10 @@ export class ContentRendererHost extends LitElement {
   private preview: TemplateResult | undefined;
   private previewScheduled = false;
   private displayedPreview: TemplateResult | undefined;
-  private readonly enhancement = new VisibleContentController(this, (visible) => {
-    if (!visible) this.cancelPreview();
+  private readonly enhancement = new VisibleContentController(this, () => {
+    // Scrolling offscreen keeps a started preview: swapping back to source
+    // changes its height, which can move it into view again and loop.
+    if (!this.enhancement.revealed) this.cancelPreview();
     this.requestUpdate();
   });
 
@@ -180,7 +182,9 @@ export class ContentRendererHost extends LitElement {
   }
 
   private get previewActive(): boolean {
-    return this.enhancement.visible && !this.raw
+    // Visibility gates starting a preview; a started one needs only to stay revealed.
+    const shown = this.preview === undefined ? this.enhancement.visible : this.enhancement.revealed;
+    return shown && !this.raw
       && (this.renderer?.renderMode === "automatic" || this.allowManualPreview || this.manuallyActivated);
   }
 
@@ -188,7 +192,12 @@ export class ContentRendererHost extends LitElement {
     const displayedPreview = this.previewActive ? this.preview : undefined;
     if (displayedPreview !== this.displayedPreview) {
       this.displayedPreview = displayedPreview;
-      this.dispatchEvent(new CustomEvent("content-layout-changed", { bubbles: true, composed: true }));
+      // Newly mounted renderer elements still have a Lit update queued. A
+      // synchronous geometry read here can clamp scrolling against their empty
+      // DOM before their source appears, even if the final height is unchanged.
+      queueMicrotask(() => {
+        if (this.isConnected) this.dispatchEvent(new CustomEvent("content-layout-changed", { bubbles: true, composed: true }));
+      });
     }
     if (!this.previewActive) {
       this.cancelPreview();

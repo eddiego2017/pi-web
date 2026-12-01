@@ -1,24 +1,12 @@
-import { Marked } from "marked";
+// @vitest-environment happy-dom
 import { describe, expect, it } from "vitest";
-import { mathExtension } from "./math";
-
-const markdown = new Marked(mathExtension());
+import { toSafeMarkdownHtml } from "./markdown";
 
 function render(source: string): string {
-  return markdown.parse(source, { async: false, breaks: true, gfm: true });
+  return toSafeMarkdownHtml(source);
 }
 
-describe("mathExtension", () => {
-  it("renders inline and display LaTeX with accessible MathML", () => {
-    const inline = render("Einstein wrote $E = mc^2$.");
-    const display = render("$$\n\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}\n$$");
-
-    expect(inline).toContain('class="katex"');
-    expect(inline).toContain('<annotation encoding="application/x-tex">E = mc^2</annotation>');
-    expect(display).toContain('class="katex-display"');
-    expect(display).toContain('display="block"');
-  });
-
+describe("chat math", () => {
   it("accepts inline math next to common punctuation", () => {
     expect(render("Euler's identity ($e^{i\\pi}+1=0$).")).toContain('class="katex"');
   });
@@ -30,13 +18,14 @@ describe("mathExtension", () => {
     const mixed = render("It costs $10; equation $x$.");
     expect(mixed).toContain("It costs $10; equation");
     expect(mixed.match(/class="katex"/g)).toHaveLength(1);
-    expect(mixed).toContain('<annotation encoding="application/x-tex">x</annotation>');
+    expect(mixed).toMatch(/<span[^>]*>x<\/span>/u);
   });
 
   it("requires an opening boundary even after formatted Markdown", () => {
     expect(render("a$x$")).not.toContain('class="katex"');
     expect(render("**foo**$x$")).not.toContain('class="katex"');
     expect(render("`code`$x$")).not.toContain('class="katex"');
+    expect(render("**foo** $x$")).toContain('class="katex"');
     expect(render("foo $x$")).toContain('class="katex"');
   });
 
@@ -72,8 +61,8 @@ describe("mathExtension", () => {
     const oversizedRule = render("$\\rule{1000000000em}{1000000000em}$");
     const untrustedLink = render("$\\href{javascript:alert(1)}{click}$");
 
-    expect(oversizedRule).toContain("width:50em");
-    expect(oversizedRule).not.toContain("width:1000000000em");
+    expect(oversizedRule).toContain("border-right-width: 50em");
+    expect(oversizedRule).not.toContain("1000000000em");
     expect(untrustedLink).not.toContain('href="javascript:');
     expect(untrustedLink).not.toContain("<a ");
   });

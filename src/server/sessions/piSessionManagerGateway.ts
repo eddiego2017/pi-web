@@ -89,7 +89,10 @@ class SettingsAwarePiSessionManagerGateway implements PiSessionManagerGateway {
   // In-flight snapshot reads, deduplicated per path. Each entry removes itself
   // when its read settles, so this map only ever holds genuinely concurrent
   // reads and needs no bound of its own.
-  private readonly pendingTranscriptBranches = new Map<string, Promise<TranscriptBranchSnapshot | undefined>>();
+  private readonly pendingTranscriptBranches = new Map<string, {
+    signature: string;
+    read: Promise<TranscriptBranchSnapshot | undefined>;
+  }>();
 
   constructor(private readonly resolver: SessionDirResolver) {}
 
@@ -111,6 +114,16 @@ class SettingsAwarePiSessionManagerGateway implements PiSessionManagerGateway {
   resolveSessionFile(cwd: string, sessionId: string): Promise<ResolvedSessionFile | undefined> {
     const resolution = this.resolver.resolve(cwd);
     return resolveSessionFileInDir(resolution.sessionDir, cwd, sessionId, readSessionHeaderSummary);
+  }
+
+  findSessionFile(sessionId: string, cwds: readonly string[]): Promise<ResolvedSessionFile | undefined> {
+    // Group by session folder: several workspaces can share one configured folder.
+    const cwdsByDir = new Map<string, string[]>();
+    for (const cwd of cwds) {
+      const sessionDir = this.resolver.resolve(cwd).sessionDir;
+      cwdsByDir.set(sessionDir, [...(cwdsByDir.get(sessionDir) ?? []), cwd]);
+    }
+    return findSessionFileByName(cwdsByDir, sessionId, readSessionHeaderSummary);
   }
 
   invalidateSessionFile(sessionFile: string): void {
@@ -145,10 +158,11 @@ class SettingsAwarePiSessionManagerGateway implements PiSessionManagerGateway {
     const cached = this.transcriptBranches.get(path, signature);
     if (cached !== undefined) return cached;
     const pending = this.pendingTranscriptBranches.get(path);
-    if (pending !== undefined) return pending;
+    if (pending?.signature === signature) return pending.read;
+    // A read started before a rewrite or append cannot satisfy the new stat.
     const read: Promise<TranscriptBranchSnapshot | undefined> = this.readSnapshot(path, file, signature)
       .then((snapshot) => {
-        if (this.pendingTranscriptBranches.get(path) === read) this.transcriptBranches.set(path, snapshot);
+        if (this.pendingTranscriptBranches.get(path)?.read === read) this.transcriptBranches.set(path, snapshot);
         return snapshot;
       })
       .catch((error: unknown) => {
@@ -156,8 +170,8 @@ class SettingsAwarePiSessionManagerGateway implements PiSessionManagerGateway {
         if (isNodeErrorWithCode(error, "ENOENT")) return undefined;
         throw error;
       })
-      .finally(() => { if (this.pendingTranscriptBranches.get(path) === read) this.pendingTranscriptBranches.delete(path); });
-    this.pendingTranscriptBranches.set(path, read);
+      .finally(() => { if (this.pendingTranscriptBranches.get(path)?.read === read) this.pendingTranscriptBranches.delete(path); });
+    this.pendingTranscriptBranches.set(path, { signature, read });
     return read;
   }
 
@@ -375,6 +389,34 @@ export async function resolveSessionFileInDir(
     if (header.id === sessionId) {
       return { id: header.id, cwd: canonicalizeStoredCwd(header.cwd), path: sessionFile };
     }
+  }
+  return undefined;
+}
+
+/**
+ * Locate a session by id within the session folders of known workspaces,
+ * given as each folder with the workspace paths whose sessions it holds. Only
+ * files whose SDK-style name embeds the id are considered, so the cost is one
+ * listing per folder plus a header read per candidate; unlike
+ * `resolveSessionFileInDir`, a hand-renamed file is not found. The header
+ * decides: the candidate must hold the id and belong to one of the folder's
+ * workspaces, exactly as the workspace session list requires.
+ */
+export async function findSessionFileByName(
+  cwdsBySessionDir: ReadonlyMap<string, readonly string[]>,
+  sessionId: string,
+  readHeader: SessionHeaderReader,
+): Promise<ResolvedSessionFile | undefined> {
+  if (sessionId === "") return undefined;
+  const listed = await Promise.all([...cwdsBySessionDir].map(async ([dir, cwds]) => (await listSessionFiles(dir))
+    .filter((sessionFile) => fileNameMatchesSessionId(basename(sessionFile), sessionId))
+    .map((sessionFile) => ({ sessionFile, cwds }))));
+  const candidates = listed.flat().sort((a, b) => byNewestEmbeddedTimestamp(a.sessionFile, b.sessionFile));
+  for (const { sessionFile, cwds } of candidates) {
+    const header = await readHeader(sessionFile);
+    const headerCwd = header?.cwd;
+    if (header?.id !== sessionId || headerCwd === undefined || !cwds.some((cwd) => cwdPathsEqual(cwd, headerCwd))) continue;
+    return { id: header.id, cwd: canonicalizeStoredCwd(headerCwd), path: sessionFile };
   }
   return undefined;
 }

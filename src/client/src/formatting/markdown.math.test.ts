@@ -14,7 +14,7 @@ function root(html: string): HTMLDivElement {
   return element;
 }
 
-it("preserves accessible math through sanitization without making Markdown or TeX commands trusted", () => {
+it("preserves math presentation through sanitization without making Markdown or TeX commands trusted", () => {
   const source = [
     "**Formula:** $E = mc^2$.",
     "$$\n\\int_0^1 x^2\\,dx = \\frac{1}{3}\n$$",
@@ -25,8 +25,9 @@ it("preserves accessible math through sanitization without making Markdown or Te
   const element = root(toSafeMarkdownHtml(source));
 
   expect(element.querySelector("strong")?.textContent).toBe("Formula:");
-  expect(element.querySelector("math annotation")?.textContent).toBe("E = mc^2");
-  expect(element.querySelector('math[display="block"] annotation')?.textContent).toBe("\\int_0^1 x^2\\,dx = \\frac{1}{3}");
+  // Happy DOM does not parse the MathML namespace; native markup is covered in the browser fixture.
+  expect(element.querySelector("p .katex-html")).not.toBeNull();
+  expect(element.querySelector(".katex-display .katex-html")).not.toBeNull();
   expect(element.querySelector("script, img, iframe, .injected")).toBeNull();
   expect(element.textContent).toContain('<img src="x" onerror="alert(1)">');
   expect([...element.querySelectorAll("a")].map((anchor) => anchor.getAttribute("href"))).toEqual([null, "https://example.test"]);
@@ -37,7 +38,7 @@ it("preserves accessible math through sanitization without making Markdown or Te
 it("keeps rejected math source inert after the Markdown sanitizer", () => {
   const source = '$\\frac{<img src=x onerror=alert(1)>}{$';
   const element = root(toSafeMarkdownHtml(source));
-  expect(element.querySelector("img, math")).toBeNull();
+  expect(element.querySelector("img, .katex")).toBeNull();
   expect(element.textContent).toContain(source);
 });
 
@@ -45,9 +46,8 @@ it("keeps math alongside workspace image consent, download links and independent
   const source = '$x^2$ ![inside](image.png) ![outside](/tmp/image.png) ![remote](https://example.test/image.png) [download](result.txt)\n\n```text\n$literal$\n```';
   const plain = toSafeMarkdownHtml(source, workspace, "math-policy", false, PLAIN_CODE_BLOCK_POLICY);
   const element = root(plain);
-  expect(element.querySelector("math annotation")?.textContent).toBe("x^2");
+  expect(element.querySelectorAll(".katex")).toHaveLength(1);
   expect(element.querySelector(".plain-code-block")?.textContent).toBe("$literal$\n");
-  expect(element.querySelectorAll("math")).toHaveLength(1);
   expect(element.querySelector("pre, button")).toBeNull();
   const images = element.querySelectorAll("pi-web-markdown-image");
   expect(images).toHaveLength(2);
@@ -58,7 +58,7 @@ it("keeps math alongside workspace image consent, download links and independent
   expect(element.querySelector("a")?.getAttribute("data-workspace-file")).toBe("result.txt");
 
   const enhanced = root(toSafeMarkdownHtml(source, workspace, "math-policy", true));
-  expect(enhanced.querySelector("math annotation")?.textContent).toBe("x^2");
+  expect(enhanced.querySelectorAll(".katex")).toHaveLength(1);
   expect(enhanced.querySelector("pre code")?.textContent).toBe("$literal$\n");
   expect(enhanced.querySelector(".code-copy-button")).not.toBeNull();
   expect(enhanced.querySelector("img")?.getAttribute("src")).toBe("https://example.test/image.png");
@@ -68,8 +68,8 @@ it("keeps math alongside workspace image consent, download links and independent
 
 it("does not register chat math on the shared Markdown parser used by plugins", () => {
   const source = "Chat-only $x + y$ extension";
-  expect(root(toSafeMarkdownHtml(source)).querySelector("math")).not.toBeNull();
+  expect(root(toSafeMarkdownHtml(source)).querySelector(".katex")).not.toBeNull();
   const plugin = root(marked.parse(source, { async: false }));
-  expect(plugin.querySelector("math")).toBeNull();
+  expect(plugin.querySelector(".katex")).toBeNull();
   expect(plugin.textContent).toContain(source);
 });

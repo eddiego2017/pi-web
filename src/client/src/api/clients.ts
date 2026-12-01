@@ -1,6 +1,7 @@
 import { parseSessionDefaults } from "../../../shared/sessionDefaults";
+import type { WorkspaceTreeMetadataMode } from "../../../shared/pluginApiTypes";
 import type { SessionDefaultsUpdate } from "../../../shared/apiTypes";
-import type { AppTabsReplaceRequest, AskUserSubmission, DeleteWorkspaceFileResponse, ExtensionDialogAnswer, FileSuggestion, MoveWorkspaceFileOptions, PiPackageInstallRequest, PiPackageRemoveRequest, PiPackageScope, PiPackageUpdateRequest, PiWebConfigValues, PromptAttachment, ServerNoticeDismissRequest, SessionBulkMutationRef, SessionCleanupRequest, SessionModelScopeMode, SessionNotificationDismissThrough, SessionQueueMessageMutation, SessionRef, SessionSearchStreamEvent, SessionTreeForkRequest, SessionTreeForkResult, SessionTreeNavigateRequest, SessionUnreadAcknowledgeRequest, WorkspaceRemovalRequest, WriteWorkspaceFileOptions } from "../../../shared/apiTypes";
+import type { AppTabsReplaceRequest, AskUserSubmission, DeleteWorkspaceDirectoryOptions, DeleteWorkspaceFileResponse, ExtensionDialogAnswer, FileSuggestion, MoveWorkspaceFileOptions, PiPackageInstallRequest, PiPackageRemoveRequest, PiPackageScope, PiPackageUpdateRequest, PiWebConfigValues, ProjectSettingsUpdate, PromptAttachment, ServerNoticeDismissRequest, SessionBulkMutationRef, SessionCleanupRequest, SessionModelScopeMode, SessionNotificationDismissThrough, SessionQueueMessageMutation, SessionRef, SessionSearchStreamEvent, SessionTreeForkRequest, SessionTreeForkResult, SessionTreeNavigateRequest, SessionUnreadAcknowledgeRequest, WorkspaceRemovalRequest, WriteWorkspaceFileOptions } from "../../../shared/apiTypes";
 import { resolveAppUrl } from "../appUrl";
 import { request, type RequestOptions } from "./http";
 import {
@@ -37,6 +38,7 @@ import {
   parsePiWebRuntimeResponse,
   parsePiWebStatusResponse,
   parseProject,
+  parseProjectSettings,
   parseReloaded,
   parseRestored,
   parseSavedAttachments,
@@ -45,6 +47,7 @@ import {
   parseSessionCleanupExecuteResponse,
   parseSessionCleanupPreviewResponse,
   parseSessionInfo,
+  parseSessionLocation,
   parseSessionNotificationInboxSnapshot,
   parseSessionSearchResponse,
   parseSessionSearchStreamEvent,
@@ -65,7 +68,14 @@ import {
 } from "./parsers";
 import { messagePath, streamSnapshotPath, transcriptSnapshotPath } from "./urls";
 
-const machinePrefix = (machineId = "local") => `api/machines/${encodeURIComponent(machineId)}`;
+export const machinePrefix = (machineId = "local") => `api/machines/${encodeURIComponent(machineId)}`;
+
+/** Listing detail is part of the request contract, so the query carries it. */
+function workspaceTreeQuery(path: string, metadata: WorkspaceTreeMetadataMode | undefined): string {
+  const params = new URLSearchParams({ path });
+  if (metadata !== undefined) params.set("metadata", metadata);
+  return `?${params.toString()}`;
+}
 
 type SessionSearchStreamHandler = (event: SessionSearchStreamEvent) => void;
 
@@ -235,6 +245,8 @@ export const noticesApi = {
 export const projectsApi = {
   projects: (machineId = "local") => request(`${machinePrefix(machineId)}/projects`, arrayOf(parseProject)),
   addProject: (path: string, name?: string, create?: boolean, machineId = "local") => request(`${machinePrefix(machineId)}/projects`, parseProject, { method: "POST", body: JSON.stringify({ path, name, create }) }),
+  projectSettings: (projectId: string, machineId = "local") => request(`${machinePrefix(machineId)}/projects/${encodeURIComponent(projectId)}/settings`, parseProjectSettings),
+  updateProjectSettings: (projectId: string, update: ProjectSettingsUpdate, machineId = "local") => request(`${machinePrefix(machineId)}/projects/${encodeURIComponent(projectId)}`, parseProject, { method: "PATCH", body: JSON.stringify(update) }),
   closeProject: (projectId: string, machineId = "local") => request(`${machinePrefix(machineId)}/projects/${encodeURIComponent(projectId)}`, parseClosed, { method: "DELETE" }),
   projectDirectories: (query: string, machineId = "local") => request(`${machinePrefix(machineId)}/project-directories?q=${encodeURIComponent(query)}`, arrayOf(parseFileSuggestion)),
 };
@@ -264,8 +276,8 @@ export const workspacesApi = {
       { method: "DELETE", body: JSON.stringify(body) },
     );
   },
-  workspaceTree: (projectId: string, workspaceId: string, path = "", machineId = "local", options?: { signal?: AbortSignal }) => request(
-    `${machinePrefix(machineId)}/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/tree?path=${encodeURIComponent(path)}`,
+  workspaceTree: (projectId: string, workspaceId: string, path = "", machineId = "local", options?: { signal?: AbortSignal; metadata?: WorkspaceTreeMetadataMode }) => request(
+    `${machinePrefix(machineId)}/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/tree${workspaceTreeQuery(path, options?.metadata)}`,
     parseFileTreeResponse,
     options?.signal === undefined ? undefined : { signal: options.signal },
   ),
@@ -289,6 +301,11 @@ export const workspacesApi = {
   deleteWorkspaceFile: (projectId: string, workspaceId: string, path: string, machineId = "local"): Promise<DeleteWorkspaceFileResponse> => {
     const params = new URLSearchParams({ path });
     return request(`${machinePrefix(machineId)}/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/file?${params.toString()}`, parseDeleteWorkspaceFileResponse, { method: "DELETE" });
+  },
+  deleteWorkspaceDirectory: (projectId: string, workspaceId: string, path: string, options?: DeleteWorkspaceDirectoryOptions, machineId = "local"): Promise<DeleteWorkspaceFileResponse> => {
+    const params = new URLSearchParams({ path });
+    if (options?.recursive === true) params.set("recursive", "true");
+    return request(`${machinePrefix(machineId)}/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/directory?${params.toString()}`, parseDeleteWorkspaceFileResponse, { method: "DELETE" });
   },
   moveWorkspaceFile: (projectId: string, workspaceId: string, fromPath: string, toPath: string, options?: MoveWorkspaceFileOptions, machineId = "local") => {
     const params = new URLSearchParams({ fromPath, toPath });
@@ -331,6 +348,15 @@ export const sessionsApi = {
       abort: () => { controller.abort(); },
     };
   },
+  sessionLocation: (sessionId: string, machineId = "local", options?: { signal?: AbortSignal; timeoutMs?: number }) => request(
+    `${machinePrefix(machineId)}/sessions/${encodeURIComponent(sessionId)}/location`,
+    parseSessionLocation,
+    {
+      cache: "no-store",
+      ...(options?.signal === undefined ? {} : { signal: options.signal }),
+      ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    },
+  ),
   unreadCatalog: (machineId = "local") => request(`${machinePrefix(machineId)}/sessions/unread`, parseSessionUnreadCatalogSnapshot, { cache: "no-store" }),
   markUnread: (session: SessionRef, machineId = "local") => request(sessionPath(session, "unread", machineId), parseSessionUnreadCatalogSnapshot, { method: "POST", body: JSON.stringify({ cwd: session.cwd }) }),
   acknowledgeUnread: (session: SessionRef, catalogId: string, throughCompletionOrder: number, machineId = "local") => {
@@ -370,6 +396,7 @@ export const sessionsApi = {
   thinkingLevels: (session: SessionRef, machineId = "local") => request(sessionQueryPath(session, "thinking-levels", machineId), parseThinkingLevelsResponse),
   setThinkingLevel: (session: SessionRef, level: string, machineId = "local") => request(sessionPath(session, "thinking-level", machineId), parseSessionStatus, { method: "POST", body: sessionBody(session, { level }) }),
   cycleThinkingLevel: (session: SessionRef, machineId = "local") => request(sessionPath(session, "thinking-level/cycle", machineId), parseSessionStatus, { method: "POST", body: sessionBody(session) }),
+  setSessionName: (session: SessionRef, name: string, machineId = "local") => request(sessionPath(session, "name", machineId), parseAccepted, { method: "POST", body: sessionBody(session, { name }) }),
   commands: (session: SessionRef, machineId = "local") => request(sessionQueryPath(session, "commands", machineId), arrayOf(parseSlashCommand)),
   prompt: (session: SessionRef, text: string, streamingBehavior?: "steer" | "followUp", machineId = "local", attachments?: PromptAttachment[]) => request(sessionPath(session, "prompt", machineId), parseAccepted, { method: "POST", body: sessionBody(session, { text, ...(streamingBehavior === undefined ? {} : { streamingBehavior }), ...(attachments !== undefined && attachments.length > 0 ? { attachments } : {}) }) }),
   saveAttachments: (session: SessionRef, attachments: PromptAttachment[], machineId = "local", folder?: string) => request(sessionPath(session, "attachments", machineId), parseSavedAttachments, { method: "POST", body: sessionBody(session, { attachments, ...(folder === undefined ? {} : { folder }) }) }),
@@ -471,12 +498,12 @@ export interface FileSuggestionQueryOptions {
 }
 
 export const filesApi = {
-  files: (query: string, options: FileSuggestionQueryOptions) => {
+  files: (query: string, options: FileSuggestionQueryOptions, requestOptions?: { signal?: AbortSignal }) => {
     const params = new URLSearchParams({ q: query });
     if (options.kind !== undefined) params.set("kind", options.kind);
     if (options.mode !== undefined) params.set("mode", options.mode);
     if (options.scope !== undefined) params.set("scope", options.scope);
-    return request(`${machinePrefix(options.machineId)}/projects/${encodeURIComponent(options.projectId)}/workspaces/${encodeURIComponent(options.workspaceId)}/files?${params.toString()}`, arrayOf(parseFileSuggestion));
+    return request(`${machinePrefix(options.machineId)}/projects/${encodeURIComponent(options.projectId)}/workspaces/${encodeURIComponent(options.workspaceId)}/files?${params.toString()}`, arrayOf(parseFileSuggestion), requestOptions);
   },
 };
 

@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SettingsGeneralPanel } from "./SettingsGeneralPanel";
 import { SettingsThemePanel } from "./SettingsThemePanel";
 import { SettingsPluginsPanel } from "./SettingsPluginsPanel";
-import { SettingsSessiondPanel } from "./SettingsSessiondPanel";
 import { SettingsLocalizationPanel } from "./SettingsLocalizationPanel";
 import { localization } from "../../localization/browser";
 import { configResponse, pluginInfo, pluginsResponse } from "../SettingsDialog.testSupport";
@@ -41,6 +40,22 @@ describe("Settings source, enforcement and reset controls", () => {
     resetButton(panel, "/installationName").click();
     expect(panel.onResetMachine).toHaveBeenCalledExactlyOnceWith(["/installationName"]);
     expect(panel.onReset).not.toHaveBeenCalled();
+  });
+
+  it("edits the machine worktree default without saving inherited values", async () => {
+    const panel = new SettingsGeneralPanel();
+    panel.machineConfigResponse = { ...configResponse({}), effectiveConfig: { defaultWorktreeFolder: "../inherited" } };
+    panel.onSaveMachineConfig = vi.fn();
+    document.body.append(panel);
+    await panel.updateComplete;
+    const folder = panel.shadowRoot?.querySelector<HTMLInputElement>('input[name="defaultWorktreeFolder"]');
+    if (!folder) throw new Error("Missing worktree folder input");
+    expect(folder.value).toBe("");
+    expect(panel.shadowRoot?.textContent).toContain("../inherited");
+    folder.value = "/opt/worktrees";
+    folder.dispatchEvent(new Event("input"));
+    folder.form?.dispatchEvent(new Event("submit", { cancelable: true }));
+    expect(panel.onSaveMachineConfig).toHaveBeenCalledExactlyOnceWith({ defaultWorktreeFolder: "/opt/worktrees" });
   });
 
   it("locks theme browser and gateway actions and preserves a hidden browser choice", async () => {
@@ -95,41 +110,15 @@ describe("Settings source, enforcement and reset controls", () => {
     await localization.setPreferenceOverrides({});
   });
 
-  it("saves and resets naming leaves independently of an enforced model", async () => {
-    const panel = new SettingsSessiondPanel();
-    panel.configResponse = {
-      ...configResponse({ sessionNaming: { model: "hidden", maxTokens: 48, timeoutMs: 30000 } }),
-      effectiveConfig: { sessionNaming: { model: "enforced", maxTokens: 48, timeoutMs: 30000 } },
-      enforcedSettings: { "/sessionNaming/model": "PI_WEB_SESSION_NAMING" },
-    };
-    panel.onSave = vi.fn();
-    panel.onReset = vi.fn();
-    document.body.append(panel);
-    await panel.updateComplete;
-    expect(panel.shadowRoot?.querySelector<HTMLButtonElement>("#session-naming-model")?.disabled).toBe(true);
-    const budget = panel.shadowRoot?.querySelector<HTMLInputElement>("#session-naming-max-tokens");
-    if (!budget) throw new Error("Missing budget input");
-    expect(budget.disabled).toBe(false);
-    budget.value = "64";
-    budget.dispatchEvent(new Event("change"));
-    expect(panel.onSave).toHaveBeenCalledExactlyOnceWith({ sessionNaming: { maxTokens: 64 } });
-    budget.value = "";
-    budget.dispatchEvent(new Event("change"));
-    expect(panel.onSave).toHaveBeenLastCalledWith({}, ["/sessionNaming/maxTokens"]);
-    resetButton(panel, "/sessionNaming").click();
-    expect(panel.onReset).toHaveBeenCalledExactlyOnceWith(["/sessionNaming/maxTokens", "/sessionNaming/timeoutMs"]);
-    expect(panel.configResponse.config.sessionNaming?.model).toBe("hidden");
-  });
-
   it("clears folder overrides and saves other machine changes in one update", async () => {
     const panel = new SettingsGeneralPanel();
-    panel.machineConfigResponse = configResponse({ installationName: "Saved", uploads: { defaultFolder: "saved-uploads" }, attachments: { defaultFolder: "saved-attachments" }, pathAccess: { allowedPaths: ["/saved"] } });
+    panel.machineConfigResponse = configResponse({ installationName: "Saved", uploads: { defaultFolder: "saved-uploads" }, attachments: { defaultFolder: "saved-attachments" }, defaultWorktreeFolder: "../saved-worktrees", pathAccess: { allowedPaths: ["/saved"] } });
     panel.onSaveMachineConfig = vi.fn();
     document.body.append(panel);
     await panel.updateComplete;
     const root = panel.shadowRoot;
-    for (const placeholder of [".pi-web/uploads", ".pi-web/attachments"]) {
-      const input = root?.querySelector<HTMLInputElement>(`input[placeholder="${placeholder}"]`);
+    for (const selector of ['input[placeholder=".pi-web/uploads"]', 'input[placeholder=".pi-web/attachments"]', 'input[name="defaultWorktreeFolder"]']) {
+      const input = root?.querySelector<HTMLInputElement>(selector);
       if (!input) throw new Error("Missing folder input");
       input.value = "";
       input.dispatchEvent(new Event("input"));
@@ -139,23 +128,7 @@ describe("Settings source, enforcement and reset controls", () => {
     paths.value = "";
     paths.dispatchEvent(new Event("input"));
     root?.querySelector("form")?.dispatchEvent(new Event("submit", { cancelable: true }));
-    expect(panel.onSaveMachineConfig).toHaveBeenCalledExactlyOnceWith({ pathAccess: { allowedPaths: [] } }, ["/uploads/defaultFolder", "/attachments/defaultFolder"]);
+    expect(panel.onSaveMachineConfig).toHaveBeenCalledExactlyOnceWith({ pathAccess: { allowedPaths: [] } }, ["/uploads/defaultFolder", "/attachments/defaultFolder", "/defaultWorktreeFolder"]);
   });
 
-  it("disables the entire naming setting when env-controlled and resets the saved object when unlocked", async () => {
-    const panel = new SettingsSessiondPanel();
-    const response = { ...configResponse({ sessionNaming: { maxTokens: 48 } }), enforcedSettings: { "/sessionNaming": "PI_WEB_SESSION_NAMING" } };
-    panel.configResponse = response;
-    panel.onReset = vi.fn();
-    document.body.append(panel);
-    await panel.updateComplete;
-    for (const id of ["session-naming-model", "session-naming-max-tokens", "session-naming-thinking-level", "session-naming-timeout"]) {
-      expect(panel.shadowRoot?.querySelector<HTMLInputElement>(`#${id}`)?.disabled).toBe(true);
-    }
-    expect(resetButton(panel, "/sessionNaming").disabled).toBe(true);
-    panel.configResponse = { ...response, enforcedSettings: {} };
-    await panel.updateComplete;
-    resetButton(panel, "/sessionNaming").click();
-    expect(panel.onReset).toHaveBeenCalledExactlyOnceWith(["/sessionNaming/maxTokens"]);
-  });
 });

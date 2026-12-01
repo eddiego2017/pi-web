@@ -9,6 +9,7 @@ import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentMessage, StreamFn } from "@earendil-works/pi-agent-core";
 import type { McpAuthServerOption, McpAuthServersResponse, OAuthFlowState, SessionActivity, SessionQueueMessageMutation } from "../../shared/apiTypes.js";
 import { runtimeActivityFallbackLabel, type RuntimeActivityPresentation } from "../../shared/sessionActivityPresentation.js";
+import { normalizeSessionDisplayName } from "../../shared/sessionDisplayName.js";
 import { QueueCompatibilityGuard, mirroredQueueEntries, mutableQueueAgent, mutableTextMirror, parseQueueMessageMutation, queuedMessageAttachmentCounts, queuedMessageAttachmentCount, snapshotAgentQueues, type QueueAgent } from "./queuedMessageMutation.js";
 import {
   createAgentSessionFromServices,
@@ -45,13 +46,18 @@ import { projectBrowserMessage } from "../browserMessageProjection.js";
 import { isSessionMediaId } from "../../shared/sessionMedia.js";
 import { getBuiltinExtensionFactories } from "./builtinExtensionFactories.js";
 import { McpAuthFlowService } from "./mcpAuthFlowService.js";
+import {
+  SESSION_STATE_CUSTOM_TYPE, SESSION_STATE_RESET_CUSTOM_TYPE, createSessionStateData, latestSessionStateEntries, readSessionState,
+  validateSessionStateNamespace, type SessionStateData, type SessionStateSnapshot, type SessionStateWrite,
+} from "../../shared/sessionState.js";
 import type { SessionMedia } from "./sessionMediaIndex.js";
-import { pageMessagesAtSafeBoundary } from "./messagePaging.js";
+import { pageMessages } from "./messagePaging.js";
 import { clientSessionFirstMessagePreview } from "./clientSessionPreview.js";
 import type { SessionEventHub } from "../realtime/sessionEventHub.js";
 import { BUILTIN_COMMANDS } from "./builtinCommands.js";
 import { SessionCommandService } from "./sessionCommandService.js";
 import { SessionActivityMarker } from "./sessionActivityMarker.js";
+import { SessionStatistics } from "./sessionStatistics.js";
 import { projectSessionTree, type ProjectableSessionTreeNode } from "./sessionTreeProjection.js";
 import { messageHistoryTargetId } from "./messageHistoryTarget.js";
 import { SessionArchiveStore, type ArchivedSessionRecord, type ArchiveSessionInput } from "./sessionArchiveStore.js";
@@ -60,7 +66,7 @@ import type { ActiveSession } from "./sessionRuntimeStore.js";
 import type { PluginSessionSnapshot } from "../../shared/pluginCatalogTypes.js";
 import type { PiWebHostPiSessionConnection } from "../../server-plugin-api.js";
 import { PiSessionEventConnections } from "./piSessionEventConnections.js";
-import { fallbackSessionName, generateShortSessionName, requireInitialSessionName } from "./sessionNameGenerator.js";
+import { requireInitialSessionName } from "./sessionNameGenerator.js";
 import { createExtensionSessionDispatch } from "./extensionSessionDispatch.js";
 import { computeEditPreview, type EditPreviewResult } from "./editPreview.js";
 import { attachmentsToInlineImages, saveAttachmentsToWorkspace } from "./attachmentService.js";
@@ -92,6 +98,7 @@ import type {
   SessionSearchResponse,
   SessionSearchStreamEvent,
   SessionModelScopeMode,
+  SessionModelCatalogResponse,
   SessionUnreadAcknowledgeRequest,
   SessionUnreadCatalogSnapshot,
   SessionWarning,
@@ -109,6 +116,9 @@ import { parsePersistedChildSubsessionLink, parsePersistedParentSubsessionLink, 
 import { readSessionHeaderSummary } from "./sessionFileHeader.js";
 import type { WorkspaceActivityService } from "../activity/workspaceActivityService.js";
 import { createAskUserToolDefinition } from "./askUserTool.js";
+import { createRequestHumanInterventionToolDefinition } from "./requestHumanInterventionTool.js";
+import { createArchiveSelfToolDefinition, type CheckSelfArchive } from "./archiveSelfTool.js";
+import { continuesConversation, requestsHumanIntervention, SESSION_INTERVENTION_CUSTOM_TYPE, sessionInterventionRequired } from "./sessionIntervention.js";
 import { createAskUserOutcome, renderAskUserAnswersText, resolveAskUserRequest } from "./askUserDomain.js";
 import { PendingExtensionDialogStore, type ExtensionDialogCancelReason } from "./pendingExtensionDialogStore.js";
 import { ExtensionDialogWaiters, effectiveExtensionDialogTimeoutMs, extensionDialogCancelValue } from "./extensionDialogWaiters.js";
@@ -148,6 +158,7 @@ export interface PiSessionLogger {
 
 const noopLogger: PiSessionLogger = { info() { /* no-op */ } };
 const DEFAULT_UNREAD_PUBLICATION_RETRY_MS = 1_000;
+const SUBSESSION_DELIVERY_RETRY_DELAYS_MS = [2_000, 10_000, 30_000] as const;
 /**
  * User-facing names for the two phases of session startup PI WEB can prove it
  * is inside: it awaits exactly one call for each, so the phase is a fact rather
@@ -317,6 +328,8 @@ interface StartSessionOptions {
 }
 
 interface InternalStartSessionOptions extends StartSessionOptions {
+  /** Internal inheritance only; never a session-creation tool or API option. */
+  initialSessionState?: readonly SessionStateData[];
   creationProvenance?: SessionCreationProvenance;
   deferAnnouncement?: boolean;
 }
@@ -356,6 +369,7 @@ export interface PiSessionListEntry {
   messageCount: number;
   firstMessage: string;
   allMessagesText: string;
+  interventionRequired?: boolean;
   agentSubsession?: boolean;
   metadata?: SessionUiMetadata;
   name?: string;
@@ -373,6 +387,7 @@ interface WorkspaceArchiveCandidate extends SessionArchiveTreeCandidate {
   cwd: string;
   listEntry?: PiSessionListEntry;
   activeSession?: PiAgentSession;
+  archivePath?: string;
 }
 
 interface BulkSessionRefContext {
@@ -426,6 +441,7 @@ export interface PiSessionManager {
   getTree?(): readonly ProjectableSessionTreeNode[];
   getLeafId(): string | null;
   getLeafEntry?(): unknown;
+  getEntryCount?(): number;
   branch(branchFromId: string): void;
   resetLeaf(): void;
   getHeader?(): { parentSession?: string; timestamp?: string } | null | undefined;
@@ -443,8 +459,15 @@ export interface PiSessionManagerGateway {
   /** Search projection of the same SessionSummaryScanner and memo as listing. */
   listSearchCandidates?(cwd: string, signal?: AbortSignal): Promise<Omit<PiSessionListEntry, "allMessagesText">[]>;
   /**
-   * Drop listing and transcript snapshots after rewriting a session file.
-   * Equal-size, same-mtime rewrites are invisible to stat-only cache checks.
+   * Locate a session file by id within the session folders that list the
+   * given workspace paths, matching file names only (no transcript or
+   * full-directory header reads). Gateways without it fall back to
+   * `resolveSessionFile` per path.
+   */
+  findSessionFile?(sessionId: string, cwds: readonly string[]): Promise<ResolvedSessionFile | undefined>;
+  /**
+   * Drop any cached listing summary for a session file that was rewritten in
+   * place: file identity and size checks cannot detect these rewrites.
    */
   invalidateSessionFile(sessionFile: string): void;
   /**
@@ -517,6 +540,7 @@ export interface PiAgentSession {
    */
   readonly state: { readonly streamingMessage?: unknown };
   model: AgentModel | undefined;
+  readonly routedModel?: { model: AgentModel } | undefined;
   thinkingLevel: ClientThinkingLevel;
   isStreaming: boolean;
   isCompacting: boolean;
@@ -534,7 +558,7 @@ export interface PiAgentSession {
   bindExtensions(bindings: PiExtensionBindings): Promise<void>;
   compact(instructions?: string): Promise<{ summary: string; tokensBefore: number }>;
   getUserMessagesForForking(): readonly { entryId: string; text: string }[];
-  getSessionStats(): { sessionId: string; totalMessages: number; userMessages: number; assistantMessages: number; toolCalls: number; tokens: ClientSessionStatus["tokens"]; cost: number };
+  getSessionStats(): { sessionId: string; totalMessages: number; userMessages: number; assistantMessages: number; toolCalls: number; tokens: ClientSessionStatus["tokens"]; cost: number; contextUsage?: ClientSessionStatus["contextUsage"] | undefined };
   reload(options?: { beforeSessionStart?: () => void | Promise<void> }): Promise<void>;
   waitForIdle(): Promise<void>;
   getContextUsage(): ClientSessionStatus["contextUsage"] | undefined;
@@ -823,9 +847,12 @@ export function createPiWebCustomToolDefinitions(
   subsessions?: SubsessionToolDeps,
   askUserEnabled = false,
   messaging?: SendSessionMessageToolDeps,
+  checkSelfArchive?: CheckSelfArchive,
 ) {
   return [
     createPiWebEditToolDefinition(cwd),
+    createRequestHumanInterventionToolDefinition(),
+    createArchiveSelfToolDefinition(checkSelfArchive),
     // Messaging does not grant delegation or child-management capabilities.
     ...(messaging === undefined ? [] : [createSendSessionMessageToolDefinition(cwd, messaging)]),
     ...(delegationEnabled && spawn !== undefined ? [createSpawnSessionToolDefinition(cwd, { spawn })] : []),
@@ -1034,6 +1061,7 @@ function createDefaultRuntimeFactory(
   messaging?: SendSessionMessageToolDeps,
   extensionFactories: InlineExtension[] = [],
   mediaStore?: MediaStore,
+  checkSelfArchive?: CheckSelfArchive,
 ): PiWebCreateAgentSessionRuntimeFactory {
   return async ({ cwd, agentDir, sessionManager, sessionStartEvent, initialModel, initialThinkingLevel, delegationToolsEnabled }) => {
     const parentSessionFile = sessionManager.getHeader()?.parentSession;
@@ -1075,7 +1103,10 @@ function createDefaultRuntimeFactory(
       settingsManager,
       resourceLoaderOptions: {
         ...resourceLoaderOptions, eventBus,
-        extensionFactories: [...builtinFactories, sessionDispatch, ...(subsessions === undefined ? [] : [createSubsessionCompletionDelivery(subsessions)]), ...extensionFactories, ...(mediaReferences?.extensionFactories ?? [])],
+        extensionFactories: [
+          ...builtinFactories, sessionDispatch, ...(subsessions === undefined ? [] : [createSubsessionCompletionDelivery(subsessions)]),
+          ...extensionFactories, ...(mediaReferences?.extensionFactories ?? []),
+        ],
         ...(mediaReferences === undefined ? {} : { extensionsOverride: mediaReferences.extensionsOverride }),
       },
       ...(projectTrustRequiring
@@ -1104,7 +1135,7 @@ function createDefaultRuntimeFactory(
       ?? await sessionAllowsDelegationTools(sessionManager, sessionManagers);
     dispatchEnabled = resolvedDelegationToolsEnabled;
     const customTools = [
-      ...createPiWebCustomToolDefinitions(cwd, resolvedDelegationToolsEnabled, spawn, subsessions, askUserEnabled, messaging),
+      ...createPiWebCustomToolDefinitions(cwd, resolvedDelegationToolsEnabled, spawn, subsessions, askUserEnabled, messaging, checkSelfArchive),
       createSendMediaToolDefinition(cwd, mediaStore),
     ];
     const result = await createAgentSessionFromServices({
@@ -1154,7 +1185,9 @@ export interface PiSessionServiceDependencies {
   createAgentRuntime?: CreateAgentRuntime;
   modelRuntime: ModelRuntime;
   heartbeatIntervalMs?: number;
-  workspaceActivity?: Pick<WorkspaceActivityService, "applySessionStatus" | "applySessionActivity" | "removeSession" | "reconcileSessionActivity">;
+  /** Refresh browser session lists after agent-requested archival. */
+  onSessionArchived?: (cwd: string) => void | Promise<void>;
+  workspaceActivity?: Pick<WorkspaceActivityService, "applySessionStatus" | "applySessionActivity" | "removeSession" | "reconcileSessionActivity" | "applySessionIntervention">;
   /**
    * When provided, `spawn_session` is available to sessions whose creation
    * provenance permits delegation, scoped to the project's workspaces.
@@ -1165,6 +1198,8 @@ export interface PiSessionServiceDependencies {
   messageTargets?: SpawnTargetResolver;
   /** Disable session messaging even when a project-scope resolver is available. Defaults to true. */
   sessionMessagesEnabled?: boolean;
+  /** Allow messages to any session on this machine; does not broaden spawning or control. Defaults to false. */
+  crossProjectSessionMessages?: boolean;
   /**
    * When true (and `spawnTargets` is provided), the tracked-subsession
    * tools are available to sessions whose creation provenance permits
@@ -1220,7 +1255,7 @@ export interface PiSessionServiceDependencies {
   /** Provider-authoritative live workspace paths used by all-workspace search. */
   listSearchWorkspaceCwds?: (signal?: AbortSignal) => Promise<readonly string[]>;
   /**
-   * Live global config reader for attachments and automatic session naming.
+   * Live global config reader for attachments.
    * Read fresh at request time so Settings edits apply without a daemon restart.
    * When omitted, built-in
    * defaults apply, with the project-local layer supported for attachments only.
@@ -1242,9 +1277,11 @@ export class PiSessionService implements SessionRouteService {
   private readonly startupSessions = new Map<string, PiAgentSession>();
   private readonly activities = new Map<string, Omit<SessionActivity, "sessionId" | "runtimePresentation"> & { runtimePresentation: RuntimeActivityPresentation }>();
   private readonly heartbeat: NodeJS.Timeout;
+  private readonly statistics = new SessionStatistics();
   private readonly commandService: SessionCommandService<PiAgentSession>;
   /** Runtime-identity gate held while Pi may await abandoned-branch summarization. */
   private readonly treeNavigations = new WeakSet<PiAgentSession>();
+  private readonly publishedSessionNames = new WeakMap<PiAgentSession, { sessionId: string; name: string | undefined }>();
   /**
    * Bare live leaf selected without an appended summary entry. Recording that
    * leaf distinguishes the unpersisted move from a later runtime append that
@@ -1260,6 +1297,15 @@ export class PiSessionService implements SessionRouteService {
   private readonly extensionCommandExecution = new AsyncLocalStorage<ExtensionCommandExecution>();
   readonly mcpAuthFlows = new McpAuthFlowService();
   private readonly runtimeMessageCounts = new WeakMap<PiAgentSession, number>();
+  private readonly interventionStates = new WeakMap<PiAgentSession, boolean>();
+  /** Fresh tool intent only: reopening a transcript never replays archival. */
+  private readonly selfArchiveRequests = new WeakMap<PiAgentSession, { sessionId: string; toolCallId: string; persisted: boolean; settled: boolean }>();
+  private readonly selfArchiveScheduled = new WeakSet<PiAgentSession>();
+  private readonly archivingSessionIds = new Set<string>();
+  private sessionLifecycleRevision = 0;
+  private readonly selfArchiveOperations = new Set<Promise<void>>();
+  private selfArchiveStopped = false;
+  private readonly onSessionArchived: PiSessionServiceDependencies["onSessionArchived"];
   private readonly snapshotMessageCounts = new WeakMap<readonly unknown[], number>();
   private readonly pendingPromptEchoes = new WeakMap<PiAgentSession, { userIndex: number; message: ReturnType<typeof userMessage> }[]>();
   private readonly publishedAssistantPartials = new WeakMap<PiAgentSession, unknown>();
@@ -1280,10 +1326,10 @@ export class PiSessionService implements SessionRouteService {
   private readonly treeExclusiveSessionOperationCounts = new Map<string, number>();
   /** Parent id/file identity -> one inbox shared by all completion delivery paths. */
   private readonly subsessionInboxes = new Map<string, SubsessionCompletionInbox>();
-  private readonly subsessionStoppedParents = new WeakSet<PiAgentSession>();
   private readonly subsessionDeliveringParents = new WeakSet<PiAgentSession>();
-  private readonly subsessionDeliveryScheduled = new WeakSet<PiAgentSession>();
-  private readonly deferredGeneratedSessionNames = new WeakMap<PiAgentSession, string>();
+  private readonly subsessionDeliveryTimers = new Map<PiAgentSession, { timer: ReturnType<typeof setTimeout>; delayMs: number }>();
+  private readonly subsessionDeliveryRetries = new WeakMap<PiAgentSession, number>();
+  private subsessionDeliveryStopped = false;
   private readonly compactionPromptQueues = new Map<string, QueuedPrompt[]>();
   private readonly compactionDrainTimers = new Map<string, NodeJS.Timeout>();
   private readonly authLossWarnings = new Set<string>();
@@ -1307,10 +1353,11 @@ export class PiSessionService implements SessionRouteService {
   private readonly createRuntime: PiWebCreateAgentSessionRuntimeFactory;
   private readonly createAgentRuntime: CreateAgentRuntime;
   private readonly modelRuntime: ModelRuntime;
-  private readonly workspaceActivity: Pick<WorkspaceActivityService, "applySessionStatus" | "applySessionActivity" | "removeSession" | "reconcileSessionActivity"> | undefined;
+  private readonly workspaceActivity: Pick<WorkspaceActivityService, "applySessionStatus" | "applySessionActivity" | "removeSession" | "reconcileSessionActivity" | "applySessionIntervention"> | undefined;
   private readonly spawnTargets: SpawnTargetResolver | undefined;
   private readonly mediaStore: MediaStore | undefined;
   private readonly messageTargets: SpawnTargetResolver | undefined;
+  private readonly crossProjectSessionMessages: boolean;
   private readonly logger: PiSessionLogger;
   private readonly queueCompatibility = new QueueCompatibilityGuard<PiAgentSession>((session, err) => {
     this.logger.info({ sessionId: session.sessionId, err }, "Disabled SDK-dependent queue controls after an incompatible queue interface");
@@ -1344,6 +1391,7 @@ export class PiSessionService implements SessionRouteService {
 
   constructor(private readonly events: SessionEventHub, deps: PiSessionServiceDependencies) {
     this.archiveStore = deps.archiveStore ?? new SessionArchiveStore();
+    this.onSessionArchived = deps.onSessionArchived;
     this.sessionPins = deps.sessionPins;
     this.agentDir = deps.agentDir;
     this.sessionManager = deps.sessionManager;
@@ -1351,6 +1399,7 @@ export class PiSessionService implements SessionRouteService {
     this.spawnTargets = deps.spawnTargets;
     this.mediaStore = deps.mediaStore;
     this.messageTargets = deps.sessionMessagesEnabled === false ? undefined : deps.messageTargets ?? deps.spawnTargets;
+    this.crossProjectSessionMessages = deps.crossProjectSessionMessages ?? false;
     this.logger = deps.logger ?? noopLogger;
     this.now = deps.now ?? (() => new Date());
     this.activityMarker = new SessionActivityMarker({
@@ -1374,7 +1423,7 @@ export class PiSessionService implements SessionRouteService {
     // also require the spawn capability (they share its project-scope resolver).
     const subsessionsActive = this.spawnTargets !== undefined && deps.subsessionsEnabled === true;
     this.sessionEvents = deps.sessionEvents ?? new PiSessionEventConnections();
-    this.createRuntime = deps.createRuntime ?? createDefaultRuntimeFactory(
+    const createRuntime = deps.createRuntime ?? createDefaultRuntimeFactory(
       this.sessionEvents,
       this.modelRuntime,
       this.sessionManager,
@@ -1392,10 +1441,27 @@ export class PiSessionService implements SessionRouteService {
       },
       deps.askUserEnabled === true,
       deps.appendSystemPromptSections ?? [],
-      this.messageTargets === undefined ? undefined : { send: (input) => this.sendSessionMessage(input) },
+      this.messageTargets === undefined ? undefined : {
+        crossProjectSessionMessages: this.crossProjectSessionMessages,
+        send: (input) => this.sendSessionMessage(input),
+      },
       deps.extensionFactories,
       deps.mediaStore,
+      (sessionId) => this.checkSelfArchive(sessionId),
     );
+    this.createRuntime = (options) => {
+      const event = options.sessionStartEvent;
+      if (event?.reason === "fork" && event.previousSessionFile !== undefined) {
+        const source = [...this.active.values()].find((active) => active.runtime.session.sessionFile === event.previousSessionFile)?.runtime.session.sessionManager
+          ?? this.sessionManager.open(event.previousSessionFile);
+        const inherited = this.inheritableSessionState(source);
+        // Native forks copy historical entries, potentially before a later opt-out.
+        // Reset their live interpretation before installing the source's current state.
+        options.sessionManager.appendCustomEntry(SESSION_STATE_RESET_CUSTOM_TYPE, { version: 1 });
+        this.appendInheritedSessionState(options.sessionManager, inherited);
+      }
+      return createRuntime(options);
+    };
     this.createAgentRuntime = deps.createAgentRuntime ?? defaultCreateAgentRuntime;
     this.workspaceActivity = deps.workspaceActivity;
     this.heartbeat = setInterval(() => { this.publishHeartbeats(); }, deps.heartbeatIntervalMs ?? 2000);
@@ -1404,6 +1470,7 @@ export class PiSessionService implements SessionRouteService {
       (sessionId, text) => this.prompt(this.activeSessionRef(sessionId), text, undefined, undefined, { echoUserMessage: false }),
       events,
       {
+        onSessionNameChanged: (session) => { this.publishSessionName(session); },
         onCompactionStart: (session) => {
           this.beginSessionEntryMutation(session, "compact the session");
           this.manualCompactionEnded.delete(session);
@@ -1536,6 +1603,10 @@ export class PiSessionService implements SessionRouteService {
   }
 
   async dispose(): Promise<void> {
+    this.subsessionDeliveryStopped = true;
+    for (const session of this.subsessionDeliveryTimers.keys()) this.clearSubsessionDelivery(session);
+    this.selfArchiveStopped = true;
+    await Promise.all(this.selfArchiveOperations);
     this.mcpAuthFlows.dispose();
     this.unreadPublicationStopped = true;
     this.clearUnreadPublicationRetry();
@@ -1566,21 +1637,36 @@ export class PiSessionService implements SessionRouteService {
     this.subsessionNotifyArmed.clear();
     this.subsessionInboxes.clear();
     this.notificationStore.clearAll("service-dispose");
-    await Promise.all(activeSessions.map(async (active) => {
-      active.unsubscribe();
-      active.runtime.setRebindSession(undefined);
-      this.workspaceActivity?.removeSession(active.runtime.session.sessionId, active.runtime.session.sessionManager.getCwd());
-      try {
-        await this.abortSessionOperations(active.runtime.session);
-      } finally {
-        await active.runtime.dispose();
+    try {
+      const teardowns = await Promise.allSettled(activeSessions.map(async (active) => {
+        active.unsubscribe();
+        active.runtime.setRebindSession(undefined);
+        this.workspaceActivity?.removeSession(active.runtime.session.sessionId, active.runtime.session.sessionManager.getCwd());
+        try {
+          await this.abortSessionOperations(active.runtime.session);
+        } finally {
+          await active.runtime.dispose();
+        }
+      }));
+      for (const teardown of teardowns) {
+        if (teardown.status === "rejected") throw teardown.reason;
       }
-    })).finally(async () => {
+    } finally {
       this.extensionCommandExecution.disable();
       this.events.mediaIndex.clear();
       await this.activityMarker.dispose();
-    });
+    }
     await this.publishUnreadMutations([]);
+  }
+
+  /** Recover cold-session intervention flags without opening agent runtimes. */
+  async restoreInterventionState(): Promise<void> {
+    const [sessions, archives] = await Promise.all([this.sessionManager.listAll(), this.archiveStore.list()]);
+    const archived = new Set(archives.map((record) => record.sessionId));
+    for (const session of sessions) {
+      if (archived.has(session.id) || this.active.has(session.id)) continue;
+      this.workspaceActivity?.applySessionIntervention(session.cwd, session.id, session.interventionRequired === true);
+    }
   }
 
   async list(cwd: string): Promise<ClientSession[]> {
@@ -1603,22 +1689,54 @@ export class PiSessionService implements SessionRouteService {
       if (listed !== undefined) {
         // Match the file too: a clone with the same id must not inherit a
         // live runtime's classification. Disk rows otherwise use the scanner.
-        if (tracked && session.sessionFile !== undefined && sessionPathsEqual(listed.path, session.sessionFile)) listed.agentSubsession = true;
+        if (session.sessionFile !== undefined && sessionPathsEqual(listed.path, session.sessionFile)) {
+          if (tracked) listed.agentSubsession = true;
+          listed.interventionRequired = this.statusInterventionRequired(session);
+        }
         continue;
       }
       const info = clientSessionFromActiveSession(session);
+      info.interventionRequired = this.statusInterventionRequired(session);
       if (tracked) info.agentSubsession = true;
       unarchivedById.set(session.sessionId, info);
     }
     const unarchivedSessions = [...unarchivedById.values()].sort((a, b) => Date.parse(b.modified) - Date.parse(a.modified));
     const reconcilableSessionIds = this.reconcilableSessionIds(cwd, unarchivedSessions.map((session) => session.id), archivedById);
     this.workspaceActivity?.reconcileSessionActivity(cwd, reconcilableSessionIds);
+    for (const session of unarchivedSessions) {
+      if (!this.active.has(session.id)) this.workspaceActivity?.applySessionIntervention(cwd, session.id, session.interventionRequired === true);
+    }
     await this.publishUnreadMutations(this.unreadStore.reconcileCwd(canonicalizeStoredCwd(cwd), reconcilableSessionIds));
     const archivedSessions = archivedForCwd
       .map((record) => clientSessionFromArchivedRecord(record, sessionsById.get(record.sessionId)))
       .filter(isDefined)
       .sort((a, b) => Date.parse(b.modified) - Date.parse(a.modified));
     return [...unarchivedSessions, ...archivedSessions];
+  }
+
+  /**
+   * Find a session's working directory from its id alone, for links that do not
+   * name a workspace. Only places PI WEB already shows are searched: hosted
+   * runtimes, the archive index, and the session folders of `workspaceCwds`.
+   * Read-only: no runtime is opened.
+   */
+  async findSession(sessionId: string, workspaceCwds: readonly string[]): Promise<{ id: string; cwd: string } | undefined> {
+    const active = this.active.get(sessionId);
+    if (active !== undefined) return { id: sessionId, cwd: active.runtime.cwd };
+    const archived = await this.archiveStore.get(sessionId);
+    if (archived !== undefined) return { id: sessionId, cwd: archived.cwd };
+    const file = this.sessionManager.findSessionFile === undefined
+      ? await this.findSessionFileInEachWorkspace(sessionId, workspaceCwds)
+      : await this.sessionManager.findSessionFile(sessionId, workspaceCwds);
+    return file === undefined ? undefined : { id: file.id, cwd: file.cwd };
+  }
+
+  private async findSessionFileInEachWorkspace(sessionId: string, workspaceCwds: readonly string[]): Promise<ResolvedSessionFile | undefined> {
+    for (const cwd of workspaceCwds) {
+      const file = await this.sessionManager.resolveSessionFile(cwd, sessionId);
+      if (file !== undefined) return file;
+    }
+    return undefined;
   }
 
   /** Read-only plugin catalog: do not open runtimes or reconcile unread/activity state. */
@@ -1755,7 +1873,6 @@ export class PiSessionService implements SessionRouteService {
         ...(session.model === undefined ? {} : { model: modelScopeId(session.model) }),
         thinkingLevel: session.thinkingLevel,
       };
-      if (promptText !== undefined) this.maybeGenerateSessionName(session, promptText);
       const created = this.announceCreatedSession(active, cwd);
       // Publication transfers lifetime ownership to normal hosting. Plugin
       // cancellation after this point must not abort this or later user work.
@@ -1779,6 +1896,8 @@ export class PiSessionService implements SessionRouteService {
     const metadata = options.metadata === undefined ? undefined : requireSessionUiMetadata(options.metadata);
     const name = options.name === undefined ? undefined : requireInitialSessionName(options.name);
     const manager = this.sessionManager.create(cwd, options.parentSession === undefined ? undefined : { parentSession: options.parentSession });
+    const inheritedState = options.initialSessionState ?? (options.parentSession === undefined ? [] : this.inheritableSessionState(this.sessionManager.open(options.parentSession)));
+    this.appendInheritedSessionState(manager, inheritedState);
     if (metadata !== undefined) {
       if (manager.appendCustomEntry === undefined) throw new Error("Session manager does not support UI metadata initialization");
       manager.appendCustomEntry(SESSION_UI_METADATA_CUSTOM_TYPE, { version: 1, metadata });
@@ -1836,7 +1955,8 @@ export class PiSessionService implements SessionRouteService {
     const model = input.modelSpec === undefined
       ? input.model
       : await this.resolveSpawnModel({ id: input.spawningSessionId, cwd: input.spawningCwd }, input.modelSpec);
-    const created = await this.start(decision.cwd, {
+    const created = await this.startSession(decision.cwd, {
+      initialSessionState: await this.sessionStateForSpawn(input.spawningSessionId, input.spawningCwd),
       ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
       ...(input.name === undefined ? {} : { name: input.name }),
       ...(model === undefined ? {} : { initialModel: model }),
@@ -1878,6 +1998,7 @@ export class PiSessionService implements SessionRouteService {
       ? input.model
       : await this.resolveSpawnModel({ id: input.parentSessionId, cwd: input.spawningCwd }, input.modelSpec);
     const created = await this.startSession(decision.cwd, {
+      initialSessionState: await this.sessionStateForSpawn(input.parentSessionId, input.spawningCwd),
       ...(input.parentSessionFile === undefined ? {} : { parentSession: input.parentSessionFile }),
       ...(model === undefined ? {} : { initialModel: model }),
       ...(input.thinkingLevel === undefined ? {} : { initialThinkingLevel: input.thinkingLevel }),
@@ -1973,7 +2094,9 @@ export class PiSessionService implements SessionRouteService {
 
   /**
    * The models a session may pick from: its synchronized scoped set when
-   * model-scoped, otherwise the runtime's available snapshot. Refreshes the
+   * model-scoped, otherwise the runtime's available snapshot. An explicit
+   * selection with no available matches stays empty despite the SDK fallback.
+   * Refreshes the
    * shared runtime catalog first so callers see newly configured providers and
    * models. The refresh stays local (`allowNetwork: false`); network refreshes
    * belong to the bounded background catalog refresher, not this request path.
@@ -1982,6 +2105,8 @@ export class PiSessionService implements SessionRouteService {
     await session.modelRuntime.refresh({ allowNetwork: false });
     const available = session.modelRuntime.getAvailableSnapshot();
     await this.synchronizeSessionModelScope(session, available);
+    const enabledIds = (await this.modelScopeSnapshot(session)).enabledIds;
+    if (enabledIds !== null && !available.some((model) => enabledIds.includes(modelScopeId(model)))) return [];
     return session.scopedModels.length > 0
       ? session.scopedModels.map((scoped) => scoped.model)
       : available;
@@ -1993,13 +2118,16 @@ export class PiSessionService implements SessionRouteService {
    * natural catalog index for stable picker placement. The enabled state comes
    * from the keyed scope snapshot rather than a session-local SettingsManager.
    */
-  private async enabledModelCatalog(session: PiAgentSession): Promise<EnabledModelCatalogEntry<AgentModel>[]> {
+  private async enabledModelCatalog(session: PiAgentSession): Promise<SessionModelCatalogResponse> {
     await session.modelRuntime.refresh({ allowNetwork: false });
     const available = session.modelRuntime.getAvailableSnapshot();
     await this.synchronizeSessionModelScope(session, available);
     const context = this.modelScopeContext(session);
     const enabledIds = (await this.modelScopeSnapshot(session, context)).enabledIds;
-    return catalogWithEnabledFirst(available, enabledIds);
+    return {
+      models: catalogWithEnabledFirst(available, enabledIds).map((entry) => catalogEntryToClientModel(entry, context.editable)),
+      scope: enabledIds === null ? "all" : "manual",
+    };
   }
 
   private runModelScopeMutation<T>(operation: () => Promise<T>): Promise<T> {
@@ -2014,12 +2142,12 @@ export class PiSessionService implements SessionRouteService {
     available: readonly AgentModel[],
     enabledIds: readonly string[] | null,
   ): void {
-    const availableIds = available.map(modelScopeId);
-    const persisted = persistedEnabledModelPatterns(enabledIds, availableIds);
+    const persisted = persistedEnabledModelPatterns(enabledIds);
     const nextState: ModelScopeSnapshot = {
-      // Pi normalizes a scope covering the complete current catalog to an
-      // omitted setting, which is the global canonical all-enabled state.
-      enabledIds: persisted === undefined ? null : enabledIds === null ? [] : [...enabledIds],
+      // The explicit all-enabled intent (`null`) collapses to the omitted
+      // setting; a concrete list is persisted verbatim so catalog churn cannot
+      // silently widen the selection.
+      enabledIds: persisted === undefined || enabledIds === null ? null : [...enabledIds],
       revision: ++this.modelScopeRevision,
     };
     session.settingsManager.setEnabledModels(persisted);
@@ -2072,15 +2200,41 @@ export class PiSessionService implements SessionRouteService {
   }
 
   private async deliverAskOutcome(session: PiAgentSession, outcome: AskUserOutcome): Promise<ClientSessionStatus> {
-    // Pi persists/displays the structured message and wakes an idle agent, or
-    // queues it behind in-flight work. Ordinary entry-mutation protection still
-    // applies, but there is no answer-specific stale/duplicate gate.
-    await this.runSessionEntryMutation(session, "deliver answers to your questions", () => session.sendCustomMessage(
+    // For an idle session Pi's delivery promise spans the whole agent run.
+    // Acknowledge acceptance instead: message_start for this reply, or a resolved
+    // delivery when Pi queues it. This is not a durable-persistence receipt.
+    let accepted = false;
+    let acknowledge!: () => void;
+    const acceptance = new Promise<void>((resolve) => { acknowledge = resolve; });
+    const unsubscribe = session.subscribe((event) => {
+      if (!isRecord(event) || event["type"] !== "message_start") return;
+      const message = event["message"];
+      if (!isRecord(message) || message["role"] !== "custom" || message["customType"] !== ASK_USER_ANSWERS_CUSTOM_TYPE) return;
+      // Pi preserves details by reference. An ask can be answered repeatedly,
+      // even with identical data, so its askId alone cannot identify this send.
+      if (message["details"] !== outcome) return;
+      accepted = true;
+      acknowledge();
+    });
+    // Keep entry-mutation protection for the full run, not just acknowledgment.
+    const delivery = this.runSessionEntryMutation(session, "deliver answers to your questions", () => session.sendCustomMessage(
       { customType: ASK_USER_ANSWERS_CUSTOM_TYPE, content: renderAskUserAnswersText(outcome), display: true, details: outcome },
       { triggerTurn: true, deliverAs: "followUp" },
     ));
-    this.publishStatus(session);
-    return this.statusFromSession(session);
+    void delivery.catch((error: unknown) => {
+      if (!accepted) return; // Pre-acceptance failures still reject the request.
+      const message = error instanceof Error ? error.message : String(error);
+      this.publishActivity(session, { kind: "error" }, "error", message);
+      this.events.publish(session.sessionId, { type: "session.error", message });
+      if (this.isCurrentActiveSession(session)) this.updateSubsessionTracking(session);
+    });
+    try {
+      await Promise.race([delivery, acceptance]);
+      this.publishStatus(session);
+      return this.statusFromSession(session);
+    } finally {
+      unsubscribe();
+    }
   }
 
   /**
@@ -2250,7 +2404,7 @@ export class PiSessionService implements SessionRouteService {
     await this.archive({ id: sessionId, cwd: child.sessionManager.getCwd() });
   }
 
-  /** Send content, not control authority, to a named session in the same project. */
+  /** Send content, not control authority, within the configured machine-wide messaging scope. */
   async sendSessionMessage(input: SendSessionMessageInvocation): Promise<SendSessionMessageResult> {
     if (this.messageTargets === undefined) throw new Error("Session messaging is unavailable");
     const message = requirePromptText(input.message);
@@ -2259,11 +2413,20 @@ export class PiSessionService implements SessionRouteService {
       ? (await this.sessionManager.listAll()).find((entry) => entry.id === input.sessionId)
       : { id: input.sessionId, cwd: active.runtime.cwd };
     if (target === undefined) throw new Error("Session not found");
-    const decision = await this.messageTargets.resolveSpawnTarget(input.sendingCwd, target.cwd);
+    const decision = this.crossProjectSessionMessages
+      ? { allowed: true as const, cwd: target.cwd }
+      : await this.messageTargets.resolveSpawnTarget(input.sendingCwd, target.cwd);
     if (!decision.allowed) throw new Error("Session messaging is limited to sessions in the same registered project");
     const ref = { id: input.sessionId, cwd: decision.cwd };
     await this.assertWritable(ref);
-    const session = await this.getOrOpen(ref);
+    const session = await this.getOrOpen(ref, { writableOnly: true });
+    // Archival may finish after preflight; getOrOpen can then open the archived transcript.
+    await this.assertWritable(ref);
+    // Teardown can remove the old runtime before persisting its archive record.
+    // Do not yield between these admission checks and acquiring the mutation receipt below.
+    if (!this.isCurrentActiveSession(session)) throw new Error("Session changed before message delivery. Retry the message.");
+    this.assertSessionArchiveInactive(session.sessionId);
+    if (this.isTreeExclusiveOperationActive(session)) throw new Error("Cannot receive a session message while a session lifecycle operation is active");
     this.assertTreeNavigationInactive(session, "receive a session message");
     const delivery = this.hasActiveWork(session) ? "queued" : "started";
     let agentStarted = false;
@@ -2279,7 +2442,7 @@ export class PiSessionService implements SessionRouteService {
         customType: "session.message",
         content: `Message from session ${input.sendingSessionId}:\n\n${message}`,
         display: true,
-        details: { sendingSessionId: input.sendingSessionId },
+        details: { sendingSessionId: input.sendingSessionId, body: message },
       }, { triggerTurn: true, deliverAs: "steer" });
     }).catch((error: unknown) => {
       const detail = error instanceof Error ? error.message : String(error);
@@ -2728,13 +2891,16 @@ export class PiSessionService implements SessionRouteService {
 
   /** Busy parents receive notices at turn boundaries; idle parents need a wake. */
   private async deliverPendingSubsessionCompletions(session: PiAgentSession): Promise<void> {
-    if (this.hasActiveWork(session) || !this.isCurrentActiveSession(session) || this.subsessionStoppedParents.has(session)) return;
+    if (this.subsessionDeliveryStopped || this.hasActiveWork(session) || !this.isCurrentActiveSession(session)) return;
+    // A boundary or inspection may have acknowledged the notice during backoff.
+    this.restoreSubsessionReceipts(session);
     const inbox = this.subsessionInbox(session.sessionId, session.sessionFile);
     const completions = inbox.claim();
     if (completions.length === 0) return;
     const completionIds = completions.map(({ completionId }) => completionId);
     this.subsessionDeliveringParents.add(session);
     let delivered = false;
+    let retryDelayMs: number | undefined;
     try {
       await this.runSessionEntryMutation(session, "deliver subsession results", () => session.sendCustomMessage(
         {
@@ -2746,29 +2912,74 @@ export class PiSessionService implements SessionRouteService {
       ));
       inbox.receive(completionIds);
       delivered = true;
+      this.subsessionDeliveryRetries.delete(session);
     } catch (error: unknown) {
-      this.subsessionStoppedParents.add(session);
-      throw error;
+      this.logSubsessionNotificationFailure(session.sessionId, "inbox", error);
+      // sendCustomMessage spans a whole agent run. Only a missing conversation
+      // receipt permits a retry, never an error after the notice was inserted.
+      // Treat an existing receipt conservatively even if a later write failed:
+      // replaying it could duplicate a message already in the SDK's context.
+      this.restoreSubsessionReceipts(session, false);
+      delivered = completionIds.every((id) => inbox.hasReceived(id));
+      if (delivered) this.subsessionDeliveryRetries.delete(session);
+      else {
+        const retries = this.subsessionDeliveryRetries.get(session) ?? 0;
+        retryDelayMs = SUBSESSION_DELIVERY_RETRY_DELAYS_MS[retries];
+        if (retryDelayMs !== undefined) this.subsessionDeliveryRetries.set(session, retries + 1);
+      }
+      if (retryDelayMs === undefined) this.publishSubsessionDeliveryFailure(session, error);
     } finally {
       inbox.release(completionIds);
       this.subsessionDeliveringParents.delete(session);
-      if (delivered) this.scheduleSubsessionDelivery(session);
+      // A different child may have finished during this attempt. That is a new
+      // wake trigger even if this send failed, unlike retrying the same batch.
+      if (delivered || inbox.pending().some(({ completionId }) => !completionIds.includes(completionId))) {
+        this.scheduleSubsessionDelivery(session);
+      } else if (retryDelayMs !== undefined) {
+        this.scheduleSubsessionDelivery(session, retryDelayMs);
+      }
       this.publishStatus(session);
     }
   }
 
-  private scheduleSubsessionDelivery(session: PiAgentSession): void {
-    if (this.subsessionDeliveryScheduled.has(session) || this.subsessionInbox(session.sessionId, session.sessionFile).pending().length === 0) return;
-    this.subsessionDeliveryScheduled.add(session);
+  private clearSubsessionDelivery(session: PiAgentSession): void {
+    const scheduled = this.subsessionDeliveryTimers.get(session);
+    if (scheduled !== undefined) clearTimeout(scheduled.timer);
+    this.subsessionDeliveryTimers.delete(session);
+    this.subsessionDeliveryRetries.delete(session);
+  }
+
+  private publishSubsessionDeliveryFailure(session: PiAgentSession, error: unknown): void {
+    if (this.subsessionDeliveryStopped || !this.isCurrentActiveSession(session)) return;
+    const message = errorMessage(error);
+    this.publishActivity(session, { kind: "error" }, "error", message);
+    this.events.publish(session.sessionId, { type: "session.error", message });
+  }
+
+  private scheduleSubsessionDelivery(session: PiAgentSession, delayMs = 0): void {
+    // A delivery spans an entire run. Its own settlement must not schedule an
+    // immediate retry before its receipt and failure have been reconciled.
+    if (this.subsessionDeliveryStopped || !this.isCurrentActiveSession(session) || this.subsessionDeliveringParents.has(session)) return;
+    if (this.subsessionInbox(session.sessionId, session.sessionFile).pending().length === 0) {
+      this.clearSubsessionDelivery(session);
+      return;
+    }
+    const scheduled = this.subsessionDeliveryTimers.get(session);
+    if (scheduled !== undefined) {
+      if (delayMs > 0 || scheduled.delayMs === 0) return;
+      clearTimeout(scheduled.timer); // A new lifecycle trigger need not wait for backoff.
+    }
     // Settlement can precede the host prompt-mutation receipt's finally block.
-    // Recheck on the next tick, closing the yield/child-completion race without
-    // restarting a stopped run or putting rendered answers in a follow-up queue.
-    setTimeout(() => {
-      this.subsessionDeliveryScheduled.delete(session);
+    // Recheck on the next tick, closing the yield/child-completion race. Stop
+    // interrupts the current run, not future child-notice delivery.
+    const timer = setTimeout(() => {
+      this.subsessionDeliveryTimers.delete(session);
       void this.deliverPendingSubsessionCompletions(session).catch((error: unknown) => {
         this.logSubsessionNotificationFailure(session.sessionId, "inbox", error);
+        this.publishSubsessionDeliveryFailure(session, error);
       });
-    }, 0);
+    }, delayMs);
+    this.subsessionDeliveryTimers.set(session, { timer, delayMs });
   }
 
   private logSubsessionNotificationFailure(parentId: string, childId: string, error: unknown): void {
@@ -2789,6 +3000,8 @@ export class PiSessionService implements SessionRouteService {
     const seqBeforeRead = this.events.currentSeq(session.sessionId);
     const activeAtCapture = this.hasActiveWork(session);
     const diskBranch = activeAtCapture ? undefined : await this.readableSessionBranch(ref, session);
+    // Never stamp a retired runtime's history with its replacement's watermark.
+    this.assertTranscriptRuntimeCurrent(session);
     // Disk reads yield, even if a whole turn starts AND ends while they run.
     // From the final runtime read through the watermark capture nothing may yield.
     const branch = diskBranch === undefined || this.hasActiveWork(session) || this.events.currentSeq(session.sessionId) !== seqBeforeRead
@@ -2799,7 +3012,7 @@ export class PiSessionService implements SessionRouteService {
     const userCount = messages.filter((message) => isRecord(message) && message["role"] === "user").length;
     const echoes = (this.pendingPromptEchoes.get(session) ?? []).filter((echo) => echo.userIndex >= userCount);
     messages.push(...echoes.map((echo) => echo.message));
-    const messagePage = pageMessagesAtSafeBoundary(messages, page);
+    const messagePage = pageMessages(messages, page);
     return {
       page: { ...messagePage, messages: messagePage.messages.map((message) => this.browserTranscriptMessage(session, message)) },
       status: this.statusFromSession(session, transcriptMessageCount(branch) + echoes.length),
@@ -2812,8 +3025,9 @@ export class PiSessionService implements SessionRouteService {
   async messages(ref: PiSessionRef, page?: { before?: number; limit?: number }): Promise<ClientMessagePage> {
     const session = await this.getOrOpen(ref);
     const branch = await this.readableSessionBranch(ref, session);
+    this.assertTranscriptRuntimeCurrent(session);
     this.publishTranscriptIdentities(session, branch);
-    const result = pageMessagesAtSafeBoundary(historyMessagesFromEntries(branch), page);
+    const result = pageMessages(historyMessagesFromEntries(branch), page);
     return { ...result, messages: result.messages.map((message) => this.browserTranscriptMessage(session, message)) };
   }
 
@@ -2866,6 +3080,7 @@ export class PiSessionService implements SessionRouteService {
    */
   async streamSnapshot(ref: PiSessionRef): Promise<SessionStreamSnapshot> {
     const session = await this.getOrOpen(ref);
+    this.assertTranscriptRuntimeCurrent(session);
     const seq = this.events.currentSeq(session.sessionId);
     const streamingMessage = session.state.streamingMessage;
     const partial = streamingMessage === undefined || streamingMessage === null
@@ -2925,10 +3140,9 @@ export class PiSessionService implements SessionRouteService {
     return models.map(modelToClientModel);
   }
 
-  async modelCatalog(ref: PiSessionRef): Promise<ClientSessionModelCatalogEntry[]> {
+  async modelCatalog(ref: PiSessionRef): Promise<SessionModelCatalogResponse> {
     const session = await this.getOrOpen(ref);
-    const scope = this.modelScopeContext(session);
-    return (await this.enabledModelCatalog(session)).map((entry) => catalogEntryToClientModel(entry, scope.editable));
+    return this.enabledModelCatalog(session);
   }
 
   /**
@@ -2936,7 +3150,7 @@ export class PiSessionService implements SessionRouteService {
    * workspace `.pi/settings.json` override remains authoritative for that
    * workspace and is intentionally read-only in this picker.
    */
-  async setModelEnabled(ref: PiSessionRef, provider: string, modelId: string, enabled: boolean): Promise<ClientSessionModelCatalogEntry[]> {
+  async setModelEnabled(ref: PiSessionRef, provider: string, modelId: string, enabled: boolean): Promise<SessionModelCatalogResponse> {
     await this.assertWritable(ref);
     const session = await this.getOrOpen(ref);
     return this.runModelScopeMutation(async () => {
@@ -2955,14 +3169,13 @@ export class PiSessionService implements SessionRouteService {
       const nextIds = applyEnabledModelToggle(currentIds, availableIds, targetId, enabled);
       this.assertTreeNavigationInactive(session, "change enabled models");
       if (nextIds !== currentIds) this.applyEnabledModelScope(session, available, nextIds);
-      // Respond from a fresh post-edit read so the response is exactly what
-      // GET models/catalog returns after the edit, including pi's normalizations.
-      return (await this.enabledModelCatalog(session)).map((entry) => catalogEntryToClientModel(entry));
+      // Keep mode and rows together in the same canonical post-edit snapshot.
+      return this.enabledModelCatalog(session);
     });
   }
 
-  /** Atomically expose every model or narrow the global enabled scope to the current model. */
-  async setModelScope(ref: PiSessionRef, mode: SessionModelScopeMode): Promise<ClientSessionModelCatalogEntry[]> {
+  /** Atomically clear the selection, snapshot available models, or retain only the current model. */
+  async setModelScope(ref: PiSessionRef, mode: SessionModelScopeMode): Promise<SessionModelCatalogResponse> {
     await this.assertWritable(ref);
     const session = await this.getOrOpen(ref);
     return this.runModelScopeMutation(async () => {
@@ -2972,7 +3185,7 @@ export class PiSessionService implements SessionRouteService {
       await session.modelRuntime.refresh({ allowNetwork: false });
       const available = session.modelRuntime.getAvailableSnapshot();
       const availableIds = available.map(modelScopeId);
-      let nextIds: readonly string[] | null = null;
+      let nextIds: readonly string[] | null = mode === "manual" ? availableIds : null;
       if (mode === "current") {
         const current = session.model;
         if (current === undefined || !availableIds.includes(modelScopeId(current))) {
@@ -2982,7 +3195,7 @@ export class PiSessionService implements SessionRouteService {
       }
       this.assertTreeNavigationInactive(session, "change enabled models");
       this.applyEnabledModelScope(session, available, nextIds);
-      return (await this.enabledModelCatalog(session)).map((entry) => catalogEntryToClientModel(entry));
+      return this.enabledModelCatalog(session);
     });
   }
 
@@ -3005,9 +3218,11 @@ export class PiSessionService implements SessionRouteService {
     await this.assertWritable(ref);
     const session = await this.getOrOpen(ref);
     const result = await this.runModelScopeMutation(async () => {
-      await session.modelRuntime.refresh({ allowNetwork: false });
-      await this.synchronizeSessionModelScope(session, session.modelRuntime.getAvailableSnapshot());
-      return this.runSessionEntryMutation(session, "change models", () => session.cycleModel(direction));
+      const candidates = await this.sessionModelCandidates(session);
+      return this.runSessionEntryMutation(session, "change models", () => {
+        if (candidates.length === 0) throw new Error("No enabled models available");
+        return session.cycleModel(direction);
+      });
     });
     if (result === undefined) throw new Error(session.scopedModels.length > 0 ? "Only one model in scope" : "Only one model available");
     this.publishActivity(session, { kind: "model", value: result.model.id }, "idle", result.model.provider);
@@ -3046,6 +3261,25 @@ export class PiSessionService implements SessionRouteService {
     return this.statusFromSession(session);
   }
 
+  /** Persist the session display name without treating it as agent activity. */
+  async setSessionName(ref: PiSessionRef, value: unknown): Promise<void> {
+    const name = normalizeSessionDisplayName(value);
+    if (name === undefined) throw new Error("Session name cannot be empty");
+    await this.assertWritable(ref);
+    const session = await this.getOrOpen(ref, { writableOnly: true });
+    // Recheck after opening: archival or runtime replacement can occur while awaiting admission.
+    await this.assertWritable(ref);
+    if (!this.isCurrentActiveSession(session)) throw new Error("Session changed before the rename. Retry the rename.");
+    if (this.isTreeExclusiveOperationActive(session)) throw new Error("Cannot rename the session while a session lifecycle operation is active");
+    this.assertSessionArchiveInactive(session.sessionId);
+    this.mcpAuthFlows.assertSessionAvailable(session.sessionId);
+    this.assertTreeNavigationInactive(session, "rename the session");
+    // This append is synchronous. It needs the admission checks, not an activity
+    // receipt that would manufacture an unread completion on an idle session.
+    session.setSessionName(name);
+    this.publishSessionName(session);
+  }
+
   async commands(ref: PiSessionRef): Promise<ClientCommand[]> {
     const session = await this.getOrOpen(ref);
     const commands: ClientCommand[] = [...BUILTIN_COMMANDS];
@@ -3064,6 +3298,65 @@ export class PiSessionService implements SessionRouteService {
       commands.push({ name: `skill:${skill.name}`, ...(skill.description === undefined ? {} : { description: skill.description }), source: "skill" });
     }
     return commands.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  private inheritableSessionState(manager: PiSessionManager): SessionStateData[] {
+    return latestSessionStateEntries(manager.getEntries?.() ?? manager.getBranch())
+      .filter((entry) => entry.inherit)
+      .map(({ namespace, value, inherit }) => createSessionStateData(namespace, value, inherit));
+  }
+
+  private appendInheritedSessionState(manager: PiSessionManager, entries: readonly SessionStateData[]): void {
+    if (entries.length === 0) return;
+    if (manager.appendCustomEntry === undefined) throw new Error("Session manager does not support private session state");
+    for (const entry of entries) manager.appendCustomEntry(SESSION_STATE_CUSTOM_TYPE, createSessionStateData(entry.namespace, entry.value, entry.inherit));
+  }
+
+  private async sessionStateForSpawn(sessionId: string, cwd: string): Promise<SessionStateData[]> {
+    const active = this.active.get(sessionId)?.runtime.session;
+    if (active !== undefined) {
+      if (!cwdPathsEqual(active.sessionManager.getCwd(), cwd)) throw new Error("Source session belongs to another workspace");
+      return this.inheritableSessionState(active.sessionManager);
+    }
+    const resolved = await this.sessionManager.resolveSessionFile(cwd, sessionId);
+    return resolved === undefined ? [] : this.inheritableSessionState(this.sessionManager.open(resolved.path));
+  }
+
+  private assertSessionStateIdentity(ref: PiSessionRef, session: PiAgentSession): void {
+    this.assertCurrentExtensionSession(session);
+    if (session.sessionId !== ref.id || !cwdPathsEqual(ref.cwd, session.sessionManager.getCwd())) {
+      throw new Error("Session state workspace changed; refresh and retry");
+    }
+  }
+
+  /** Hosting on read lets callers subsequently connect to the native extension bus. */
+  async readSessionState(ref: PiSessionRef, namespace: string, signal?: AbortSignal): Promise<SessionStateSnapshot> {
+    validateSessionStateNamespace(namespace);
+    signal?.throwIfAborted();
+    const session = await this.getOrOpen(ref);
+    signal?.throwIfAborted();
+    this.assertSessionStateIdentity(ref, session);
+    return readSessionState(session.sessionManager.getEntries?.() ?? session.sessionManager.getBranch(), namespace);
+  }
+
+  async writeSessionState(ref: PiSessionRef, namespace: string, input: SessionStateWrite, signal?: AbortSignal): Promise<SessionStateSnapshot> {
+    const data = createSessionStateData(namespace, input.value, input.inherit);
+    if (typeof input.revision !== "string" || input.revision.length > 512) throw new Error("Invalid session state revision");
+    signal?.throwIfAborted();
+    await this.assertWritable(ref);
+    const session = await this.getOrOpen(ref);
+    await this.assertWritable(ref);
+    signal?.throwIfAborted();
+    this.assertSessionStateIdentity(ref, session);
+    if (this.isTreeExclusiveOperationActive(session)) throw new Error("Cannot change private session state while session replacement is active");
+    return this.runSessionEntryMutation(session, "change private session state", () => {
+      const manager = session.sessionManager;
+      const current = readSessionState(manager.getEntries?.() ?? manager.getBranch(), namespace);
+      if (current.revision !== input.revision) throw Object.assign(new Error("Session state changed; refresh and retry"), { code: "SESSION_STATE_CONFLICT" });
+      if (manager.appendCustomEntry === undefined) throw new Error("Session manager does not support private session state");
+      const revision = manager.appendCustomEntry(SESSION_STATE_CUSTOM_TYPE, data);
+      return Promise.resolve({ value: data.value, revision });
+    });
   }
 
   private async mcpAuthSession(ref: PiSessionRef): Promise<PiAgentSession> {
@@ -3170,7 +3463,6 @@ export class PiSessionService implements SessionRouteService {
     const images = prepared.images;
     const session = await this.getOrOpen(ref);
     this.assertTreeNavigationInactive(session, "send a prompt");
-    this.maybeGenerateSessionName(session, promptText);
     const isQueued = session.isStreaming || session.isCompacting;
     const behavior = isQueued ? requestedBehavior ?? "followUp" : undefined;
     if (isQueued && images.length === 0 && this.hasQueuedMessageText(session, prepared.text)) {
@@ -3236,7 +3528,6 @@ export class PiSessionService implements SessionRouteService {
       }
     });
     void promptPromise.catch((error: unknown) => {
-      this.subsessionStoppedParents.add(session);
       const message = error instanceof Error ? error.message : String(error);
       this.publishActivity(session, { kind: "error" }, "error", message);
       this.events.publish(session.sessionId, { type: "session.error", message });
@@ -3471,7 +3762,6 @@ export class PiSessionService implements SessionRouteService {
         } finally {
           this.messageEdits.delete(sessionId);
           if (this.isCurrentActiveSession(session)) this.flushDeferredTreeNavigationWork(session);
-          else this.deferredGeneratedSessionNames.delete(session);
         }
       },
     );
@@ -3584,8 +3874,6 @@ export class PiSessionService implements SessionRouteService {
         this.flushDeferredTreeNavigationWork(session);
         this.reconcileRuntimeMessageCount(session);
         this.publishStatus(session);
-      } else {
-        this.deferredGeneratedSessionNames.delete(session);
       }
     }
   }
@@ -3726,7 +4014,10 @@ export class PiSessionService implements SessionRouteService {
   }
 
   async archive(ref: PiSessionRef): Promise<void> {
-    const session = await this.getOrOpen(ref);
+    return this.archiveSession(await this.getOrOpen(ref));
+  }
+
+  private async archiveSession(session: PiAgentSession): Promise<void> {
     if (this.hasActiveWork(session)) throw new Error("Stop current session activity before archiving");
     await this.runTreeExclusiveOperation(
       [{ sessionId: session.sessionId, session }],
@@ -3735,6 +4026,7 @@ export class PiSessionService implements SessionRouteService {
         const archiveInput = await this.archiveInputForSession(session);
         await this.closeActive(session.sessionId, { kind: "clear", reason: "archive" });
         await this.archiveStore.archive(archiveInput);
+        this.workspaceActivity?.removeSession(archiveInput.sessionId, archiveInput.cwd);
         await this.forgetUnreadSessions([archiveInput]);
       },
     );
@@ -3753,24 +4045,31 @@ export class PiSessionService implements SessionRouteService {
 
     for (const ref of uniqueRefs) {
       const archived = findArchivedRecordForBulkRef(archivedRecords, ref);
-      if (archived !== undefined) {
+      const sameIdListings = (sessionContext.sessionsByCwd.get(ref.cwd) ?? []).filter((session) => session.id === ref.id);
+      const active = this.activeForRef(bulkRefToSessionRef(ref));
+      let source: ArchiveSource;
+      try {
+        source = resolveArchiveSource(ref.id, sameIdListings, archived, active?.runtime.session.sessionFile);
+      } catch (error: unknown) {
+        failures.push({ sessionId: ref.id, error: errorMessage(error) });
+        continue;
+      }
+      if (archived !== undefined && !source.cleanupPending) {
         this.publishNotificationMutations(this.notificationStore.clearSession(archived.sessionId, "archive"));
         alreadyArchivedSessionIds.push(archived.sessionId);
         unreadArchivedIdentities.push(archived);
         continue;
       }
 
-      const active = this.activeForRef(bulkRefToSessionRef(ref));
-      const listed = findListedSessionForBulkRef(sessionContext, ref);
-      const resolvedSessionId = active?.runtime.session.sessionId ?? listed?.id ?? ref.id;
+      const resolvedSessionId = active?.runtime.session.sessionId ?? source.listing?.id ?? ref.id;
       if (active !== undefined && this.hasActiveWork(active.runtime.session)) {
         failures.push({ sessionId: resolvedSessionId, error: "Stop current session activity before archiving" });
         continue;
       }
 
       try {
-        if (listed !== undefined) {
-          planItems.push({ input: archiveInputFromListEntry(listed) });
+        if (source.listing !== undefined) {
+          planItems.push({ input: archiveInputFromListEntry(source.listing) });
         } else if (active !== undefined) {
           planItems.push({ input: archiveInputFromActiveSession(active.runtime.session) });
         } else {
@@ -3796,41 +4095,133 @@ export class PiSessionService implements SessionRouteService {
   }
 
   async archiveTree(ref: PiSessionRef): Promise<ClientArchiveSessionsResponse> {
-    const session = await this.getOrOpen(ref);
+    return this.archiveSessionTree(await this.getOrOpen(ref), "all-descendants");
+  }
+
+  /** Tool preflight: the caller is still running, but every descendant must be idle. */
+  async checkSelfArchive(sessionId: string): Promise<void> {
+    const session = this.active.get(sessionId)?.runtime.session;
+    if (session === undefined) throw new Error("Session not found");
+    const selection = await this.sessionArchiveTargets(session, "tracked-subsessions");
+    this.assertArchiveSelectionCurrent(selection.revision);
+    this.assertArchiveTargetsIdle(selection.targets.filter((target) => target.id !== sessionId));
+  }
+
+  private async sessionArchiveTargets(session: PiAgentSession, scope: "all-descendants" | "tracked-subsessions"): Promise<{ targets: WorkspaceArchiveCandidate[]; revision: number }> {
+    const revision = this.sessionLifecycleRevision;
+    this.assertArchiveSelectionCurrent(revision);
     const catalog = await this.workspaceArchiveCandidates(session.sessionManager.getCwd());
+    this.assertArchiveSelectionCurrent(revision);
     const root = findArchiveCandidateByExactId(catalog, session.sessionId) ?? archiveCandidateFromActiveSession(session, false);
-    const plan = planSessionArchiveTree(root, catalog);
-    const busy = plan.targets.map((target) => target.activeSession).find((target) => target !== undefined && this.hasActiveWork(target));
-    if (busy !== undefined) throw new Error(`Stop current session activity before archiving ${sessionDisplayName(busy)}`);
+    const targets = scope === "all-descendants" ? planSessionArchiveTree(root, catalog).targets : this.trackedArchiveTargets(root, catalog);
+    return { targets, revision };
+  }
 
-    const archiveInputs = plan.unarchivedTargets.map((target) => archiveInputFromCandidate(target));
-    await this.runTreeExclusiveOperation(
-      plan.unarchivedTargets.map((target) => ({
-        sessionId: target.id,
-        ...(target.activeSession === undefined ? {} : { session: target.activeSession }),
-      })),
-      `Stop current session activity before archiving ${sessionDisplayName(session)}`,
-      async () => {
-        for (const target of plan.targets) {
-          if (target.archived) this.publishNotificationMutations(this.notificationStore.clearSession(target.id, "archive"));
+  private trackedArchiveTargets(root: WorkspaceArchiveCandidate, catalog: readonly WorkspaceArchiveCandidate[]): WorkspaceArchiveCandidate[] {
+    // Header ancestry also includes forks. Only exact, parent-authored spawn
+    // links grant cascading self-archival, including through archived parents.
+    const targets: WorkspaceArchiveCandidate[] = [];
+    const seen = new Set<string>();
+    const visit = (parent: WorkspaceArchiveCandidate) => {
+      if (seen.has(parent.id)) return;
+      seen.add(parent.id);
+      targets.push(parent);
+      const manager = parent.activeSession?.sessionManager ?? this.sessionManager.open(parent.archivePath ?? parent.path);
+      // The SDK opens a new empty session when a file has disappeared. Missing
+      // or replaced transcripts must not silently turn into empty subtrees.
+      if (manager.getSessionId() !== parent.id) throw new Error(`Session changed while preparing archival: ${parent.id}. Retry the request.`);
+      const visitChild = (childId: string, childFile: string | undefined) => {
+        const child = findArchiveCandidateByExactId(catalog, childId);
+        if (child === undefined || childFile === undefined || child.cwd !== root.cwd) return;
+        if (sessionPathsEqual(child.path, childFile) && child.parentSessionPath !== undefined && sessionPathsEqual(child.parentSessionPath, parent.path)) visit(child);
+      };
+      for (const entry of manager.getEntries?.() ?? manager.getBranch()) {
+        const link = parsePersistedParentSubsessionLink(entry);
+        if (link?.spawnedBySessionId === parent.id) visitChild(link.spawnedSessionId, link.spawnedSessionFile);
+      }
+      // Persisting a spawn link can fail after the daemon starts tracking the
+      // child. That relationship still counts until the child is detached.
+      for (const childId of this.subsessionChildren.get(parent.id) ?? []) {
+        const link = this.subsessionLinks.get(childId);
+        if (link?.parentSessionId === parent.id && (link.parentSessionFile === undefined || sessionPathsEqual(link.parentSessionFile, parent.path))) {
+          visitChild(childId, link.childSessionFile);
         }
-        for (const input of archiveInputs) await this.closeActive(input.sessionId, { kind: "clear", reason: "archive" });
-        await this.archiveStoreArchiveMany(archiveInputs);
-      },
-    );
-    await this.forgetUnreadSessions(plan.targets.map((target) => ({ sessionId: target.id, cwd: target.cwd })));
-
-    return {
-      archived: true,
-      sessionIds: archiveInputs.map((input) => input.sessionId),
-      archivedCount: archiveInputs.length,
-      skippedAlreadyArchivedCount: plan.skippedAlreadyArchivedCount,
+      }
     };
+    visit(root);
+    return targets;
+  }
+
+  private assertArchiveSelectionCurrent(revision: number): void {
+    // Discovery reads active and archived catalogs separately. Reject operations
+    // already in flight as well as any that start or finish during discovery:
+    // a moving session can temporarily be absent from both catalog snapshots.
+    if (this.treeExclusiveSessionOperationCounts.size > 0 || revision !== this.sessionLifecycleRevision) {
+      throw new Error("Session lifecycle changed while preparing archival. Retry the request.");
+    }
+  }
+
+  private assertArchiveTargetsIdle(targets: readonly WorkspaceArchiveCandidate[]): void {
+    const busy = targets.filter((target) => {
+      const session = this.active.get(target.id)?.runtime.session;
+      return this.pendingSessionOpenPromises(target.id).length > 0
+        || this.isTreeExclusiveSessionIdentityActive(target.id)
+        || (session !== undefined && this.hasActiveWork(session));
+    });
+    if (busy.length > 0) throw new Error(`Wait for or stop active sessions before archiving: ${busy.map((target) => target.id).join(", ")}`);
+  }
+
+  private async archiveSessionTree(session: PiAgentSession, scope: "all-descendants" | "tracked-subsessions"): Promise<ClientArchiveSessionsResponse> {
+    // Reserve the root before metadata I/O; reserve descendants synchronously
+    // after discovery. Admission checks protect opens and mutation receipts
+    // even after closeActive has removed their runtimes from the active map.
+    this.assertSessionArchiveInactive(session.sessionId);
+    this.archivingSessionIds.add(session.sessionId);
+    const reserved = [session.sessionId];
+    try {
+      const { targets, revision } = await this.sessionArchiveTargets(session, scope);
+      this.assertArchiveSelectionCurrent(revision);
+      this.assertArchiveTargetsIdle(targets);
+      for (const target of targets) {
+        if (target.id !== session.sessionId) this.assertSessionArchiveInactive(target.id);
+      }
+      for (const target of targets) {
+        if (target.id === session.sessionId) continue;
+        this.archivingSessionIds.add(target.id);
+        reserved.push(target.id);
+      }
+      const unarchivedTargets = targets.filter((target) => !target.archived);
+      const archiveInputs = unarchivedTargets.map(archiveInputFromCandidate);
+      await this.runTreeExclusiveOperation(
+        targets.map((target) => {
+          const activeSession = this.active.get(target.id)?.runtime.session;
+          return { sessionId: target.id, ...(activeSession === undefined ? {} : { session: activeSession }) };
+        }),
+        "Wait for or stop active sessions before archiving",
+        async () => {
+          for (const target of targets) await this.closeActive(target.id, { kind: "clear", reason: "archive" });
+          const archived = await this.archiveStoreArchiveMany(archiveInputs).catch((error: unknown) => {
+            throw new Error(`${errorMessage(error)}. Some sessions may already be archived; check the archive before retrying.`, { cause: error });
+          });
+          for (const record of archived) this.workspaceActivity?.removeSession(record.sessionId, record.cwd);
+          await this.forgetUnreadSessions(targets.map((target) => ({ sessionId: target.id, cwd: target.cwd })));
+        },
+      );
+      return {
+        archived: true,
+        sessionIds: archiveInputs.map((input) => input.sessionId),
+        archivedCount: archiveInputs.length,
+        skippedAlreadyArchivedCount: targets.length - unarchivedTargets.length,
+      };
+    } finally {
+      for (const sessionId of reserved) this.archivingSessionIds.delete(sessionId);
+    }
   }
 
   async restore(ref: PiSessionRef): Promise<void> {
     const archived = await this.getArchived(ref);
     if (archived === undefined) throw new Error("Session not found");
+    this.assertSessionArchiveInactive(archived.sessionId);
     const active = this.activeForRef({ id: archived.sessionId, cwd: archived.cwd });
     await this.runTreeExclusiveOperation(
       [{ sessionId: archived.sessionId, ...(active === undefined ? {} : { session: active.runtime.session, runtime: active.runtime }) }],
@@ -3838,6 +4229,8 @@ export class PiSessionService implements SessionRouteService {
       async () => {
         await this.closeActive(archived.sessionId, { kind: "clear", reason: "restore" });
         await this.archiveStore.restore(archived.sessionId);
+        const restored = (await this.sessionManager.list(archived.cwd)).find((entry) => entry.id === archived.sessionId);
+        this.workspaceActivity?.applySessionIntervention(archived.cwd, archived.sessionId, restored?.interventionRequired === true);
         await this.forgetUnreadSessions([archived]);
       },
     );
@@ -3921,14 +4314,26 @@ export class PiSessionService implements SessionRouteService {
     this.assertTreeNavigationInactive(session, "detach the session");
     const sessionFile = session.sessionFile;
     if (sessionFile === undefined || sessionFile === "") throw new Error("Session is not persisted");
-    await clearParentSession(sessionFile);
-    // The header rewrite keeps the inode, and whenever it leaves the file's
-    // size unchanged it is invisible to the gateway's summary memo, which
-    // cannot detect such rewrites from identity + size alone and would keep
-    // listing the old parent link until restart.
-    this.sessionManager.invalidateSessionFile(sessionFile);
-    clearParentSessionHeader(session.sessionManager);
-    this.unregisterSubsession(session.sessionId);
+    // The header rewrite must not overlap archival. Reserve the identity, which
+    // archive operations refuse and which invalidates in-progress tree selection.
+    const { sessionId } = session;
+    this.assertSessionArchiveInactive(sessionId);
+    if (this.isTreeExclusiveSessionIdentityActive(sessionId)) throw new Error("Wait for the current session lifecycle operation to finish before detaching");
+    this.sessionLifecycleRevision += 1;
+    this.treeExclusiveSessionOperationCounts.set(sessionId, (this.treeExclusiveSessionOperationCounts.get(sessionId) ?? 0) + 1);
+    try {
+      await clearParentSession(sessionFile);
+      // The header rewrite keeps the inode, and whenever it leaves the file's
+      // size unchanged it is invisible to the gateway's summary memo, which
+      // cannot detect such rewrites from identity + size alone and would keep
+      // listing the old parent link until restart.
+      this.sessionManager.invalidateSessionFile(sessionFile);
+      clearParentSessionHeader(session.sessionManager);
+      this.unregisterSubsession(sessionId);
+    } finally {
+      decrementMapCount(this.treeExclusiveSessionOperationCounts, sessionId);
+      this.sessionLifecycleRevision += 1;
+    }
     await this.forgetUnreadSessions([{ sessionId: session.sessionId, cwd: session.sessionManager.getCwd() }]);
   }
 
@@ -4051,8 +4456,8 @@ export class PiSessionService implements SessionRouteService {
     const active = this.activeForRef(ref);
     if (active === undefined) return;
     const sessionId = active.runtime.session.sessionId;
+    this.selfArchiveRequests.delete(active.runtime.session);
     this.clearCompactionPromptQueue(sessionId);
-    this.subsessionStoppedParents.add(active.runtime.session);
     clearSessionQueue(active.runtime.session);
     // Settle run-scoped dialogs now, at abort-request time: pi's agent loop
     // waits for a parked `tool_call` dialog handler before it can emit
@@ -4151,6 +4556,7 @@ export class PiSessionService implements SessionRouteService {
       } catch (error: unknown) {
         for (const item of ready) result.failures.push({ sessionId: item.sessionId, error: errorMessage(error) });
       }
+      for (const item of result.successes) this.workspaceActivity?.removeSession(item.sessionId, item.cwd);
       await this.forgetUnreadSessions(result.successes);
     });
     return result;
@@ -4209,9 +4615,10 @@ export class PiSessionService implements SessionRouteService {
     const cwd = session.sessionManager.getCwd();
     const sessionFile = session.sessionFile;
     if (sessionFile === undefined || sessionFile === "") throw new Error("Session is not persisted");
-    const listed = (await this.sessionManager.list(cwd)).find((candidate) => candidate.id === session.sessionId);
-    if (listed !== undefined) return archiveInputFromListEntry(listed);
-    return archiveInputFromActiveSession(session);
+    const [sessions, archived] = await Promise.all([this.sessionManager.list(cwd), this.archiveStore.get(session.sessionId)]);
+    const sameIdListings = sessions.filter((candidate) => candidate.id === session.sessionId);
+    const { listing } = resolveArchiveSource(session.sessionId, sameIdListings, archived, sessionFile);
+    return listing === undefined ? archiveInputFromActiveSession(session) : archiveInputFromListEntry(listing);
   }
 
   private async workspaceArchiveCandidates(cwd: string): Promise<WorkspaceArchiveCandidate[]> {
@@ -4223,11 +4630,22 @@ export class PiSessionService implements SessionRouteService {
       if (record.cwd === cwd) archivedById.set(record.sessionId, record);
     }
 
-    for (const session of sessions) {
-      const archived = archivedById.get(session.id);
-      if (archived === undefined) candidates.set(session.id, archiveCandidateFromListEntry(session));
+    const activeSessions = [...new Set(this.active.values())].map((active) => active.runtime.session)
+      .filter((session) => session.sessionManager.getCwd() === cwd);
+    const runtimeFiles = new Map(activeSessions.map((session) => [session.sessionId, session.sessionFile]));
+    const listingsById = new Map<string, PiSessionListEntry[]>();
+    for (const session of sessions) listingsById.set(session.id, [...listingsById.get(session.id) ?? [], session]);
+
+    // Tree selection follows parent paths across the workspace, so every
+    // listed ID is resolved: a duplicate anywhere stops it rather than
+    // choosing a copy.
+    for (const [sessionId, listings] of listingsById) {
+      const archived = archivedById.get(sessionId);
+      const { listing, cleanupPending } = resolveArchiveSource(sessionId, listings, archived, runtimeFiles.get(sessionId));
+      if (listing === undefined) continue;
+      if (archived === undefined || cleanupPending) candidates.set(sessionId, archiveCandidateFromListEntry(listing));
       else {
-        const candidate = archiveCandidateFromArchivedRecord(archived, session);
+        const candidate = archiveCandidateFromArchivedRecord(archived, listing);
         if (candidate !== undefined) candidates.set(candidate.id, candidate);
       }
     }
@@ -4238,10 +4656,9 @@ export class PiSessionService implements SessionRouteService {
       if (candidate !== undefined) candidates.set(candidate.id, candidate);
     }
 
-    for (const active of new Set(this.active.values())) {
-      const session = active.runtime.session;
-      if (session.sessionManager.getCwd() !== cwd || archivedById.has(session.sessionId)) continue;
+    for (const session of activeSessions) {
       const existing = candidates.get(session.sessionId);
+      if (existing?.archived ?? archivedById.has(session.sessionId)) continue;
       candidates.set(session.sessionId, { ...(existing ?? archiveCandidateFromActiveSession(session, false)), activeSession: session });
     }
 
@@ -4288,7 +4705,14 @@ export class PiSessionService implements SessionRouteService {
     this.events.mediaIndex.forgetSession({ id: sessionId, cwd: active.runtime.session.sessionManager.getCwd() });
     this.activities.delete(sessionId);
     this.streamingTools.clear(sessionId);
-    this.workspaceActivity?.removeSession(sessionId, active.runtime.session.sessionManager.getCwd());
+    const session = active.runtime.session;
+    const cwd = session.sessionManager.getCwd();
+    this.workspaceActivity?.removeSession(sessionId, cwd);
+    // Closing a runtime ends work and dialogs, not persisted execution state.
+    // Successful archive/delete paths remove this cold-session record afterward.
+    if (sessionFileExists(session.sessionFile) && this.interventionRequired(session)) {
+      this.workspaceActivity?.applySessionIntervention(cwd, sessionId, true);
+    }
     this.clearAuthLossWarningsForSession(sessionId);
     this.clearCompactionPromptQueue(sessionId);
     // Disarm subsession notification before teardown so the abort below cannot
@@ -4332,8 +4756,8 @@ export class PiSessionService implements SessionRouteService {
     this.mcpAuthFlows.assertSessionAvailable(ref.id);
   }
 
-  private async getOrOpen(ref: PiSessionRef): Promise<PiAgentSession> {
-    return (await this.getActive(ref)).runtime.session;
+  private async getOrOpen(ref: PiSessionRef, options: { writableOnly?: boolean } = {}): Promise<PiAgentSession> {
+    return (await this.getActive(ref, options)).runtime.session;
   }
 
   /**
@@ -4388,7 +4812,11 @@ export class PiSessionService implements SessionRouteService {
     return match?.path;
   }
 
-  private async getActive(ref: PiSessionRef, options: Pick<CreateSessionRuntimeOptions, "notificationGeneration"> = {}): Promise<ActiveSession<PiSessionRuntime>> {
+  private async getActive(ref: PiSessionRef, options: Pick<CreateSessionRuntimeOptions, "notificationGeneration"> & { writableOnly?: boolean } = {}): Promise<ActiveSession<PiSessionRuntime>> {
+    this.assertSessionArchiveInactive(ref.id);
+    if (options.writableOnly === true && this.isTreeExclusiveSessionIdentityActive(ref.id)) {
+      throw new Error("Cannot open a session while a session lifecycle operation is active");
+    }
     const active = this.activeForRef(ref);
     const pending = this.pendingSessionOpens.get(JSON.stringify([canonicalizeStoredCwd(ref.cwd), active?.runtime.session.sessionId ?? ref.id]));
     if (pending !== undefined) return pending.promise;
@@ -4397,7 +4825,11 @@ export class PiSessionService implements SessionRouteService {
     if (this.messageEdits.has(ref.id)) throw new Error("Stop current session activity before accessing the session");
 
     const archived = await this.getArchived(ref);
+    if (options.writableOnly === true && archived !== undefined) {
+      throw new Error("Archived sessions are read-only. Restore the session to continue.");
+    }
     if (archived?.archivePath !== undefined) {
+      if (this.messageEdits.has(ref.id)) throw new Error("Stop current session activity before accessing the session");
       const { archivePath } = archived;
       return this.openExistingSession(
         archived.sessionId,
@@ -4412,6 +4844,8 @@ export class PiSessionService implements SessionRouteService {
     // workspace. `getActive` routes prompt/shell/runCommand, so coupling it to
     // the listing would let an in-flight listing serialize unrelated sends.
     const match = await this.sessionManager.resolveSessionFile(ref.cwd, ref.id);
+    // A cold lookup can have started before the runtime being edited was hosted.
+    if (this.messageEdits.has(ref.id)) throw new Error("Stop current session activity before accessing the session");
     if (!match) throw new Error("Session not found");
     return this.openExistingSession(match.id, match.cwd, () => this.sessionManager.open(match.path), options);
   }
@@ -4420,8 +4854,14 @@ export class PiSessionService implements SessionRouteService {
     sessionId: string,
     cwd: string,
     openSessionManager: () => PiSessionManager,
-    options: Pick<CreateSessionRuntimeOptions, "notificationGeneration" | "notifications"> = {},
+    options: Pick<CreateSessionRuntimeOptions, "notificationGeneration" | "notifications"> & { writableOnly?: boolean } = {},
   ): Promise<ActiveSession<PiSessionRuntime>> {
+    this.assertSessionArchiveInactive(sessionId);
+    // Messaging cannot initialize a runtime while archival/replacement owns its identity.
+    // Lifecycle owners such as reload still need to open their own replacement runtime.
+    if (options.writableOnly === true && this.isTreeExclusiveSessionIdentityActive(sessionId)) {
+      throw new Error("Cannot open a session while a session lifecycle operation is active");
+    }
     const key = JSON.stringify([canonicalizeStoredCwd(cwd), sessionId]);
     const existing = this.pendingSessionOpens.get(key);
     if (existing !== undefined) return existing.promise;
@@ -4454,6 +4894,10 @@ export class PiSessionService implements SessionRouteService {
 
   private isCurrentActiveSession(session: PiAgentSession): boolean {
     return this.active.get(session.sessionId)?.runtime.session === session;
+  }
+
+  private assertTranscriptRuntimeCurrent(session: PiAgentSession): void {
+    if (!this.isCurrentActiveSession(session)) throw new Error("The session changed. Refresh the conversation and try again.");
   }
 
   /**
@@ -4501,6 +4945,7 @@ export class PiSessionService implements SessionRouteService {
     cwd: string,
     options: CreateSessionRuntimeOptions = {},
   ): Promise<ActiveSession<PiSessionRuntime>> {
+    this.assertSessionArchiveInactive(sessionManager.getSessionId());
     const startup = this.startupProgress(sessionManager, options.startupIntent ?? "open", options.startupToken);
     const key = JSON.stringify([canonicalizeStoredCwd(cwd), sessionManager.getSessionId()]);
     // Early native observation must not admit ordinary operations before
@@ -4513,6 +4958,8 @@ export class PiSessionService implements SessionRouteService {
     pending.promise = pending.promise.finally(() => {
       startup.end();
       if (this.pendingSessionOpens.get(key) === pending) this.pendingSessionOpens.delete(key);
+      const session = this.active.get(pending.sessionId)?.runtime.session;
+      if (session !== undefined) this.scheduleSelfArchive(session);
     });
     this.pendingSessionOpens.set(key, pending);
     return pending.promise;
@@ -4580,6 +5027,7 @@ export class PiSessionService implements SessionRouteService {
         await this.recoverSubsessionTrackingForOpenedSession(runtime.session);
       }
       startupSignal?.throwIfAborted();
+      this.assertSessionArchiveInactive(runtime.session.sessionId);
       startup.report("extensions");
       // session_start hooks use the same native agent as ordinary prompts.
       // Observe them before binding extensions, including startup messages.
@@ -5003,9 +5451,11 @@ export class PiSessionService implements SessionRouteService {
     }
     this.restoreSubsessionReceipts(session);
     this.reconcileRuntimeMessageCount(session);
+    this.interventionStates.set(session, sessionInterventionRequired(session.sessionManager.getEntries?.() ?? session.sessionManager.getBranch()));
+    this.publishedSessionNames.set(session, { sessionId: session.sessionId, name: session.sessionName });
+    this.statistics.initialize(session);
     const identities = new TranscriptIdentity();
     this.transcriptIdentities.set(session, identities);
-    let bound = true;
     const unsubscribe = session.subscribe((event) => {
       const eventType = getString(event, "type");
       // Fallback for SDK boundary hooks that append metadata after a message.
@@ -5013,20 +5463,24 @@ export class PiSessionService implements SessionRouteService {
         this.publishTranscriptIdentities(session, session.sessionManager.getBranch());
       }
       if (eventType === "entry_appended") this.publishTranscriptIdentities(session, [getProperty(event, "entry")]);
+      if (eventType === "session_info_changed") this.publishSessionName(session);
       const message = getProperty(event, "message");
       const inbox = this.subsessionInbox(session.sessionId, session.sessionFile);
       if (eventType === "agent_start") {
         this.restoreSubsessionReceipts(session, false);
-        this.subsessionStoppedParents.delete(session);
-      }
-      if (eventType === "message_end" && getString(message, "role") === "assistant"
-        && (getString(message, "stopReason") === "aborted" || getString(message, "stopReason") === "error")) {
-        this.subsessionStoppedParents.add(session);
       }
       const entry = getProperty(event, "entry");
       // Regular message_end precedes persistence; boundary drafts instead emit
       // entry_appended. Only message entries contribute to the transcript count.
       const role = getString(message, "role");
+      this.observeSelfArchiveRequest(session, eventType, message, event);
+      if (eventType === "message_end") {
+        if (requestsHumanIntervention(message)) this.setInterventionRequired(session, true);
+        // The transcript alone decides, matching the client's open-question
+        // rule: a run woken by a passive notice keeps the request open until
+        // the agent replies, and steering delivered mid-run closes it.
+        else if (continuesConversation(message)) this.setInterventionRequired(session, false);
+      }
       if ((eventType === "message_end" && (role === "user" || role === "assistant" || role === "toolResult" || role === "system"))
         || (eventType === "entry_appended" && getString(entry, "type") === "message")) {
         this.runtimeMessageCounts.set(session, this.runtimeMessageCount(session) + 1);
@@ -5051,7 +5505,9 @@ export class PiSessionService implements SessionRouteService {
         // Public listeners run before the SDK's synchronous append. This also
         // hands off the final message when no subsequent SDK event is emitted.
         if (identities.hasPending) queueMicrotask(() => {
-          if (bound) this.publishTranscriptIdentities(session, [session.sessionManager.getLeafEntry?.()]);
+          if (this.transcriptIdentities.get(session) === identities) {
+            this.publishTranscriptIdentities(session, [session.sessionManager.getLeafEntry?.()]);
+          }
         });
       }
       if ((eventType === "message_start" || eventType === "message_update") && getString(message, "role") === "assistant") {
@@ -5082,18 +5538,109 @@ export class PiSessionService implements SessionRouteService {
       }
       if (eventType === "compaction_end" || eventType === "bash_execution_end") this.scheduleSubsessionDelivery(session);
       if (eventType === "agent_start" || eventType === "agent_end") this.scheduleCompactionQueueDrain(session.sessionId);
-      this.publishStatus(session);
+      // Content progress is delivered above; it does not change operational status.
+      if (eventType !== "message_update" && eventType !== "tool_execution_update" && eventType !== "bash_execution_update") {
+        this.publishStatus(session);
+      }
       this.updateSubsessionTracking(session, eventType === "agent_start", eventType === "agent_settled");
     });
     active.unsubscribe = () => {
-      bound = false;
+      this.clearSubsessionDelivery(session);
       this.sessionEvents.close(session);
       unsubscribe();
       this.publishedAssistantPartials.delete(session);
       this.assistantStreamIds.delete(session);
       this.transcriptIdentities.delete(session);
+      this.selfArchiveRequests.delete(session);
     };
     this.active.set(session.sessionId, active);
+  }
+
+  private observeSelfArchiveRequest(session: PiAgentSession, eventType: string | undefined, message: unknown, event: unknown): void {
+    if (eventType === "message_end" && getString(message, "role") === "toolResult"
+      && getString(message, "toolName") === "archive_self" && getBoolean(message, "isError") === false
+      && getBoolean(getProperty(message, "details"), "archiveSelf") === true) {
+      const toolCallId = getString(message, "toolCallId");
+      if (toolCallId !== undefined) this.selfArchiveRequests.set(session, { sessionId: session.sessionId, toolCallId, persisted: false, settled: false });
+      return;
+    }
+    const request = this.selfArchiveRequests.get(session);
+    if (request === undefined) return;
+    const role = getString(message, "role");
+    if (eventType === "agent_start" || eventType === "session_tree"
+      || (eventType === "message_start" && (role === "user" || role === "assistant" || role === "custom"))
+      || (eventType === "agent_settled" && getBoolean(event, "aborted") === true)) {
+      this.selfArchiveRequests.delete(session);
+      this.notifySelfArchive(session, "Self-archival canceled because the conversation continued or was interrupted.", "warning");
+    } else if (eventType === "turn_end") {
+      request.persisted = true;
+    } else if (eventType === "agent_settled") {
+      if (!request.persisted) {
+        this.selfArchiveRequests.delete(session);
+        this.notifySelfArchive(session, "Self-archival canceled because the tool result was not committed.", "error");
+        return;
+      }
+      // message_end precedes SDK persistence; settlement follows committed tool
+      // results and all automatic continuations. Never act on agent_end alone.
+      request.settled = true;
+      this.scheduleSelfArchive(session);
+    }
+  }
+
+  private scheduleSelfArchive(session: PiAgentSession): void {
+    if (this.selfArchiveStopped) return;
+    if (this.selfArchiveRequests.get(session)?.settled !== true || this.selfArchiveScheduled.has(session)) return;
+    this.selfArchiveScheduled.add(session);
+    // Leave the SDK event stack and let the host prompt receipt release before
+    // closing the runtime. A still-held receipt rechecks in endSessionEntryMutation.
+    setTimeout(() => {
+      this.selfArchiveScheduled.delete(session);
+      const request = this.selfArchiveRequests.get(session);
+      if (this.selfArchiveStopped || request?.settled !== true) return;
+      if (!this.isCurrentActiveSession(session) || request.sessionId !== session.sessionId) {
+        this.selfArchiveRequests.delete(session);
+        return;
+      }
+      if (this.isSessionEntryMutationActive(session) || this.pendingSessionOpenPromises(session.sessionId).length > 0) return;
+      this.selfArchiveRequests.delete(session);
+      if (this.hasActiveWork(session)) {
+        this.notifySelfArchive(session, "Self-archival canceled because this session has active or queued work.", "warning");
+        return;
+      }
+      const operation = this.archiveSessionTree(session, "tracked-subsessions").then(async () => {
+        try {
+          await this.onSessionArchived?.(session.sessionManager.getCwd());
+        } catch (error: unknown) {
+          this.logger.info({ sessionId: request.sessionId, error: errorMessage(error) }, "could not refresh session lists after self-archival");
+          this.notifySelfArchive(session, "Session archived, but the session list could not refresh. Reload the browser.", "warning");
+        }
+      }).catch((error: unknown) => {
+        const message = `Self-archival did not finish: ${errorMessage(error)}`;
+        this.logger.info({ sessionId: request.sessionId, toolCallId: request.toolCallId, error: errorMessage(error) }, "self-archival failed");
+        this.events.publish(request.sessionId, { type: "session.error", message });
+        this.notifySelfArchive(session, message, "error");
+      }).finally(() => {
+        this.selfArchiveOperations.delete(operation);
+      });
+      this.selfArchiveOperations.add(operation);
+    }, 0);
+  }
+
+  private notifySelfArchive(session: PiAgentSession, message: string, severity: "warning" | "error"): void {
+    const cwd = session.sessionManager.getCwd();
+    let generation = this.notificationStore.currentGeneration(session.sessionId, cwd);
+    // Archive closes the runtime before persistence; its extension generation
+    // may already be gone. Keep failures visible even without an open browser.
+    if (generation === undefined) {
+      const registration = this.notificationStore.registerSession(session.sessionId, cwd);
+      generation = registration.generation;
+      this.publishNotificationMutations(registration.mutations);
+    }
+    this.publishNotificationMutations(this.notificationStore.addNotification(generation, message, severity).mutations);
+  }
+
+  private assertSessionArchiveInactive(sessionId: string): void {
+    if (this.archivingSessionIds.has(sessionId)) throw new Error("Session archival is in progress. Wait for it to finish before continuing.");
   }
 
   private publishCompactionOutcome(session: PiAgentSession, event: unknown): void {
@@ -5189,56 +5736,7 @@ export class PiSessionService implements SessionRouteService {
     this.compactionDrainTimers.clear();
   }
 
-  private maybeGenerateSessionName(session: PiAgentSession, firstMessage: string): void {
-    if (session.sessionName !== undefined || session.messages.length !== 0 || session.isStreaming || session.isCompacting) return;
-
-    void this.generateSessionName(session, firstMessage).then((name) => {
-      if (name === undefined) this.logger.info({ sessionId: session.sessionId }, "Session naming returned no title; using the first-message fallback");
-      this.applyGeneratedSessionName(session, name ?? fallbackSessionName(firstMessage));
-    }).catch((err: unknown) => {
-      this.logger.info({ sessionId: session.sessionId, err }, "Session naming failed; using the first-message fallback");
-      this.applyGeneratedSessionName(session, fallbackSessionName(firstMessage));
-    });
-  }
-
-  private async generateSessionName(session: PiAgentSession, firstMessage: string): Promise<string | undefined> {
-    // Capture one config snapshot per request; later edits must not reroute an
-    // in-progress naming call or rename sessions that already have a title.
-    const naming = this.config === undefined ? {} : (await this.config.read()).effectiveConfig.sessionNaming ?? {};
-    let model = session.model;
-    if (naming.model !== undefined) {
-      const parsed = parseModelSpec(naming.model);
-      model = parsed === undefined ? undefined : session.modelRuntime.getModel(parsed.provider, parsed.modelId);
-      if (model === undefined) throw new Error(`Session naming model is unavailable: ${naming.model}`);
-    }
-    if (model === undefined) return undefined;
-    return generateShortSessionName(session.agent.streamFunction, model, firstMessage, naming);
-  }
-
-  private applyGeneratedSessionName(session: PiAgentSession, name: string | undefined): void {
-    if (name === undefined || session.sessionName !== undefined) return;
-    if (this.treeNavigations.has(session) || this.messageEdits.has(session.sessionId)) {
-      this.deferredGeneratedSessionNames.set(session, name);
-      return;
-    }
-    session.setSessionName(name);
-    this.publishSessionName(session);
-  }
-
   private flushDeferredTreeNavigationWork(session: PiAgentSession): void {
-    const generatedName = this.deferredGeneratedSessionNames.get(session);
-    this.deferredGeneratedSessionNames.delete(session);
-    if (generatedName !== undefined) {
-      try {
-        this.applyGeneratedSessionName(session, generatedName);
-      } catch (error: unknown) {
-        this.logger.info(
-          { sessionId: session.sessionId, error: error instanceof Error ? error.message : String(error) },
-          "failed to apply deferred session name",
-        );
-      }
-    }
-
     this.restoreSubsessionReceipts(session);
     this.scheduleSubsessionDelivery(session);
   }
@@ -5283,6 +5781,9 @@ export class PiSessionService implements SessionRouteService {
   }
 
   private publishSessionName(session: PiAgentSession): void {
+    const previous = this.publishedSessionNames.get(session);
+    if (previous?.sessionId === session.sessionId && previous.name === session.sessionName) return;
+    this.publishedSessionNames.set(session, { sessionId: session.sessionId, name: session.sessionName });
     const event = session.sessionName === undefined
       ? { type: "session.name", sessionId: session.sessionId } as const
       : { type: "session.name", sessionId: session.sessionId, name: session.sessionName } as const;
@@ -5297,15 +5798,27 @@ export class PiSessionService implements SessionRouteService {
       // the session still reports active work transiently, so the event-driven
       // latch may not fire. The heartbeat re-checks once the session settles.
       this.updateSubsessionTracking(session);
+      // Idle sessions also need the final committed usage after message_end.
+      // Operational publications only read this snapshot; they never refresh it.
+      const statisticsChanged = this.refreshStatistics(session);
       void this.refreshActivityMarker(session);
       const activity = this.activities.get(session.sessionId);
       if (!this.hasActiveWork(session)) {
-        if (activity?.phase === "active") this.publishStatus(session);
+        if (statisticsChanged || activity?.phase === "active") this.publishStatus(session);
         continue;
       }
       this.publishStatus(session);
       if (activity?.phase === "active") this.publishActivity(session, activity.runtimePresentation, "active", activity.detail);
       else this.publishActivity(session, this.activityPresentationFromStatus(session), "active");
+    }
+  }
+
+  private refreshStatistics(session: PiAgentSession): boolean {
+    try {
+      return this.statistics.refresh(session);
+    } catch (error: unknown) {
+      this.logger.info({ sessionId: session.sessionId, error: errorMessage(error) }, "could not refresh session statistics; keeping the previous snapshot");
+      return false;
     }
   }
 
@@ -5338,6 +5851,7 @@ export class PiSessionService implements SessionRouteService {
     const runtimes = new Set<PiSessionRuntime>();
     const sessions = new Set<PiAgentSession>();
     for (const target of targets) {
+      if (this.isTreeExclusiveSessionIdentityActive(target.sessionId)) throw new Error(activeError);
       const runtime = target.runtime ?? (target.session === undefined ? undefined : this.activeRuntimeForSession(target.session));
       const session = target.session ?? runtime?.session;
       if (session !== undefined && this.hasActiveWork(session)) throw new Error(activeError);
@@ -5346,6 +5860,7 @@ export class PiSessionService implements SessionRouteService {
       if (session !== undefined) sessions.add(session);
     }
 
+    this.sessionLifecycleRevision += 1;
     for (const sessionId of sessionIds) {
       this.treeExclusiveSessionOperationCounts.set(sessionId, (this.treeExclusiveSessionOperationCounts.get(sessionId) ?? 0) + 1);
     }
@@ -5357,6 +5872,7 @@ export class PiSessionService implements SessionRouteService {
     try {
       return await operation();
     } finally {
+      this.sessionLifecycleRevision += 1;
       for (const runtime of runtimes) decrementWeakCount(this.treeExclusiveRuntimeOperationCounts, runtime);
       for (const sessionId of sessionIds) decrementMapCount(this.treeExclusiveSessionOperationCounts, sessionId);
       for (const session of sessions) {
@@ -5424,6 +5940,10 @@ export class PiSessionService implements SessionRouteService {
   }
 
   private beginSessionEntryMutation(session: PiAgentSession, action: string): void {
+    this.assertSessionArchiveInactive(session.sessionId);
+    if (this.selfArchiveRequests.delete(session)) {
+      this.notifySelfArchive(session, "Self-archival canceled because new session work was submitted.", "warning");
+    }
     this.mcpAuthFlows.assertSessionAvailable(session.sessionId);
     this.assertTreeNavigationInactive(session, action);
     this.sessionEntryMutationCounts.set(session, (this.sessionEntryMutationCounts.get(session) ?? 0) + 1);
@@ -5436,6 +5956,7 @@ export class PiSessionService implements SessionRouteService {
     else this.sessionEntryMutationCounts.set(session, remaining);
     this.observeUnreadActivityState(session);
     if (remaining <= 0 && !this.subsessionDeliveringParents.has(session)) this.scheduleSubsessionDelivery(session);
+    if (remaining <= 0) this.scheduleSelfArchive(session);
   }
 
   private isSessionEntryMutationActive(session: PiAgentSession, ignoredReceipts = 0): boolean {
@@ -5449,6 +5970,7 @@ export class PiSessionService implements SessionRouteService {
     if (eventType === "agent_end") {
       this.publishActivity(session, { kind: "idle" }, "idle");
       setTimeout(() => {
+        if (!this.isCurrentActiveSession(session)) return;
         this.publishActivity(session, { kind: "idle" }, "idle");
         this.publishStatus(session);
       }, 250);
@@ -5458,7 +5980,11 @@ export class PiSessionService implements SessionRouteService {
     if (eventType === "message_start") { this.publishActivity(session, { kind: "messageStarted" }, "active"); return; }
     if (eventType === "message_end") { this.publishActivity(session, { kind: "messageComplete" }, "idle"); return; }
     if (eventType === "message_update") { this.publishActivity(session, { kind: "receivingResponse" }, "active"); return; }
-    if (eventType === "tool_execution_start") { this.publishActivity(session, { kind: "runningTool" }, "active", getString(event, "toolName")); return; }
+    // Streamed output belongs to the running tool, not the generic event fallback.
+    if (eventType === "tool_execution_start" || eventType === "tool_execution_update") {
+      this.publishActivity(session, { kind: "runningTool" }, "active", getString(event, "toolName"));
+      return;
+    }
     if (eventType === "tool_execution_end") {
       const isError = getBoolean(event, "isError") === true;
       this.publishActivity(session, isError ? { kind: "toolFailed" } : { kind: "toolComplete" }, isError ? "error" : "idle", getString(event, "toolName"));
@@ -5466,6 +5992,9 @@ export class PiSessionService implements SessionRouteService {
     }
     if (eventType === "bash_execution_start") { this.publishActivity(session, { kind: "runningBash" }, "active"); return; }
     if (eventType === "bash_execution_end") { this.publishActivity(session, { kind: "bashComplete" }, "idle"); return; }
+    // Persisted entries are transcript data, not a change of what the agent is
+    // doing: extensions write them mid-turn while a tool is still running.
+    if (eventType === "entry_appended") return;
     if (this.hasActiveWork(session)) this.publishActivity(session, { kind: "event", value: eventType }, "active");
   }
 
@@ -5543,6 +6072,29 @@ export class PiSessionService implements SessionRouteService {
     }
   }
 
+  private interventionRequired(session: PiAgentSession): boolean {
+    return this.interventionStates.get(session)
+      ?? sessionInterventionRequired(session.sessionManager.getEntries?.() ?? session.sessionManager.getBranch());
+  }
+
+  private statusInterventionRequired(session: PiAgentSession): boolean {
+    return this.interventionRequired(session) || this.pendingExtensionDialogStore.pendingDialogs(session.sessionId).length > 0;
+  }
+
+  private setInterventionRequired(session: PiAgentSession, required: boolean): void {
+    const previous = this.interventionRequired(session);
+    if (previous === required) return;
+    if (session.sessionManager.appendCustomEntry === undefined) throw new Error("Session manager cannot persist intervention state");
+    // Update before append: the SDK emits entry_appended synchronously.
+    this.interventionStates.set(session, required);
+    try {
+      session.sessionManager.appendCustomEntry(SESSION_INTERVENTION_CUSTOM_TYPE, { version: 1, required });
+    } catch (error: unknown) {
+      this.interventionStates.set(session, previous);
+      throw error;
+    }
+  }
+
   private publishStatus(session: PiAgentSession): void {
     void this.refreshActivityMarker(session);
     const status = this.statusFromSession(session);
@@ -5586,9 +6138,9 @@ export class PiSessionService implements SessionRouteService {
 
   // session.messages is the compacted model context, not the browser transcript.
   private statusFromSession(session: PiAgentSession, messageCount = this.runtimeMessageCount(session)): ClientSessionStatus {
-    const stats = session.getSessionStats();
+    const stats = this.statistics.read(session);
     const model = session.model === undefined ? undefined : modelToClientModel(session.model);
-    const contextUsage = session.getContextUsage();
+    const contextUsage = stats.contextUsage;
     const warnings = this.warningsForSession(session);
     const pendingDialogs = this.pendingExtensionDialogStore.pendingDialogs(session.sessionId);
     const suggestedInput = this.suggestedInputs.get(session.sessionId);
@@ -5598,6 +6150,7 @@ export class PiSessionService implements SessionRouteService {
       sessionId: session.sessionId,
       persisted: sessionFileExists(session.sessionFile),
       recentlyActiveElsewhere: this.activityMarker.isActiveElsewhere(session.sessionFile),
+      interventionRequired: this.interventionRequired(session) || pendingDialogs.length > 0,
       ...(model === undefined ? {} : { model }),
       thinkingLevel: session.thinkingLevel,
       isStreaming: session.isStreaming,
@@ -5682,14 +6235,6 @@ function findArchivedRecordForBulkRef(records: readonly ArchivedSessionRecord[],
   return records.find((record) => record.cwd === ref.cwd && record.sessionId === ref.id);
 }
 
-function findListedSessionForBulkRef(context: BulkSessionRefContext, ref: SessionBulkMutationRef): PiSessionListEntry | undefined {
-  return findSessionByExactId(context.sessionsByCwd.get(ref.cwd) ?? [], ref.id);
-}
-
-function findSessionByExactId(sessions: readonly PiSessionListEntry[], sessionId: string): PiSessionListEntry | undefined {
-  return sessions.find((session) => session.id === sessionId);
-}
-
 function uniqueStrings(values: readonly string[]): string[] {
   return [...new Set(values)];
 }
@@ -5770,6 +6315,7 @@ function clientSessionFromListEntry(session: PiSessionListEntry): ClientSession 
     modified: session.modified.toISOString(),
     messageCount: session.messageCount,
     firstMessage: clientSessionFirstMessagePreview(session.firstMessage),
+    ...(session.interventionRequired === true ? { interventionRequired: true } : {}),
     ...(session.parentSessionPath === undefined ? {} : { parentSessionPath: session.parentSessionPath }),
   };
 }
@@ -5828,6 +6374,7 @@ function archiveCandidateFromArchivedRecord(record: ArchivedSessionRecord, fallb
     path,
     cwd: record.cwd,
     archived: true,
+    ...(record.archivePath === undefined ? {} : { archivePath: record.archivePath }),
     ...(fallback === undefined ? {} : { listEntry: fallback }),
     ...(parentSessionPath === undefined ? {} : { parentSessionPath }),
   };
@@ -5847,6 +6394,43 @@ function archiveCandidateFromActiveSession(session: PiAgentSession, archived: bo
   };
 }
 
+interface ArchiveSource {
+  /** The listed transcript to archive: the original, otherwise the archive copy. */
+  listing: PiSessionListEntry | undefined;
+  /** Indexed, but the original is still listed; the store finishes cleanup or reports a conflict. */
+  cleanupPending: boolean;
+}
+
+/**
+ * Select the transcript that archival of one session ID acts on. Session IDs
+ * must be unique: refuse and name the files rather than choose a copy. The
+ * indexed archive copy is not a duplicate, a recorded original must be the
+ * remaining file, and an open runtime must use that file or the archive copy.
+ * Records without an original path are only checked for uniqueness.
+ */
+function resolveArchiveSource(
+  sessionId: string,
+  listings: readonly PiSessionListEntry[],
+  record: ArchivedSessionRecord | undefined,
+  runtimeFile: string | undefined,
+): ArchiveSource {
+  const archivePath = record?.archivePath;
+  const isArchiveCopy = (path: string): boolean => archivePath !== undefined && sessionPathsEqual(path, archivePath);
+  const originals = listings.filter((listing) => !isArchiveCopy(listing.path));
+  const runtime = nonEmptyString(runtimeFile);
+  const paths: string[] = [];
+  for (const path of [record?.originalPath, ...originals.map((listing) => listing.path), runtime !== undefined && !isArchiveCopy(runtime) ? runtime : undefined]) {
+    if (path !== undefined && !paths.some((known) => sessionPathsEqual(known, path))) paths.push(path);
+  }
+  if (paths.length > 1) {
+    throw new Error(`Cannot archive: more than one transcript has session ID ${sessionId} (${paths.join(", ")}). Session IDs must be unique, so nothing was archived. Move the extra copy out of the sessions folder, then retry.`);
+  }
+  return {
+    listing: originals[0] ?? listings[0],
+    cleanupPending: record?.originalPath !== undefined && archivePath !== undefined && !isArchiveCopy(record.originalPath) && originals.length > 0,
+  };
+}
+
 function archiveInputFromCandidate(candidate: WorkspaceArchiveCandidate): ArchiveSessionInput {
   if (candidate.listEntry !== undefined) return archiveInputFromListEntry(candidate.listEntry);
   if (candidate.activeSession !== undefined) return archiveInputFromActiveSession(candidate.activeSession);
@@ -5855,10 +6439,6 @@ function archiveInputFromCandidate(candidate: WorkspaceArchiveCandidate): Archiv
 
 function sessionHasActiveWork(session: PiAgentSession, extraQueuedMessageCount = 0): boolean {
   return session.isStreaming || session.isCompacting || session.isBashRunning || session.pendingMessageCount + extraQueuedMessageCount > 0;
-}
-
-function sessionDisplayName(session: PiAgentSession): string {
-  return session.sessionName ?? session.sessionId;
 }
 
 function clientSessionFromArchivedRecord(record: ArchivedSessionRecord, fallback: PiSessionListEntry | undefined): ClientSession | undefined {
@@ -6174,7 +6754,7 @@ async function navigateTreeRetainingCustomMessage(
   navigate: () => ReturnType<NonNullable<PiAgentSession["navigateTree"]>>,
 ): ReturnType<NonNullable<PiAgentSession["navigateTree"]>> {
   if (parentId !== null && typeof parentId !== "string") throw new Error("This checkpoint has no valid history parent");
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- Restore exact identities; calls below explicitly bind the manager.
+  // oxlint-disable-next-line typescript/unbound-method -- Restore exact identities; calls below explicitly bind the manager.
   const { branch, resetLeaf } = manager;
   let pending = true;
   const restore = () => {
@@ -6336,7 +6916,9 @@ function toClientEvent(event: unknown, thinkingLevel?: string, streamId?: string
   if (eventType === "agent_end") return { type: "agent.end" };
   if (eventType === "message_end") {
     const message = getProperty(event, "message");
-    if (message === undefined) return { type: "message.end" };
+    if (message === undefined || (getString(message, "role") === "custom" && getBoolean(message, "display") !== true)) {
+      return { type: "message.end" };
+    }
     return { type: "message.end", message: annotateAssistantStreamId(annotateAssistantThinkingLevel(message, thinkingLevel), streamId) };
   }
   return { type: "pi.event", eventType: eventType ?? "unknown" };
