@@ -97,14 +97,18 @@ class SettingsAwarePiSessionManagerGateway implements PiSessionManagerGateway {
   constructor(private readonly resolver: SessionDirResolver) {}
 
   async list(cwd: string): Promise<PiSessionListEntry[]> {
-    return (await this.listSearchCandidates(cwd)).map((session) => ({ ...session, allMessagesText: "" }));
+    const { sessionDir } = this.resolver.resolve(cwd);
+    const sessions = (await this.summaryScanner.scanSessionSummariesInDir(sessionDir)).map((session) => ({
+      ...session,
+      cwd: canonicalizeStoredCwd(session.cwd),
+    }));
+    return filterSessionsForCwd(sessions, cwd);
   }
 
   async listSearchCandidates(cwd: string, signal?: AbortSignal) {
-    const resolution = this.resolver.resolve(cwd);
-    // Search and listing project the same scanner-backed memo. Search gets a
-    // lightweight shape rather than maintaining a parallel file enumerator.
-    const sessions = (await this.summaryScanner.scanSearchCandidatesInDir(resolution.sessionDir, signal)).map((session) => ({
+    const { sessionDir } = this.resolver.resolve(cwd);
+    // Search uses a narrower projection of the same scanner memo.
+    const sessions = (await this.summaryScanner.scanSearchCandidatesInDir(sessionDir, signal)).map((session) => ({
       ...session,
       cwd: canonicalizeStoredCwd(session.cwd),
     }));
