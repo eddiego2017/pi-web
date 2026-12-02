@@ -419,9 +419,8 @@ async function createSessionDaemonRuntime() {
       catalogRefreshStatus: catalogRefresher,
       listSearchWorkspaceCwds: async (signal) => {
         const resolutions = await mapWithConcurrency(await projects.list(), 4, async (project) => {
-          signal?.throwIfAborted();
-          const resolution = await workspaceProviders.resolve(project);
-          signal?.throwIfAborted();
+          // Search needs live authority, not a catalog refresh owned by the daemon.
+          const resolution = await workspaceProviders.checkCurrent(project, signal);
           if (resolution.status === "degraded") throw new Error(`Workspace discovery failed for ${project.name}`);
           return resolution;
         }, signal);

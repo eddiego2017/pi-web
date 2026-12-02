@@ -392,6 +392,25 @@ describe("applyTranscriptEvent", () => {
     }
   });
 
+  it.each([true, false])("keeps a question open through a passive notice but closes on a coalesced result (display=%s)", (display) => {
+    const call = { role: "assistant", content: [{ type: "toolCall", id: "other", name: "bash", arguments: {} }] };
+    const question = { role: "toolResult", toolName: "ask_user", content: [], details: { ask: askUserRequest }, isError: false };
+    const notice = { role: "custom", customType: "extension.notice", content: "Build finished", display };
+    const result = { role: "toolResult", toolName: "bash", toolCallId: "other", content: [], isError: false, entryId: "later-result" };
+    const history = [call, question, notice];
+    const tail = { historyReady: true, writable: true, messageEnd: 4, messageTotal: 4 };
+    const before = normalizeMessages(history);
+    const beforeLive = applyTranscriptEvent(normalizeMessages([call, question]), { type: "message.append", message: notice }) ?? before;
+    expect(openTranscriptQuestion(before, tail)).toEqual(askUserRequest);
+    expect(openTranscriptQuestion(beforeLive, tail)).toEqual(askUserRequest);
+    const replay = normalizeMessages([...history, result]);
+    const live = applyTranscriptEvent(beforeLive, { type: "message.end", message: result }) ?? beforeLive;
+    expect(openTranscriptQuestion(replay, tail)).toBeUndefined();
+    expect(openTranscriptQuestion(live, tail)).toBeUndefined();
+    expect(replay.at(-1)?.entryId).toBe("later-result");
+    expect(live.at(-1)?.entryId).toBe("later-result");
+  });
+
   it("does not fragment later technical groups merely because history contains a question", () => {
     const question = { role: "toolResult", toolName: "ask_user", content: [], details: { ask: askUserRequest }, isError: false };
     const continuation = { role: "user", content: "Continue" };

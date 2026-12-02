@@ -1,10 +1,11 @@
 import type { AppState } from "./appState";
 import { tabsApi, type AppTabDto, type AppTabsReplaceRequest, type AppTabsReplaceResponse, type AppTabsSnapshot, type SessionActivity, type SessionInfo, type SessionStatus } from "./api";
 import { machineNavigationSnapshotFromState, type MachineNavigationSnapshot } from "./controllers/machineNavigationMemory";
+import { PersistentValueMap, parseStoredString } from "./controllers/sessionStorageMemory";
 import { LOCAL_MACHINE_ID } from "./machineKeys";
 import { isSessionActive } from "../../shared/activity";
 import { normalizeContributionQueryRecord, type ContributionQueryRecord } from "./namespacedQueryArgs";
-import { parseMainView } from "./route";
+import { parseMainView, type ParsedAppRoute } from "./route";
 
 export interface AppTab extends Omit<AppTabDto, "navigation"> {
   navigation: MachineNavigationSnapshot;
@@ -32,7 +33,10 @@ export interface AppTabStoreOptions {
   createId?: (() => string) | undefined;
   onRemoteChange?: ((state: AppTabsState) => void) | undefined;
   onBackgroundError?: ((error: unknown) => void) | undefined;
+  activeTabMemory?: Pick<PersistentValueMap<string>, "get" | "set"> | undefined;
 }
+
+const activeTabMemoryKey = "active";
 
 type TabMutation = (tabs: readonly AppTab[]) => AppTab[];
 
@@ -48,9 +52,10 @@ export class AppTabStore {
   private readonly createId: () => string;
   private readonly onRemoteChange: (state: AppTabsState) => void;
   private readonly onBackgroundError: (error: unknown) => void;
+  private readonly activeTabMemory: Pick<PersistentValueMap<string>, "get" | "set">;
   private serverTabs: AppTab[] = [];
   private tabs: AppTab[] = [];
-  private activeTabId = "";
+  private activeTabId: string | undefined;
   private epoch = "";
   private readonly retiredEpochs = new Set<string>();
   private revision = 0;
@@ -67,10 +72,20 @@ export class AppTabStore {
     this.createId = options.createId ?? createAppTabId;
     this.onRemoteChange = options.onRemoteChange ?? (() => undefined);
     this.onBackgroundError = options.onBackgroundError ?? (() => undefined);
+    this.activeTabMemory = options.activeTabMemory ?? new PersistentValueMap("pi-web:active-app-tab:v1", parseStoredString);
+  }
+
+  rememberedActiveTabId(): string | undefined {
+    return this.activeTabMemory.get(activeTabMemoryKey);
+  }
+
+  private setActiveTabId(id: string): void {
+    this.activeTabId = id;
+    if (id !== "" && id !== this.rememberedActiveTabId()) this.activeTabMemory.set(activeTabMemoryKey, id);
   }
 
   state(): AppTabsState {
-    return cloneAppTabsState(this.tabs, this.activeTabId);
+    return cloneAppTabsState(this.tabs, this.activeTabId ?? "");
   }
 
   async refresh(): Promise<AppTabsState> {
@@ -87,21 +102,23 @@ export class AppTabStore {
     return this.state();
   }
 
-  create(location: AppTabLocation): AppTabsState {
+  create(location: AppTabLocation, options?: { activate?: boolean }): AppTabsState {
     const tab = { ...cloneAppTabLocation(location), id: this.uniqueId() };
-    this.activeTabId = tab.id;
+    if (options?.activate !== false) this.setActiveTabId(tab.id);
     return this.mutate((tabs) => [...tabs, cloneAppTab(tab)]);
   }
 
   replaceActive(location: AppTabLocation): AppTabsState {
-    const id = this.activeTabId;
-    if (!this.tabs.some((tab) => tab.id === id)) return this.create(location);
-    const replacement = { ...cloneAppTabLocation(location), id };
-    return this.mutate((tabs) => tabs.map((tab) => tab.id === id ? cloneAppTab(replacement) : cloneAppTab(tab)));
+    const previous = this.tabs.find((tab) => tab.id === this.activeTabId);
+    if (previous === undefined) return this.create(location);
+    const replacement = { ...cloneAppTabLocation(location), id: previous.id };
+    // A stale capture must not undo a remote retarget when it is replayed on CAS conflict.
+    return this.mutate((tabs) => tabs.map((tab) => tab.id === previous.id && sameAppTabDestination(tab, previous)
+      ? cloneAppTab(replacement) : cloneAppTab(tab)));
   }
 
   activate(tabId: string): AppTabsState {
-    if (this.tabs.some((tab) => tab.id === tabId)) this.activeTabId = tabId;
+    if (tabId === "" || this.tabs.some((tab) => tab.id === tabId)) this.setActiveTabId(tabId);
     return this.state();
   }
 
@@ -111,7 +128,7 @@ export class AppTabStore {
     const wasActive = tabId === this.activeTabId;
     const remaining = this.tabs.filter((tab) => tab.id !== tabId);
     const nextTab = wasActive ? remaining[closedIndex] ?? remaining[closedIndex - 1] : undefined;
-    if (wasActive) this.activeTabId = nextTab?.id ?? "";
+    if (wasActive) this.setActiveTabId(nextTab?.id ?? "");
     const state = this.mutate((tabs) => tabs.filter((tab) => tab.id !== tabId).map(cloneAppTab));
     return { ...state, ...(nextTab === undefined ? {} : { nextTab: cloneAppTab(nextTab) }) };
   }
@@ -162,7 +179,7 @@ export class AppTabStore {
 
   replaceAll(location: AppTabLocation): AppTabsState {
     const tab = { ...cloneAppTabLocation(location), id: this.uniqueId() };
-    this.activeTabId = tab.id;
+    this.setActiveTabId(tab.id);
     return this.mutate(() => [cloneAppTab(tab)]);
   }
 
@@ -210,7 +227,13 @@ export class AppTabStore {
     this.revision = snapshot.revision;
     this.serverTabs = snapshot.tabs.map(parseServerTab).filter((tab): tab is AppTab => tab !== undefined);
     this.tabs = this.pending.reduce((tabs, mutation) => mutation(tabs), this.serverTabs.map(cloneAppTab));
-    if (!this.tabs.some((tab) => tab.id === this.activeTabId)) this.activeTabId = this.tabs[0]?.id ?? "";
+    if (this.activeTabId === undefined) {
+      const rememberedId = this.rememberedActiveTabId();
+      // Let the app decide whether the URL selects this tab before persisting a fallback.
+      this.activeTabId = this.tabs.find((tab) => tab.id === rememberedId)?.id ?? this.tabs[0]?.id ?? "";
+    } else if (this.activeTabId !== "" && !this.tabs.some((tab) => tab.id === this.activeTabId)) {
+      this.setActiveTabId("");
+    }
     this.loaded = true;
   }
 
@@ -314,11 +337,30 @@ export function navigationForAppTab(tab: AppTab): MachineNavigationSnapshot {
   return { ...cloneNavigation(tab.navigation), sessionSpecified: true, view: "chat" };
 }
 
+export function sameAppTabDestination(left: AppTabDestination, right: AppTabDestination): boolean {
+  return (left.machineId ?? LOCAL_MACHINE_ID) === (right.machineId ?? LOCAL_MACHINE_ID)
+    && left.projectId === right.projectId
+    && left.workspaceId === right.workspaceId
+    && left.sessionId === right.sessionId;
+}
+
+type AppTabDestination = Partial<Pick<ParsedAppRoute, "machineId" | "projectId" | "workspaceId" | "sessionId">>;
+
+export function appTabForRoute(state: AppTabsState, route: AppTabDestination & Pick<ParsedAppRoute, "sessionSpecified">): AppTab | undefined {
+  // Omitted session means "choose a default", not an explicit blank tab.
+  if (route.sessionId === undefined && route.sessionSpecified !== true) return undefined;
+  const active = state.tabs.find((tab) => tab.id === state.activeTabId);
+  if (active !== undefined && sameAppTabDestination(active, route)) return active;
+  return state.tabs.find((tab) => sameAppTabDestination(tab, route));
+}
+
 export function appTabLocationMatchesState(tab: AppTab, state: AppState): boolean {
-  return tab.machineId === (state.selectedMachine?.id ?? LOCAL_MACHINE_ID)
-    && tab.projectId === state.selectedProject?.id
-    && tab.workspaceId === state.selectedWorkspace?.id
-    && tab.sessionId === state.selectedSession?.id;
+  return sameAppTabDestination(tab, {
+    machineId: state.selectedMachine?.id,
+    projectId: state.selectedProject?.id,
+    workspaceId: state.selectedWorkspace?.id,
+    sessionId: state.selectedSession?.id,
+  });
 }
 
 function parseServerTab(tab: AppTabDto): AppTab | undefined {

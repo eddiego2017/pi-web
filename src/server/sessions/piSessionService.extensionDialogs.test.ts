@@ -630,9 +630,7 @@ describe("PiSessionService session_start dialog startup reachability", () => {
     const closedEvents = dialogEvents(events).filter(({ event }) => event.type === "dialog.closed");
     expect(closedEvents).toHaveLength(1);
     expect(closedEvents[0]?.event).toMatchObject({ dialogId: "dialog-1", reason: "session-ended" });
-    // The released open completed inside dispose's awaited window; the late
-    // messages read neither hangs nor rejects the test run.
-    await Promise.allSettled([opening]);
+    await expect(opening).resolves.toMatchObject({ messages: [] });
   });
 
   it("closing a session whose open is parked on a session_start dialog settles the dialog first", async () => {
@@ -646,7 +644,7 @@ describe("PiSessionService session_start dialog startup reachability", () => {
     const closedEvents = dialogEvents(events).filter(({ event }) => event.type === "dialog.closed");
     expect(closedEvents).toHaveLength(1);
     expect(closedEvents[0]?.event).toMatchObject({ dialogId: "dialog-1", reason: "session-ended" });
-    await Promise.allSettled([opening]);
+    await expect(opening).resolves.toMatchObject({ messages: [] });
     await service.dispose();
   });
 });

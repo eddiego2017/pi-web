@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 import { afterEach, expect, it } from "vitest";
 import { marked } from "marked";
-import { toSafeMarkdownHtml } from "./markdown";
+import { parseChatMarkdown, toSafeMarkdownHtml } from "./markdown";
+import { createMarkdownEngine } from "./markdownEngine";
 import { PLAIN_CODE_BLOCK_POLICY } from "./codeBlockPolicy";
 
 const workspace = { machineId: "remote /1", projectId: "p", workspaceId: "w", root: "/srv/work" };
@@ -33,6 +34,28 @@ it("preserves math presentation through sanitization without making Markdown or 
   expect([...element.querySelectorAll("a")].map((anchor) => anchor.getAttribute("href"))).toEqual([null, "https://example.test"]);
   expect(element.querySelector<HTMLAnchorElement>("a[href]")?.rel).toBe("noreferrer noopener");
   expect([...element.querySelectorAll("*")].some((node) => [...node.attributes].some((attribute) => attribute.name.startsWith("on")))).toBe(false);
+});
+
+it("preserves solid and dashed KaTeX array borders without granting the style to extension HTML", () => {
+  const engine = createMarkdownEngine([{
+    id: "pi-web:block-math", // A plugin ID (or KaTeX-like markup) cannot opt into the host policy.
+    level: "inline",
+    start: (source) => {
+      const index = source.indexOf("@@");
+      return index < 0 ? undefined : index;
+    },
+    tokenize: (source) => source.startsWith("@@") ? { raw: "@@", text: "spoof" } : undefined,
+    render: () => '<span class="katex"><span class="mtable"><span class="vertical-separator" style="border-right-width:0.04em;border-right-style:solid"></span></span></span>',
+  }]);
+  const source = ["$$", String.raw`\begin{array}{|c:c|} a & b \\ c & d \end{array}`, "$$", "", "@@"].join("\n");
+  const { html } = parseChatMarkdown(source, undefined, undefined, true, undefined, engine);
+  const element = root(html);
+  const borders = element.querySelectorAll<HTMLElement>(".katex-display .vertical-separator");
+  expect([...borders].map((border) => border.style.borderRightStyle)).toEqual(["solid", "dashed", "solid"]);
+  expect(borders[0]?.style.borderRightWidth).not.toBe("");
+  const extensionBorder = element.querySelector<HTMLElement>("p .katex .vertical-separator");
+  expect(extensionBorder?.style.borderRightWidth).not.toBe("");
+  expect(extensionBorder?.style.borderRightStyle).toBe("");
 });
 
 it("keeps rejected math source inert after the Markdown sanitizer", () => {

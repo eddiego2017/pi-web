@@ -3025,8 +3025,9 @@ export class PiSessionService implements SessionRouteService {
   async messages(ref: PiSessionRef, page?: { before?: number; limit?: number }): Promise<ClientMessagePage> {
     const session = await this.getOrOpen(ref);
     const branch = await this.readableSessionBranch(ref, session);
-    this.assertTranscriptRuntimeCurrent(session);
-    this.publishTranscriptIdentities(session, branch);
+    // A plain history page has no live event watermark and may finish after
+    // a close. Only the current runtime may publish identities to live clients.
+    if (this.isCurrentActiveSession(session)) this.publishTranscriptIdentities(session, branch);
     const result = pageMessages(historyMessagesFromEntries(branch), page);
     return { ...result, messages: result.messages.map((message) => this.browserTranscriptMessage(session, message)) };
   }
@@ -3709,6 +3710,9 @@ export class PiSessionService implements SessionRouteService {
     await this.assertWritable(ref);
     const session = await this.getOrOpen(ref);
     const sessionId = session.sessionId;
+    // A concurrent archive may have reserved this session while both calls
+    // awaited the same open. Reject before acquiring the edit lock or writing.
+    this.assertSessionArchiveInactive(sessionId);
     await this.runTreeExclusiveOperation(
       [{ sessionId, session }],
       "Stop current session activity before editing messages",
@@ -4176,6 +4180,8 @@ export class PiSessionService implements SessionRouteService {
     // after discovery. Admission checks protect opens and mutation receipts
     // even after closeActive has removed their runtimes from the active map.
     this.assertSessionArchiveInactive(session.sessionId);
+    // Do not install even a transient reservation over an in-flight edit's reopen.
+    this.assertArchiveSelectionCurrent(this.sessionLifecycleRevision);
     this.archivingSessionIds.add(session.sessionId);
     const reserved = [session.sessionId];
     try {

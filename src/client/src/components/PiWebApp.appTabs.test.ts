@@ -1,7 +1,9 @@
 // @vitest-environment happy-dom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { initialAppState } from "../appState";
+import { initialAppState, type AppState } from "../appState";
+import { tabsApi, type AppTabsSnapshot } from "../api";
+import { readRoute, type ParsedAppRoute } from "../route";
 import { messageNavigationEntries, type MessageNavigationEntry } from "../messageNavigator";
 import { AppTabStore, type AppTab, type AppTabLocation, type AppTabsState } from "../openSessionTabs";
 import { SessionController } from "../controllers/sessionController";
@@ -21,6 +23,7 @@ afterEach(async () => {
   }
   apps.clear();
   document.body.replaceChildren();
+  window.history.replaceState({}, "", "/");
   localStorage.clear();
   sessionStorage.clear();
   vi.restoreAllMocks();
@@ -146,7 +149,117 @@ describe("PiWebApp cross-device app-tab wiring", () => {
 
     await applyExternalAppTabsChange(app, { tabs: [neighbor], activeTabId: "" });
 
-    expect(selectAppTab).toHaveBeenCalledWith(expect.objectContaining({ id: neighbor.id }), { rememberCurrent: false });
+    expect(selectAppTab).toHaveBeenCalledWith(expect.objectContaining({ id: neighbor.id }), { rememberCurrent: false, captureRestoredLocation: false });
+  });
+
+  it("follows repeated same-ID remote retargets without sending from the retired composer or orphaning its draft", async () => {
+    const first = tab("shared", "one");
+    const second = tab(first.id, "two");
+    const latest = tab(first.id, "three");
+    const api = mockSharedTabs([first]);
+    const app = await createApp();
+    const store = appTabStore(app);
+    await store.refresh();
+    selectSessionState(app);
+    const draftKey = `tab:${first.id}:${machineSessionKey("local", "one")}`;
+    const attachment: PendingAttachment = { id: "attachment", kind: "file", name: "notes.txt", mimeType: "text/plain", data: "aGk=", size: 2 };
+    const saveDraftState = vi.fn(() => {
+      if (appState(app).selectedSession?.id !== "one") return;
+      saveDraft(draftKey, "Keep this in the first conversation");
+      saveStagedAttachments(draftKey, [attachment]);
+    });
+    Object.defineProperty(app, "promptEditor", { configurable: true, value: { saveDraftState } });
+    const sessions = sessionController(app);
+    const send = vi.spyOn(sessions, "send").mockResolvedValue(true);
+    const oldSend = composerSendHandler(app, draftKey);
+    let releaseFirst!: (restored: boolean) => void;
+    const firstRestore = new Promise<boolean>((resolve) => { releaseFirst = resolve; });
+    const join = vi.fn((destination: { sessionId?: string }) => {
+      window.history.replaceState({}, "", `?project=project&workspace=workspace&session=${destination.sessionId ?? ""}`);
+      if (destination.sessionId === "two") return firstRestore;
+      selectSessionState(app, "three");
+      return Promise.resolve(true);
+    });
+    Reflect.set(app, "commitAndRestoreNavigation", join);
+    useImmediateScrollTransition(app);
+
+    api.publish([second]);
+    await store.refresh();
+    expect(Reflect.get(app, "appTabs")).toEqual([expect.objectContaining({ id: "shared", sessionId: "two" }), expect.objectContaining({ sessionId: "one" })]);
+    expect(appState(app).selectedSession).toBeUndefined();
+    await expect(oldSend("stale")).resolves.toBe(false);
+    const recovery = store.state().tabs.find((candidate) => candidate.sessionId === "one");
+    if (recovery === undefined) throw new Error("Missing draft recovery tab");
+    const recoveryKey = `tab:${recovery.id}:${machineSessionKey("local", "one")}`;
+    try {
+      expect(loadDraft(recoveryKey)).toBe("Keep this in the first conversation");
+      expect(loadStagedAttachments(recoveryKey)).toEqual([attachment]);
+      expect(loadDraft(`tab:${first.id}:${machineSessionKey("local", "two")}`)).toBe("");
+      // Let the recovery write acknowledge, then deliver a newer retarget while the first join is still pending.
+      await vi.waitFor(() => { expect(api.replace).toHaveBeenCalledOnce(); });
+      api.publish([latest, recovery]);
+      await store.refresh();
+      await vi.waitFor(() => { expect(Reflect.get(app, "remoteAppTabTransition")).toBeUndefined(); });
+      const newSend = composerSendHandler(app, `tab:${first.id}:${machineSessionKey("local", "three")}`);
+      await expect(newSend("new destination")).resolves.toBe(true);
+      releaseFirst(true);
+      await firstRestore;
+      await expect(oldSend("still stale")).resolves.toBe(false);
+      expect(send).toHaveBeenCalledOnce();
+      expect(send.mock.calls[0]?.[0]).toBe("new destination");
+      expect(readRoute().sessionId).toBe("three");
+      expect(store.state().activeTabId).toBe(first.id);
+      expect(join).toHaveBeenCalledTimes(2);
+    } finally {
+      releaseFirst(false);
+      clearStagedAttachments(draftKey);
+      clearStagedAttachments(recoveryKey);
+    }
+  });
+
+  it("uses the remembered duplicate on reload, but activates another tab for a different deep link without rewriting either", async () => {
+    const one = tab("first", "one");
+    const duplicate = tab("duplicate", "one");
+    const other = tab("other", "two");
+    const api = mockSharedTabs([one, duplicate, other]);
+    const firstWindow = await createApp();
+    await appTabStore(firstWindow).refresh();
+    appTabStore(firstWindow).activate(duplicate.id);
+    const key = `tab:${duplicate.id}:${machineSessionKey("local", "one")}`;
+    saveDraft(key, "Duplicate tab draft");
+
+    const reloaded = await createApp();
+    mockStartupNavigation(reloaded);
+    await startAt(reloaded, "?project=project&workspace=workspace&session=one");
+    expect(appTabStore(reloaded).state().activeTabId).toBe(duplicate.id);
+    expect(loadDraft(key)).toBe("Duplicate tab draft");
+
+    const deepLinked = await createApp();
+    mockStartupNavigation(deepLinked);
+    await startAt(deepLinked, "?session=two");
+    expect(appTabStore(deepLinked).state().activeTabId).toBe(other.id);
+    expect(appTabStore(deepLinked).state().tabs.map(({ id, sessionId }) => [id, sessionId])).toEqual([[one.id, "one"], [duplicate.id, "one"], [other.id, "two"]]);
+    expect(api.replace).not.toHaveBeenCalled();
+  });
+
+  it("does not hijack a shared tab for an unmatched bare link; appends only when the target resolves", async () => {
+    const first = tab("first", "one");
+    const api = mockSharedTabs([first]);
+    const unresolved = await createApp();
+    mockStartupNavigation(unresolved, { resolveSession: false });
+    await startAt(unresolved, "?session=missing");
+    expect(appTabStore(unresolved).state().activeTabId).toBe("");
+    expect(api.replace).not.toHaveBeenCalled();
+    expect(readRoute().sessionId).toBe("missing");
+
+    const linked = await createApp();
+    mockStartupNavigation(linked);
+    await startAt(linked, "?session=new");
+    const state = appTabStore(linked).state();
+    expect(state.tabs.map(({ sessionId }) => sessionId)).toEqual(["one", "new"]);
+    expect(state.tabs[0]?.id).toBe(first.id);
+    expect(state.tabs[1]?.id).toBe(state.activeTabId);
+    expect(api.replace).toHaveBeenCalledOnce();
   });
 
   it("does not write a replacement tab when a remote update removes every tab", async () => {
@@ -176,11 +289,87 @@ async function createApp(): Promise<PiWebApp> {
   return app;
 }
 
-function selectSessionState(app: PiWebApp): void {
+function appState(app: PiWebApp): AppState {
+  // oxlint-disable-next-line typescript/consistent-type-assertions
+  return Reflect.get(app, "state") as AppState;
+}
+
+const localMachine = { id: "local", name: "Local", kind: "local", createdAt: "now", updatedAt: "now" } as const;
+
+function selectSessionState(app: PiWebApp, id = "one"): void {
   Reflect.set(app, "state", {
     ...initialAppState(),
-    selectedSession: { id: "one", cwd: "/repo", path: "/repo/one.jsonl", created: "t", modified: "t", messageCount: 1, firstMessage: "Prompt" },
+    machines: [localMachine],
+    selectedMachine: localMachine,
+    selectedProject: { id: "project", name: "Project", path: "/repo", createdAt: "now" },
+    selectedWorkspace: { id: "workspace", projectId: "project", label: "main", path: "/repo", isMain: true, effectiveConfig: {} },
+    selectedSession: { id, cwd: "/repo", path: `/repo/${id}.jsonl`, created: "t", modified: "t", messageCount: 1, firstMessage: "Prompt" },
+  } satisfies AppState);
+}
+
+function appTabStore(app: PiWebApp): AppTabStore {
+  const store: unknown = Reflect.get(app, "appTabStore");
+  if (!(store instanceof AppTabStore)) throw new Error("Missing app tab store");
+  return store;
+}
+
+function sessionController(app: PiWebApp): SessionController {
+  const sessions: unknown = Reflect.get(app, "sessions");
+  if (!(sessions instanceof SessionController)) throw new Error("Missing session controller");
+  return sessions;
+}
+
+function composerSendHandler(app: PiWebApp, key: string): (text: string) => Promise<boolean> {
+  const handler: unknown = Reflect.get(app, "promptSendHandler");
+  if (typeof handler !== "function") throw new Error("Missing prompt binding");
+  const send: unknown = handler.call(app, key);
+  if (typeof send !== "function") throw new Error("Missing composer send handler");
+  // oxlint-disable-next-line typescript/consistent-type-assertions -- Reflect reads the private composer callback as unknown.
+  return send as (text: string) => Promise<boolean>;
+}
+
+function mockSharedTabs(tabs: AppTab[]) {
+  let snapshot: AppTabsSnapshot = { epoch: "daemon", revision: 1, tabs };
+  vi.spyOn(tabsApi, "snapshot").mockImplementation(() => Promise.resolve(snapshot));
+  const replace = vi.spyOn(tabsApi, "replace").mockImplementation((request) => {
+    snapshot = { ...snapshot, revision: snapshot.revision + 1, tabs: request.tabs };
+    return Promise.resolve({ accepted: true, ...snapshot });
   });
+  return { replace, publish: (next: AppTab[]) => { snapshot = { ...snapshot, revision: snapshot.revision + 1, tabs: next }; } };
+}
+
+function useImmediateScrollTransition(app: PiWebApp): void {
+  Reflect.set(app, "withChatScrollTransition", async (action: () => unknown) => { await action(); });
+}
+
+function mockStartupNavigation(app: PiWebApp, { resolveSession = true } = {}): void {
+  const machines: unknown = Reflect.get(app, "machines");
+  const projects: unknown = Reflect.get(app, "projects");
+  if (typeof machines !== "object" || machines === null || typeof projects !== "object" || projects === null) throw new Error("Missing startup controllers");
+  Reflect.set(machines, "loadMachines", () => {
+    Reflect.set(app, "state", { ...appState(app), machines: [localMachine], selectedMachine: localMachine });
+    return Promise.resolve(true);
+  });
+  Reflect.set(projects, "loadProjects", () => Promise.resolve());
+  Reflect.set(app, "expandSessionOnlyRoute", (route: ParsedAppRoute) => {
+    if (resolveSession && route.projectId === undefined && route.sessionId !== undefined) {
+      window.history.replaceState({}, "", `?project=project&workspace=workspace&session=${route.sessionId}`);
+    }
+    return Promise.resolve();
+  });
+  Reflect.set(app, "restoreRouteFor", (route: ParsedAppRoute) => {
+    if (resolveSession && route.sessionId !== undefined) selectSessionState(app, route.sessionId);
+    return Promise.resolve();
+  });
+  Reflect.set(app, "refreshWorkspaceDeletionRuns", () => Promise.resolve());
+  useImmediateScrollTransition(app);
+}
+
+async function startAt(app: PiWebApp, query: string): Promise<void> {
+  window.history.replaceState({}, "", `/${query}`);
+  const start: unknown = Reflect.get(app, "loadAppTabsAndRestoreRoute");
+  if (typeof start !== "function") throw new Error("Missing app startup");
+  await start.call(app);
 }
 
 function applyAppTabsState(app: PiWebApp, state: AppTabsState): void {

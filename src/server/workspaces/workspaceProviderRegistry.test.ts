@@ -122,27 +122,49 @@ describe("WorkspaceProviderRegistry", () => {
     await registry.closeAll();
   });
 
-  it("keeps caller-owned authority checks out of the shared workspace record", async () => {
-    const started = deferred<undefined>();
-    const list = vi.fn((_input: unknown, signal: AbortSignal) => {
-      if (list.mock.calls.length === 1) return Promise.resolve([workspace("root", project.path, true)]);
-      started.resolve(undefined);
-      return new Promise<ProviderWorkspace[]>((_resolve, reject) => {
-        signal.addEventListener("abort", () => { reject(new Error("Disconnected")); }, { once: true });
+  it("cancels caller-owned authority checks without interrupting a shared catalog refresh", async () => {
+    const replacement = deferred<ProviderWorkspace[]>();
+    const refreshStarted = deferred<AbortSignal>();
+    const checkStarted = deferred<AbortSignal>();
+    const list = vi.fn<WorkspaceProvider["list"]>()
+      .mockResolvedValueOnce([workspace("root", project.path, true)])
+      .mockImplementationOnce((_input, signal) => {
+        refreshStarted.resolve(signal);
+        return replacement.promise;
+      })
+      .mockImplementationOnce((_input, signal) => {
+        checkStarted.resolve(signal);
+        return new Promise<ProviderWorkspace[]>((_resolve, reject) => {
+          signal.addEventListener("abort", () => { reject(new Error("Disconnected")); }, { once: true });
+        });
       });
-    });
     const registry = registryFor([contribution("owner", provider({ probe: () => Promise.resolve("claim"), list }))]);
     const known = await registry.resolve(project);
+    registry.requestRefresh(project.id);
+    const refresh = registry.resolve(project);
     const controller = new AbortController();
     const checking = registry.checkCurrent(project, controller.signal);
-    const rejected = expect(checking).rejects.toThrow();
-    await started.promise;
-    // Neither an in-flight check nor its cancellation interrupts routine reads.
-    expect(await registry.lookup(project)).toBe(known);
-    controller.abort();
-    await rejected;
-    expect(await registry.lookup(project)).toBe(known);
-    await registry.closeAll();
+    const reason = new DOMException("Search cancelled", "AbortError");
+    const rejected = expect(checking).rejects.toBe(reason);
+    const refreshedWorkspaces = [workspace("new", hostPath("/new"), true)];
+    try {
+      const [refreshSignal, checkSignal] = await Promise.all([refreshStarted.promise, checkStarted.promise]);
+      expect(await registry.lookup(project)).toBe(known);
+      controller.abort(reason);
+      await rejected;
+      expect(checkSignal.aborted).toBe(true);
+      expect(refreshSignal.aborted).toBe(false);
+      expect(await registry.lookup(project)).toBe(known);
+      replacement.resolve(refreshedWorkspaces);
+      const refreshed = await refresh;
+      expect(refreshed.workspaces[0]?.path).toBe(hostPath("/new"));
+      expect(await registry.lookup(project)).toBe(refreshed);
+    } finally {
+      controller.abort(reason);
+      replacement.resolve(refreshedWorkspaces);
+      await Promise.allSettled([refresh, checking, rejected]);
+      await registry.closeAll();
+    }
   });
 
   it("does not publish older discovery after a newer mutation refresh", async () => {

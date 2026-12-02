@@ -187,10 +187,13 @@ export class WorkspaceProviderRegistry {
     }
   }
 
-  /** Fresh caller-owned validation, without changing the established catalog. */
+  /** Fresh caller-owned validation that neither shares discovery nor publishes to the catalog. */
   async checkCurrent(project: Project, signal?: AbortSignal): Promise<WorkspaceProviderAuthorityResolution> {
     this.assertAccepting();
-    return await this.runDiscovery(snapshotProject(project), signal);
+    throwIfAborted(signal);
+    const resolution = await this.runDiscovery(snapshotProject(project), signal);
+    throwIfAborted(signal);
+    return resolution;
   }
 
   /** Explicit host lifecycle step: integrations never run from probe/list or authority validation. */

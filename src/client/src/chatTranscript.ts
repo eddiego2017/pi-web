@@ -1,6 +1,7 @@
 import { argumentSummaryPresentation } from "./chatPresentation";
 import { appendText, appendThinking, askUserQuestionFromToolDetails, askUserRecordFromToolDetails, chatMediaLineFromToolResult, normalizeMessage, normalizeMessages, previewFromDetails, summarizeArgs, textMessage, withMessageMeta } from "./chatMessages";
 import { chatFallbackParts, type ChatLine, type ToolExecutionPart } from "./chatTypes";
+import { trailingTranscriptQuestion } from "./chatQuestions";
 import { appendShellChunk, finalizeShellMessage, shellStartMessage } from "./shellMessages";
 import type { SessionStreamSnapshot } from "./api";
 import type { SessionUiEvent } from "./sessionSocket";
@@ -40,7 +41,7 @@ export function seedStreamingPartial(messages: ChatLine[], partial: unknown): Ch
   // call into a `toolExecution` line) so the seeded partial renders identically
   // to its finalized form and live `tool.*` events can target it by call id.
   const lines = normalizeMessages([partial]);
-  if (lines.length === 0 && messages.at(-1)?.parts.at(-1)?.type === "askUserQuestion") {
+  if (lines.length === 0 && trailingTranscriptQuestion(messages) !== undefined) {
     return normalizeMessages([...messages, partial]);
   }
   // An empty start (or tool-call-only snapshot) still owns subsequent deltas.
@@ -124,10 +125,10 @@ function applyFinalMessage(messages: ChatLine[], rawMessage: unknown): ChatLine[
   if (ended.length === 0) {
     if (streamId !== undefined) {
       const remaining = messages.filter((line) => line.role !== "assistant" || line.streamId !== streamId);
-      return remaining.at(-1)?.parts.at(-1)?.type === "askUserQuestion"
+      return trailingTranscriptQuestion(remaining) !== undefined
         ? normalizeMessages([...remaining, rawMessage]) : remaining;
     }
-    return messages.at(-1)?.parts.at(-1)?.type === "askUserQuestion"
+    return trailingTranscriptQuestion(messages) !== undefined
       ? normalizeMessages([...messages, rawMessage]) : undefined;
   }
   const displayEnded = ended
@@ -136,7 +137,7 @@ function applyFinalMessage(messages: ChatLine[], rawMessage: unknown): ChatLine[
   if (streamId !== undefined && !displayEnded.some((line) => line.role === "assistant" || line.role === "skill")) {
     messages = messages.filter((line) => line.role !== "assistant" || line.streamId !== streamId);
   }
-  if (displayEnded.length === 0) return messages.at(-1)?.parts.at(-1)?.type === "askUserQuestion"
+  if (displayEnded.length === 0) return trailingTranscriptQuestion(messages) !== undefined
     ? seedStreamingPartial(messages, rawMessage) : messages;
   return displayEnded.reduce((next, line) => applyFinalLine(next, line), messages);
 }
@@ -293,7 +294,7 @@ function finalizeToolExecution(messages: ChatLine[], result: ToolResultUpdate, c
   const record = askUserRecordFromToolDetails(toolName, details);
   const boundaryIndex = messages.findIndex((line) => line.parts.some((part) => part.type === "toolResultBoundary" && part.toolCallId === toolCallId));
   if (question === undefined && record === undefined && updated !== messages
-    && (messages.at(-1)?.parts.at(-1)?.type === "askUserQuestion" || boundaryIndex >= 0)) {
+    && (trailingTranscriptQuestion(messages) !== undefined || boundaryIndex >= 0)) {
     const boundary: ChatLine = {
       role: "tool", parts: [{ type: "toolResultBoundary", ...(toolCallId === undefined ? {} : { toolCallId }) }],
       ...(presentation.entryId === undefined ? {} : { entryId: presentation.entryId }),
@@ -487,7 +488,7 @@ function appendNewMessage(messages: ChatLine[], rawMessage: unknown): ChatLine[]
   if (lines.some((line) => line.parts.some((part) => part.type === "customMessage"))) {
     return lines.reduce((next, line) => reconcileFinalRecord(next, line), messages);
   }
-  return lines.length === 0 && messages.at(-1)?.parts.at(-1)?.type === "askUserQuestion"
+  return lines.length === 0 && trailingTranscriptQuestion(messages) !== undefined
     ? normalizeMessages([...messages, rawMessage]) : [...messages, ...lines];
 }
 

@@ -61,7 +61,7 @@ describe("PiSessionService regenerate and edit", () => {
     } finally { await service.dispose(); }
   });
 
-  it("blocks prompts, commands and competing edits throughout asynchronous file validation", async () => {
+  it("blocks prompts, commands, archival and competing edits throughout asynchronous file validation", async () => {
     let release!: (branch: unknown[]) => void;
     let entered!: () => void;
     const pending = new Promise<unknown[]>((resolve) => { release = resolve; });
@@ -77,6 +77,7 @@ describe("PiSessionService regenerate and edit", () => {
       await expect(service.runCommand(sessionRef("guarded"), "/name do-not-write")).rejects.toThrow();
       await expect(service.regenerate(sessionRef("guarded"), "assistant", "leaf")).rejects.toThrow();
       await expect(service.editMessage(sessionRef("guarded"), "missing", undefined, "second", "leaf")).rejects.toThrow();
+      await expect(service.archiveTree(sessionRef("guarded"))).rejects.toThrow("Session lifecycle changed");
       release([{ id: "external-append" }]);
       await rejected;
       expect(fake.calls.prompt).toEqual([]);

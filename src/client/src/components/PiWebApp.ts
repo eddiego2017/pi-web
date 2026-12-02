@@ -35,9 +35,9 @@ import { SessionNotificationController } from "../controllers/sessionNotificatio
 import { WorkspaceController, type WorkspaceSelectionError } from "../controllers/workspaceController";
 import { routeFeedbackMessages as routeFeedback } from "../routeFeedbackMessages";
 import { emptyMachineNavigationSnapshot, machineNavigationSnapshotFromState, routeFromMachineNavigationSnapshot, SessionStorageMachineNavigationMemory, type MachineNavigationSnapshot, type WorkspaceRouteSurface } from "../controllers/machineNavigationMemory";
-import { appTabLocationFromState, appTabLocationMatchesState, AppTabStore, blankAppTabLocationFromState, navigationForAppTab, sessionInfoPatch, type AppTab, type AppTabsState } from "../openSessionTabs";
-import { moveDraft } from "../promptDraftStorage";
-import { moveStagedAttachments } from "../promptAttachmentStaging";
+import { appTabForRoute, appTabLocationFromState, appTabLocationMatchesState, AppTabStore, blankAppTabLocationFromState, navigationForAppTab, sameAppTabDestination, sessionInfoPatch, type AppTab, type AppTabsState } from "../openSessionTabs";
+import { loadDraft, moveDraft } from "../promptDraftStorage";
+import { loadStagedAttachments, moveStagedAttachments } from "../promptAttachmentStaging";
 import { SessionStorageSessionSelectionMemory } from "../controllers/sessionSelection";
 import { SessionStorageWorkspaceSelectionMemory, shouldShowWorkspaceSelection } from "../controllers/workspaceSelection";
 import { KeyboardShortcutDispatcher } from "../keyboardShortcuts";
@@ -434,6 +434,7 @@ export class PiWebApp extends LitElement {
   private modelDialogInstanceId = 0;
   private routeRestoreSeq = 0;
   private appTabSelectionSeq = 0;
+  @state() private remoteAppTabTransition: symbol | undefined;
   private routeSelectionRestoreSeq = 0;
   private navigationGeneration = 0;
   private observedNavigationRoute: ParsedAppRoute | undefined;
@@ -823,6 +824,7 @@ export class PiWebApp extends LitElement {
     this.plugins.beginShutdown();
     void this.plugins.dispose();
     this.auth.dispose();
+    this.composerSendBinding = undefined;
     this.sessions.dispose();
     this.sessionWorkTransitions.clear();
     this.notifications.dispose();
@@ -911,12 +913,13 @@ export class PiWebApp extends LitElement {
 
   private async loadProjectsAndRestoreRoute() {
     this.restoreSettingsRoute();
+    const rememberedId = this.appTabStore.rememberedActiveTabId();
     const urlRoute = readRoute();
     const storedActiveTab = this.appTabs.find((tab) => tab.id === this.activeAppTabId);
-    if (storedActiveTab !== undefined && !isExplicitDeepLinkRoute(urlRoute)) {
-      this.writeAppTabToUrl(storedActiveTab, { replace: true });
-    }
+    const explicitRoute = isExplicitDeepLinkRoute(urlRoute);
+    if (storedActiveTab !== undefined && !explicitRoute) this.writeAppTabToUrl(storedActiveTab, { replace: true });
     const requestedRoute = readRoute();
+    this.selectAppTabForStartupRoute(requestedRoute, rememberedId);
     if (!await this.machines.loadMachines(requestedRoute.machineId)) {
       this.setContentError(requestedRoute, this.state.error);
       return;
@@ -925,7 +928,8 @@ export class PiWebApp extends LitElement {
     const route = readRoute();
     if (!this.routeLocationMatchesUrl(route)) {
       await this.projects.loadProjects();
-      await this.withChatScrollTransition(async () => { await this.restoreRoute(false); });
+      await this.restoreStartupRoute(readRoute(), rememberedId);
+      this.rememberCurrentMachineNavigation();
       await this.refreshWorkspaceDeletionRuns();
       return;
     }
@@ -935,11 +939,12 @@ export class PiWebApp extends LitElement {
     // Project loading can outlive the initial URL capture; only hand the fixed
     // route to reconciliation while it is still the current destination.
     if (!this.routeLocationMatchesUrl(route)) {
-      await this.withChatScrollTransition(async () => { await this.restoreRoute(false); });
+      await this.restoreStartupRoute(readRoute(), rememberedId);
+      this.rememberCurrentMachineNavigation();
       await this.refreshWorkspaceDeletionRuns();
       return;
     }
-    await this.withChatScrollTransition(() => this.restoreRouteFor(route, false));
+    await this.restoreStartupRoute(route, rememberedId, !explicitRoute);
     if (sessionLinkError !== undefined && this.routeLocationMatchesUrl(route)) this.setContentError(route, sessionLinkError);
     if (this.shouldDeferRemoteRouteRestore(route, initialRouteMachineHealth)) this.deferRemoteRouteRestore(route);
     else {
@@ -947,8 +952,43 @@ export class PiWebApp extends LitElement {
       this.rememberCurrentMachineNavigation();
     }
     this.applyAppTabsState(this.appTabStore.markMissingMachinesUnavailable(new Set(this.state.machines.map((machine) => machine.id))));
-    this.replaceActiveAppTabFromState();
     await this.refreshWorkspaceDeletionRuns();
+  }
+
+  private selectAppTabForStartupRoute(route: ParsedAppRoute, rememberedId: string | undefined): void {
+    const state = this.appTabStore.state();
+    const match = appTabForRoute({ ...state, activeTabId: rememberedId ?? state.activeTabId }, route);
+    this.applyAppTabsState(this.appTabStore.activate(match?.id ?? ""));
+  }
+
+  private async restoreStartupRoute(route: ParsedAppRoute, rememberedId: string | undefined, allowDefaultTab = false): Promise<void> {
+    this.selectAppTabForStartupRoute(route, rememberedId);
+    await this.withChatScrollTransition(async () => {
+      const restore = this.withoutAppTabCapture(() => this.restoreRouteFor(route, false));
+      const seq = this.routeRestoreSeq;
+      await restore;
+      if (seq !== this.routeRestoreSeq || !this.routeLocationMatchesUrl(route)) return;
+      const location = appTabLocationFromState(this.state, this.state.selectedSession ?? null, this.currentContributionQueryForState());
+      if ((route.machineId ?? "local") !== location.machineId
+        || (route.projectId !== undefined && route.projectId !== location.projectId)
+        || (route.workspaceId !== undefined && route.workspaceId !== location.workspaceId)
+        || (route.sessionSpecified === true && route.sessionId !== location.sessionId)) return;
+      if (!allowDefaultTab && location.sessionId === undefined && (location.workspaceId === undefined || route.sessionSpecified !== true)) return;
+
+      const state = this.appTabStore.state();
+      const match = appTabForRoute({ ...state, activeTabId: rememberedId ?? state.activeTabId }, { ...location, sessionSpecified: true });
+      // The remembered shared ID can have been retargeted while this window was closed.
+      // Recover its old draft only into a tab for the actual destination, never the new one.
+      const draftKey = rememberedId !== undefined && rememberedId !== match?.id && location.sessionId !== undefined
+        ? appTabSessionUiKey(rememberedId, location.machineId, location.sessionId) : undefined;
+      if (draftKey !== undefined && hasAppTabDraft(draftKey) && location.sessionId !== undefined) {
+        const created = this.appTabStore.create(location);
+        moveAppTabDraft(draftKey, appTabSessionUiKey(created.activeTabId, location.machineId, location.sessionId));
+        this.applyAppTabsState(created);
+      } else {
+        this.applyAppTabsState(match === undefined ? this.appTabStore.create(location) : this.appTabStore.activate(match.id));
+      }
+    });
   }
 
   /**
@@ -1839,11 +1879,7 @@ export class PiWebApp extends LitElement {
   }
 
   private routeSelectionMatchesUrl(route: Pick<ParsedAppRoute, "machineId" | "projectId" | "workspaceId" | "sessionId">): boolean {
-    const current = readRoute();
-    return (current.machineId ?? "local") === (route.machineId ?? "local")
-      && current.projectId === route.projectId
-      && current.workspaceId === route.workspaceId
-      && current.sessionId === route.sessionId;
+    return sameAppTabDestination(readRoute(), route);
   }
 
   private routeLocationMatchesUrl(route: Pick<ParsedAppRoute, "machineId" | "projectId" | "workspaceId" | "sessionId" | "tool" | "view">): boolean {
@@ -2819,7 +2855,7 @@ export class PiWebApp extends LitElement {
     if (this.appShell.isMobileNavigationLayout) this.selectMainView("chat");
   }
 
-  private async selectAppTab(tab: AppTab, options: { rememberCurrent?: boolean } = {}): Promise<void> {
+  private async selectAppTab(tab: AppTab, options: { rememberCurrent?: boolean; captureRestoredLocation?: boolean } = {}): Promise<void> {
     const selectionSeq = ++this.appTabSelectionSeq;
     const isCurrentSelection = () => selectionSeq === this.appTabSelectionSeq && this.activeAppTabId === tab.id;
     if (options.rememberCurrent !== false && tab.id === this.activeAppTabId && appTabLocationMatchesState(tab, this.state)) {
@@ -2833,21 +2869,18 @@ export class PiWebApp extends LitElement {
     this.openSessionsDialogOpen = false;
     const navigation = navigationForAppTab(tab);
     await this.withChatScrollTransition(async () => {
-      await this.withoutAppTabCapture(() => this.commitAndRestoreNavigation(navigation, { replace: true }));
-      if (isCurrentSelection() && (tab.sessionId === undefined || tab.unavailable === true)) this.sessions.deselectSession({ updateUrl: false });
+      const restored = await this.withoutAppTabCapture(() => this.commitAndRestoreNavigation(navigation, { replace: true }));
+      if (!restored || !isCurrentSelection() || !sameAppTabDestination(readRoute(), tab)) return;
+      if (tab.unavailable === true || (tab.sessionId !== undefined && !appTabLocationMatchesState(tab, this.state))) {
+        this.applyAppTabsState(this.appTabStore.updateSession(tab.machineId, tab.sessionId ?? "", { unavailable: true }));
+        this.sessions.deselectSession({ updateUrl: false });
+        this.writeAppTabToUrl(tab, { replace: true });
+        this.setState({ error: `Could not open session “${tab.sessionName ?? tab.firstMessage ?? tab.sessionId ?? "New tab"}”. It may no longer be available.` });
+        return;
+      }
+      if (tab.sessionId === undefined) this.sessions.deselectSession({ updateUrl: false });
+      if (options.captureRestoredLocation !== false) this.updateUrl({ replace: true });
     }, isCurrentSelection);
-    if (!isCurrentSelection()) return;
-
-    if (tab.unavailable === true || (tab.sessionId !== undefined && !appTabLocationMatchesState(tab, this.state))) {
-      this.applyAppTabsState(this.appTabStore.updateSession(tab.machineId, tab.sessionId ?? "", { unavailable: true }));
-      this.sessions.deselectSession({ updateUrl: false });
-      this.writeAppTabToUrl(tab, { replace: true });
-      this.setState({ error: `Could not open session “${tab.sessionName ?? tab.firstMessage ?? tab.sessionId ?? "New tab"}”. It may no longer be available.` });
-      return;
-    }
-
-    this.replaceActiveAppTabFromState();
-    this.updateUrl({ replace: true });
   }
 
   private writeAppTabToUrl(tab: AppTab, options?: { replace?: boolean | undefined }): void {
@@ -2856,23 +2889,44 @@ export class PiWebApp extends LitElement {
   }
 
   private async applyExternalAppTabsChange(state: AppTabsState): Promise<void> {
-    const previousTabs = this.appTabs;
-    const previousActiveTabId = this.activeAppTabId;
-    const previousIndex = previousTabs.findIndex((tab) => tab.id === previousActiveTabId);
-    this.applyAppTabsState(state);
-    if (previousActiveTabId === "" || previousIndex < 0 || state.tabs.some((tab) => tab.id === previousActiveTabId)) return;
-
-    const nextTab = state.tabs[previousIndex] ?? state.tabs[previousIndex - 1];
-    if (nextTab !== undefined) {
-      await this.selectAppTab(nextTab, { rememberCurrent: false });
+    const previousIndex = this.appTabs.findIndex((tab) => tab.id === this.activeAppTabId);
+    const previous = this.appTabs[previousIndex];
+    const retained = previous === undefined ? undefined : state.tabs.find((tab) => tab.id === previous.id);
+    if (previous === undefined || (retained !== undefined && sameAppTabDestination(previous, retained))) {
+      this.applyAppTabsState(state);
       return;
     }
+
+    // Follow the authoritative destination, but never publish a new active title with
+    // the old composer still connected. Preserve unsent work in a separate tab for its original session.
+    const nextTab = retained ?? state.tabs[previousIndex] ?? state.tabs[previousIndex - 1];
+    const transition = Symbol();
+    this.remoteAppTabTransition = transition;
+    this.composerSendBinding = undefined;
     this.appTabSelectionSeq += 1;
-    await this.withoutAppTabCapture(() => {
-      this.sessions.deselectSession({ updateUrl: false });
-      this.updateUrl({ replace: true });
-      return Promise.resolve();
-    });
+    try {
+      await this.withoutAppTabCapture(async () => {
+        this.chatView?.saveScrollPosition();
+        this.promptEditor?.saveDraftState();
+        const recovery = this.recoverDisplacedAppTabDraft(previous);
+        this.sessions.deselectSession({ updateUrl: false });
+        this.applyAppTabsState(recovery ?? state);
+        if (nextTab === undefined) this.updateUrl({ replace: true });
+        else await this.selectAppTab(nextTab, { rememberCurrent: false, captureRestoredLocation: false });
+      });
+    } finally {
+      if (this.remoteAppTabTransition === transition) this.remoteAppTabTransition = undefined;
+    }
+  }
+
+  private recoverDisplacedAppTabDraft(tab: AppTab): AppTabsState | undefined {
+    if (tab.sessionId === undefined) return undefined;
+    const key = appTabSessionUiKey(tab.id, tab.machineId, tab.sessionId);
+    if (!hasAppTabDraft(key)) return undefined;
+    const state = this.appTabStore.create(tab, { activate: false });
+    const recovered = state.tabs.at(-1);
+    if (recovered !== undefined) moveAppTabDraft(key, appTabSessionUiKey(recovered.id, tab.machineId, tab.sessionId));
+    return state;
   }
 
   private reconcileProjectWorkspaceTabs(machineId: string, projectId: string, workspaces: readonly Workspace[]): void {
@@ -4588,12 +4642,21 @@ export class PiWebApp extends LitElement {
     return accepted;
   }
 
-  // Stable handler identities for child components. Inlined arrow closures
-  // would be a fresh reference on every render, forcing Lit to re-commit the
-  // bindings each time the app re-renders; bound class fields keep them constant.
-  private readonly handleSendPrompt = (text: string, streamingBehavior?: "steer" | "followUp", attachments?: import("../api").PromptAttachment[], delivery?: import("../../../shared/apiTypes").PromptAttachmentDelivery, folder?: string, chips?: readonly StagedPromptChip[]): Promise<boolean> => {
-    return this.sendPrompt(text, streamingBehavior, attachments, delivery, folder, chips);
-  };
+  // Retain one send binding per rendered composer; work from a retired editor
+  // must not send to whichever conversation happens to be selected now.
+  private composerSendBinding: { key: string; send: ComposerSendHandler } | undefined;
+
+  private promptSendHandler(key: string): ComposerSendHandler {
+    if (this.composerSendBinding?.key === key) return this.composerSendBinding.send;
+    const send: ComposerSendHandler = (text, streamingBehavior, attachments, delivery, folder, chips) => {
+      const session = this.state.selectedSession;
+      if (this.composerSendBinding?.send !== send || this.remoteAppTabTransition !== undefined || session === undefined
+        || key !== appTabSessionUiKey(this.activeAppTabId, selectedMachineId(this.state), session.id)) return Promise.resolve(false);
+      return this.sendPrompt(text, streamingBehavior, attachments, delivery, folder, chips);
+    };
+    this.composerSendBinding = { key, send };
+    return send;
+  }
 
   private visiblePromptChips: readonly StagedPromptChip[] = [];
 
@@ -5210,6 +5273,8 @@ export class PiWebApp extends LitElement {
     const state = this.state;
     const mainView = this.effectiveMainView();
     const activityNoticeVisible = this.unacknowledgedActivitySessionKey(state) !== undefined;
+    const composerDisabled = this.remoteAppTabTransition !== undefined || state.selectedSession?.archived === true || activityNoticeVisible || this.isRevertingMessage(state);
+    const composerKey = state.selectedSession === undefined ? "" : appTabSessionUiKey(this.activeAppTabId, selectedMachineId(state), state.selectedSession.id);
     const openQuestion = openTranscriptQuestion(state.messages, {
       historyReady: this.readyChatIdentity === selectedChatIdentity(state),
       messageEnd: state.messagePageEnd,
@@ -5236,7 +5301,7 @@ export class PiWebApp extends LitElement {
             <conversation-layout .questionActions=${questionActions} .onChatMode=${this.handleChatMode} .status=${state.status} .activity=${state.activity} .sending=${state.sendingPrompts[state.selectedSession.id] === true} .visualEffects=${this.chatBehaviors.visualEffects}>
             ${this.renderChatView(state, state.selectedSession)}
             <div class="composer-area" slot="composer">
-              <prompt-editor .draftKey=${appTabSessionUiKey(this.activeAppTabId, selectedMachineId(state), state.selectedSession.id)} .chatNavigation=${this.chatNavigation} ?inert=${activityNoticeVisible || this.isRevertingMessage(state)} .promptChips=${this.selectedPromptChips()} .onRemoveChip=${this.handleRemovePromptChip} .shortcuts=${this.shortcutConfig} .defaultStreamingBehavior=${this.defaultStreamingBehavior} .sessionId=${state.selectedSession.id} .cwd=${state.selectedWorkspace?.path} .machineId=${selectedMachineId(state)} .projectId=${state.selectedWorkspace?.projectId} .workspaceId=${state.selectedWorkspace?.id} .attachmentsFolder=${workspaceEffectiveAttachmentsFolder(state.selectedWorkspace?.effectiveConfig, this.workspaceAttachmentsDefaultFolder)} .disabled=${state.selectedSession.archived === true || activityNoticeVisible || this.isRevertingMessage(state)} .canSteer=${state.status?.isStreaming === true} .isCompacting=${state.status?.isCompacting === true} .canStop=${state.status?.isStreaming === true || state.status?.isBashRunning === true || state.status?.isCompacting === true || (state.status?.pendingMessageCount ?? 0) > 0} .status=${state.status} .availableThinkingLevels=${state.availableThinkingLevels} .sending=${state.sendingPrompts[state.selectedSession.id] === true} .onSend=${this.handleSendPrompt} .onStop=${this.handleStopActiveWork} .onSelectModel=${this.handleSelectModel} .onSelectThinking=${this.handleSelectThinking}></prompt-editor>
+              <prompt-editor .draftKey=${composerKey} .chatNavigation=${this.chatNavigation} ?inert=${activityNoticeVisible || this.isRevertingMessage(state)} .promptChips=${this.selectedPromptChips()} .onRemoveChip=${this.handleRemovePromptChip} .shortcuts=${this.shortcutConfig} .defaultStreamingBehavior=${this.defaultStreamingBehavior} .sessionId=${state.selectedSession.id} .cwd=${state.selectedWorkspace?.path} .machineId=${selectedMachineId(state)} .projectId=${state.selectedWorkspace?.projectId} .workspaceId=${state.selectedWorkspace?.id} .attachmentsFolder=${workspaceEffectiveAttachmentsFolder(state.selectedWorkspace?.effectiveConfig, this.workspaceAttachmentsDefaultFolder)} .disabled=${composerDisabled} .canSteer=${state.status?.isStreaming === true} .isCompacting=${state.status?.isCompacting === true} .canStop=${state.status?.isStreaming === true || state.status?.isBashRunning === true || state.status?.isCompacting === true || (state.status?.pendingMessageCount ?? 0) > 0} .status=${state.status} .availableThinkingLevels=${state.availableThinkingLevels} .sending=${state.sendingPrompts[state.selectedSession.id] === true} .onSend=${this.promptSendHandler(composerKey)} .onStop=${this.handleStopActiveWork} .onSelectModel=${this.handleSelectModel} .onSelectThinking=${this.handleSelectThinking}></prompt-editor>
               ${this.renderSessionActivityNotice()}
             </div>
             ${this.renderStatusBar(state)}
@@ -5420,8 +5485,19 @@ function machineScopedKey(machineId: string, value: string): string {
   return JSON.stringify([machineId, value]);
 }
 
+type ComposerSendHandler = (...args: Parameters<NonNullable<PromptEditor["onSend"]>>) => Promise<boolean>;
+
 function appTabSessionUiKey(tabId: string, machineId: string, sessionId: string): string {
   return tabId === "" ? machineSessionKey(machineId, sessionId) : `tab:${tabId}:${machineSessionKey(machineId, sessionId)}`;
+}
+
+function hasAppTabDraft(key: string): boolean {
+  return loadDraft(key) !== "" || loadStagedAttachments(key).length > 0;
+}
+
+function moveAppTabDraft(fromKey: string, toKey: string): void {
+  moveDraft(fromKey, toKey);
+  moveStagedAttachments(fromKey, toKey);
 }
 
 function workspaceDeletionScopeKey(state: Pick<AppState, "selectedMachine" | "selectedProject">): string | undefined {

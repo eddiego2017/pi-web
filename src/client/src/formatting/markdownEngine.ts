@@ -1,6 +1,6 @@
 import { Marked, Renderer, type Token, type Tokens, type TokenizerAndRendererExtension } from "marked";
 import type { MarkdownExtensionContribution, MarkdownExtensionToken } from "../../../shared/markdownTypes";
-import { sanitizeMarkdownExtensionHtml } from "./markdownExtensionHtml";
+import { sanitizeKatexHtml, sanitizeMarkdownExtensionHtml } from "./markdownExtensionHtml";
 import { mathExtensions, type ContextualMarkdownExtension } from "./math";
 
 export interface MarkdownParseResult {
@@ -130,12 +130,14 @@ function restoreFragments(html: string, prefix: string, fragments: readonly stri
  * The caller's renderer/sanitizer still owns ordinary Markdown and raw HTML.
  */
 export function createMarkdownEngine(extensions: readonly MarkdownExtensionContribution[] = []): MarkdownEngine {
-  const prepare = (extension: ContextualMarkdownExtension) => ({ extension, memo: createRenderMemo() });
+  const prepare = (extension: ContextualMarkdownExtension, sanitizeFragment: (html: string) => string) => ({
+    extension, sanitizeFragment, memo: createRenderMemo(),
+  });
   const plugins = extensions.map((value) => {
     const extension = snapshotMarkdownExtension(value);
-    return prepare({ ...extension, tokenize: (source) => extension.tokenize(source) });
+    return prepare({ ...extension, tokenize: (source) => extension.tokenize(source) }, sanitizeMarkdownExtensionHtml);
   });
-  const chatContributions = [...mathExtensions.map(prepare), ...plugins];
+  const chatContributions = [...mathExtensions.map((extension) => prepare(extension, sanitizeKatexHtml)), ...plugins];
   return {
     parse(text, renderer, sanitize, { math = false } = {}) {
       const contributions = math ? chatContributions : plugins;
@@ -195,7 +197,7 @@ export function createMarkdownEngine(extensions: readonly MarkdownExtensionContr
               : source.startsWith("\\\\") || rules?.inline.code.test(source) === true || this.lexer.state.inRawBlock) {
               return undefined;
             }
-            for (const { extension, memo } of available) {
+            for (const { extension, memo, sanitizeFragment } of available) {
               if (disabled.has(extension)) continue;
               let phase = "tokenize";
               try {
@@ -208,7 +210,7 @@ export function createMarkdownEngine(extensions: readonly MarkdownExtensionContr
                   const output = extension.render(token);
                   requireSynchronous(output);
                   if (typeof output !== "string") throw new TypeError("render must return an HTML string");
-                  html = sanitizeMarkdownExtensionHtml(output);
+                  html = sanitizeFragment(output);
                   memo.set(token.raw, html);
                 }
                 const nativeToken = { type: name, raw: token.raw, text: token.text };

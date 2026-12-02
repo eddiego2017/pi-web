@@ -14,6 +14,10 @@ export interface QuestionTailContext {
  */
 export function openTranscriptQuestion(messages: readonly ChatLine[], context: QuestionTailContext): AskUserRequest | undefined {
   if (!context.historyReady || !context.writable || context.messageEnd < context.messageTotal) return undefined;
+  return trailingTranscriptQuestion(messages);
+}
+
+export function trailingTranscriptQuestion(messages: readonly ChatLine[]): AskUserRequest | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const line = messages[index];
     if (line === undefined) continue;

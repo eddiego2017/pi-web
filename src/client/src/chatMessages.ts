@@ -1,5 +1,6 @@
 import { argumentSummaryPresentation, summarizeArgs } from "./chatPresentation";
 import { sessionMessagePresentation } from "./chatSessionMessages";
+import { trailingTranscriptQuestion } from "./chatQuestions";
 import { ASK_USER_ANSWERS_CUSTOM_TYPE } from "../../shared/apiTypes";
 import { chatMediaFromToolDetails } from "../../shared/chatMedia";
 import { parseImageMediaReferences } from "../../shared/mediaReferences";
@@ -13,14 +14,15 @@ export function normalizeMessages(messages: unknown[]): ChatLine[] {
   const lines: ChatLine[] = [];
   for (const message of messages) {
     const normalized = normalizeMessage(message);
-    if (normalized.every((line) => line.parts.length === 0) && getString(message, "role") !== undefined
-      && lines.at(-1)?.parts.at(-1)?.type === "askUserQuestion") {
-      // Even a non-visible conversation entry closes the preceding question.
+    if (normalized.every((line) => line.parts.length === 0) && trailingTranscriptQuestion(lines) !== undefined) {
       const emptyLine = normalized[0] ?? withMessageMeta({ role: normalizeRole(getString(message, "role")), parts: [] }, message);
-      lines.push({ ...emptyLine, parts: [{ type: "empty" }] });
-    } else {
-      lines.push(...normalized);
+      if (emptyLine.role === "user" || emptyLine.role === "assistant" || emptyLine.role === "tool" || emptyLine.role === "skill") {
+        // Even a non-visible conversation entry closes the preceding question.
+        lines.push({ ...emptyLine, parts: [{ type: "empty" }] });
+        continue;
+      }
     }
+    lines.push(...normalized);
   }
   return coalesceToolExecutions(lines).filter((message) => message.parts.length > 0);
 }
@@ -406,7 +408,7 @@ function coalesceToolExecutions(lines: ChatLine[]): ChatLine[] {
           pendingTools.delete(part.toolCallId ?? "");
           // Coalescing must not erase a later conversation entry and reopen an
           // earlier question. The question itself always stays at result position.
-          if (result.at(-1)?.parts.at(-1)?.type === "askUserQuestion"
+          if (trailingTranscriptQuestion(result) !== undefined
             && !line.parts.some((item) => item.type === "askUserQuestion" || item.type === "askUserRecord")) {
             passthroughParts.push({ type: "toolResultBoundary", ...(part.toolCallId === undefined ? {} : { toolCallId: part.toolCallId }) });
           }

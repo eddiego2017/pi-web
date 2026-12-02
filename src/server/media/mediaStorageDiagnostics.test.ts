@@ -3,6 +3,7 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink,
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { rewriteSessionMessageText } from "../sessions/sessionMessageEdit.js";
 import type { Project } from "../types.js";
 import { LocalCasMediaStore } from "./localCasMediaStore.js";
 import { MediaStorageDiagnosticsService } from "./mediaStorageDiagnostics.js";
@@ -124,6 +125,110 @@ describe("MediaStorageDiagnosticsService", () => {
     expect(diagnostics.complete).toBe(true);
     expect(diagnostics.referenced.count).toBe(2);
     expect(diagnostics.sessionFilesScanned).toBe(2);
+  });
+
+  it("retains media found only in an edit backup without protecting temporary or unrelated backups", async () => {
+    const markerAt = "2026-01-01T00:00:00.000Z";
+    const preserved = await writeBlob("pre-edit media", "image/png", { markerAt });
+    const orphan = await writeBlob("not in a recovery file", "image/png", { markerAt });
+    const sessionPath = join(defaultSessions, "nested", "edited.jsonl");
+    await writeJsonl(sessionPath, [{ type: "message", id: "edited", message: { role: "user", content: `pi-web-media:sha256:${preserved}` } }]);
+    await rewriteSessionMessageText(sessionPath, "edited", undefined, "replacement", "edited");
+    await writeJsonl(editBackupPath(sessionPath, "tmp"), [{ ref: `sha256:${orphan}` }]);
+    await writeJsonl(`${sessionPath}.pi-web-edit-manual.bak`, [{ ref: `sha256:${orphan}` }]);
+    await writeJsonl(`${sessionPath}.bak`, [{ ref: `sha256:${orphan}` }]);
+
+    const lifecycle = service({ now: () => new Date("2026-02-01T00:00:00.000Z") });
+    const sweep = await lifecycle.sweepGc();
+    const preview = await lifecycle.previewGc();
+
+    expect(sweep).toMatchObject({
+      executed: true,
+      deleted: { count: 1 },
+      diagnostics: { complete: true, referenced: { count: 1 }, referenceOccurrences: 1, sessionFilesScanned: 2 },
+    });
+    expect(preview).toMatchObject({ executed: true, markersCreated: 0, markersRemoved: 1 });
+    await expect(readFile(blobPath(preserved), "utf8")).resolves.toBe("pre-edit media");
+    await expect(lstat(blobPath(orphan))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("finds standalone edit backups and the exact siblings of indexed archive and original paths", async () => {
+    const defaultArchive = join(archiveDir, "previous.jsonl");
+    const customArchiveDir = join(root, "custom-archives");
+    const customArchive = join(customArchiveDir, "configured.jsonl");
+    const indexedArchive = join(root, "external-archives", "moved.jsonl");
+    const originalPath = join(root, "former-sessions", "original.jsonl");
+    const backups = [
+      [defaultArchive, digest("previous")],
+      [customArchive, digest("configured")],
+      [indexedArchive, digest("moved")],
+      [originalPath, digest("original")],
+    ] as const;
+    await writeJsonl(indexedArchive, [{ type: "session" }]);
+    for (const [path, sha256] of backups) {
+      await writeJsonl(editBackupPath(path), [{ ref: `sha256:${sha256}` }]);
+    }
+    await writeJsonl(editBackupPath(join(dirname(originalPath), "unrelated.jsonl")), [{ ref: `sha256:${digest("unrelated")}` }]);
+    await writeFile(archiveIndexPath, JSON.stringify({ sessions: [{ archivePath: indexedArchive, originalPath }] }));
+
+    const scan = await service({ archiveDir: customArchiveDir }).scanReferences();
+
+    expect(scan).toMatchObject({ complete: true, sessionFilesScanned: 5, referenceOccurrences: 4 });
+    expect(scan.referencedDigests).toEqual(new Set(backups.map(([, sha256]) => sha256)));
+  });
+
+  it.each(["unreadable", "malformed"] as const)("blocks preview and sweep for an %s edit backup", async (failure) => {
+    const unmarked = await writeBlob("unmarked", "image/png");
+    const old = await writeBlob("old candidate", "audio/mpeg", { markerAt: "2026-01-01T00:00:00.000Z" });
+    const backup = editBackupPath(join(defaultSessions, "edited.jsonl"));
+    await writeJsonl(backup, [{ ref: `sha256:${old}` }]);
+    if (failure === "malformed") await writeFile(backup, "{truncated\n");
+    const lifecycle = service({
+      now: () => new Date("2026-02-01T00:00:00.000Z"),
+      fileSystem: testFileSystem({
+        readFile: (path) => failure === "unreadable" && path === backup
+          ? Promise.reject(Object.assign(new Error("fixture denied access"), { code: "EACCES" }))
+          : readFile(path),
+      }),
+    });
+
+    const preview = await lifecycle.previewGc();
+    const sweep = await lifecycle.sweepGc();
+
+    expect(preview).toMatchObject({ executed: false, markersCreated: 0, markersRemoved: 0 });
+    expect(sweep).toMatchObject({
+      executed: false,
+      deleted: { count: 0 },
+      diagnostics: {
+        complete: false,
+        sessionFilesFailed: failure === "unreadable" ? 1 : 0,
+        errors: [{ kind: "session", path: backup }],
+      },
+    });
+    await expect(lstat(markerPath(unmarked))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(readFile(blobPath(old), "utf8")).resolves.toBe("old candidate");
+  });
+
+  it("fails closed when an indexed original directory cannot be read for backup discovery", async () => {
+    const indexedArchive = join(archiveDir, "indexed.jsonl");
+    const originalDirectory = join(root, "former-sessions");
+    const originalPath = join(originalDirectory, "original.jsonl");
+    await writeJsonl(indexedArchive, [{ type: "session" }]);
+    await writeJsonl(editBackupPath(originalPath), [{ ref: `sha256:${digest("original")}` }]);
+    await writeFile(archiveIndexPath, JSON.stringify({ sessions: [{ archivePath: indexedArchive, originalPath }] }));
+
+    const result = await service({
+      fileSystem: testFileSystem({
+        readdir: (path) => path === originalDirectory
+          ? Promise.reject(Object.assign(new Error("fixture denied access"), { code: "EACCES" }))
+          : readdir(path, { withFileTypes: true }),
+      }),
+    }).sweepGc();
+
+    expect(result).toMatchObject({
+      executed: false,
+      diagnostics: { complete: false, errors: [{ kind: "session", path: originalDirectory }] },
+    });
   });
 
   it("defaults orphan grace to 30 days", async () => {
@@ -344,6 +449,25 @@ describe("MediaStorageDiagnosticsService", () => {
     await expect(lstat(markerPath(candidate))).resolves.toBeDefined();
   });
 
+  it("uses the final sweep scan to retain media referenced by a newly discovered edit backup", async () => {
+    const candidate = await writeBlob("new backup reference", "image/png", { markerAt: "2026-01-01T00:00:00.000Z" });
+    const mediaStore = new LocalCasMediaStore({ dataDir });
+    const lifecycle = service({
+      now: () => new Date("2026-02-01T00:00:00.000Z"),
+      mediaStore: {
+        withDigestLock: (sha256, operation) => mediaStore.withDigestLock(sha256, async () => {
+          await writeJsonl(editBackupPath(join(defaultSessions, "edited.jsonl")), [{ ref: `sha256:${candidate}` }]);
+          return operation();
+        }),
+      },
+    });
+
+    const result = await lifecycle.sweepGc();
+
+    expect(result).toMatchObject({ executed: true, deleted: { count: 0 }, skippedCount: 1, errorCount: 0 });
+    await expect(readFile(blobPath(candidate), "utf8")).resolves.toBe("new backup reference");
+  });
+
   it("revalidates a put that wins before sweep and preserves the complete set", async () => {
     const bytes = Buffer.from("put wins");
     const candidate = await writeBlob(bytes.toString(), "audio/mpeg", { markerAt: "2026-01-01T00:00:00.000Z" });
@@ -444,6 +568,10 @@ async function readMarker(sha256: string): Promise<{ firstObservedAt: string }> 
     throw new Error("Test marker is malformed");
   }
   return { firstObservedAt: parsed.firstObservedAt };
+}
+
+function editBackupPath(sessionPath: string, extension = "bak"): string {
+  return `${sessionPath}.pi-web-edit-00000000-0000-4000-8000-000000000000.${extension}`;
 }
 
 function markerPath(sha256: string): string {

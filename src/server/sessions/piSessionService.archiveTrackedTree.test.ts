@@ -220,6 +220,46 @@ describe("tracked self-archive trees", () => {
     } finally { persistence.release(); await archival; await f.service.dispose(); }
   });
 
+  it("rejects an edit sharing the root's pending open before the archive reservation can be bypassed", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-web-archive-edit-"));
+    const f = fixture({ sessionDir: dir });
+    const startup = deferred();
+    const metadata = deferred();
+    const bind = vi.fn(() => startup.promise);
+    const root = f.runtime("root").session;
+    const entry = { type: "message", id: "u1", parentId: null, message: { role: "user", content: "original" } };
+    const original = `${JSON.stringify({ type: "session", version: 3, id: "root", cwd: "/workspace" })}\n${JSON.stringify(entry)}\n`;
+    root.bindExtensions = bind;
+    root.sessionManager.getBranch = () => [entry];
+    root.sessionManager.getLeafId = () => "u1";
+    f.list.mockImplementationOnce(async () => { await metadata.promise; return f.records; });
+    let archival: Promise<unknown> | undefined;
+    let editing: Promise<unknown> | undefined;
+    try {
+      await writeFile(f.path("root"), original);
+      const ref = sessionRef("root");
+      const archiveAttempt = f.service.archiveTree(ref);
+      archival = archiveAttempt;
+      const editAttempt = f.service.editMessage(ref, "u1", undefined, "changed", "u1");
+      editing = editAttempt;
+      const rejected = expect(editAttempt).rejects.toThrow("archival is in progress");
+      await vi.waitFor(() => { expect(bind).toHaveBeenCalledOnce(); });
+      startup.release();
+      await rejected;
+      await expect(readFile(f.path("root"), "utf8")).resolves.toBe(original);
+      metadata.release();
+      const result = await archiveAttempt;
+      expect(result.archived).toBe(true);
+      expect(result.sessionIds).toContain("root");
+    } finally {
+      startup.release();
+      metadata.release();
+      await Promise.allSettled([archival, editing]);
+      await f.service.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("rejects a descendant still opening without interrupting its startup", async () => {
     const f = fixture();
     const startup = deferred();

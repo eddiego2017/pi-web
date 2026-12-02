@@ -47,7 +47,7 @@ function dimensions(value: string): boolean {
   return parts.length <= 4 && parts.every((part) => DIMENSION.test(part));
 }
 
-function presentationStyle(value: string): string {
+function presentationStyle(value: string, katexArraySeparator: boolean): string {
   // Parse only this deliberately small grammar, not arbitrary CSS. In particular,
   // URLs, var(), escaped identifiers, !important and resource-bearing properties
   // cannot enter the result. KaTeX's positioning comes from its host-loaded CSS.
@@ -56,14 +56,16 @@ function presentationStyle(value: string): string {
     if (colon < 0) return [];
     const name = declaration.slice(0, colon).trim().toLowerCase();
     const content = declaration.slice(colon + 1).trim();
-    if ((DIMENSION_PROPERTIES.has(name) && dimensions(content)) || (COLOR_PROPERTIES.has(name) && COLOR.test(content))) {
+    if ((DIMENSION_PROPERTIES.has(name) && dimensions(content))
+      || (COLOR_PROPERTIES.has(name) && COLOR.test(content))
+      || (katexArraySeparator && name === "border-right-style" && /^(?:solid|dashed)$/u.test(content))) {
       return [`${name}: ${content}`];
     }
     return [];
   }).join("; ");
 }
 
-function copyPresentationAttributes(source: Element, target: Element): void {
+function copyPresentationAttributes(source: Element, target: Element, katex: boolean): void {
   for (const attribute of source.attributes) {
     const name = attribute.name.toLowerCase();
     const value = attribute.value;
@@ -71,7 +73,9 @@ function copyPresentationAttributes(source: Element, target: Element): void {
       const classes = value.split(/\s+/u).filter((part) => /^[a-z_][\w-]*$/iu.test(part) && !RESERVED_CLASSES.has(part));
       if (classes.length > 0) target.setAttribute("class", classes.join(" "));
     } else if (name === "style") {
-      const style = presentationStyle(value);
+      const katexArraySeparator = katex && source.namespaceURI === HTML_NAMESPACE
+        && source.localName === "span" && source.classList.contains("vertical-separator");
+      const style = presentationStyle(value, katexArraySeparator);
       if (style !== "") target.setAttribute("style", style);
     } else if (name === "title" || name === "aria-label" || (name === "aria-hidden" && /^(?:true|false)$/u.test(value))) {
       target.setAttribute(name, value);
@@ -112,6 +116,15 @@ function copyPresentationAttributes(source: Element, target: Element): void {
  * This constrains returned markup, not the JavaScript of an installed plugin.
  */
 export function sanitizeMarkdownExtensionHtml(html: string): string {
+  return sanitizePresentationHtml(html, false);
+}
+
+/** For host-rendered KaTeX only. Arbitrary extension HTML keeps the original policy. */
+export function sanitizeKatexHtml(html: string): string {
+  return sanitizePresentationHtml(html, true);
+}
+
+function sanitizePresentationHtml(html: string, katex: boolean): string {
   const source = document.createElement("template");
   source.innerHTML = html;
   const output = document.createElement("template");
@@ -132,7 +145,7 @@ export function sanitizeMarkdownExtensionHtml(html: string): string {
             : element.namespaceURI === SVG_NAMESPACE && SVG_ELEMENTS.has(element.localName);
         if (!allowed) continue;
         const clean = document.createElementNS(element.namespaceURI, element.localName);
-        copyPresentationAttributes(element, clean);
+        copyPresentationAttributes(element, clean, katex);
         pair.target.appendChild(clean);
         pending.push({ source: element, target: clean });
       }
