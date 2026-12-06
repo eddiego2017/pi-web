@@ -215,7 +215,7 @@ export class WorkspaceController {
     const cachedSessions = this.sessionLists.cached(machineId, workspace);
     this.activeSessionListKey = cachedSessions === undefined ? undefined : sessionListKey(machineId, workspace);
     this.sessions.clearActiveSession();
-    this.setState({ selectedWorkspace: workspace, isLoadingWorkspaces: false, ...resetWorkspaceScopedState(), sessions: cachedSessions ?? [] });
+    this.setState({ selectedWorkspace: workspace, isLoadingWorkspaces: false, ...resetWorkspaceScopedState(), sessions: cachedSessions ?? [], isLoadingSessions: cachedSessions === undefined });
     const selectionOptions = { deferChatLoading: true, updateUrl: target.updateUrl, ...(navigation === undefined ? {} : { navigation }) };
     let requestIsCurrent = () => true;
     let providerAdmitted = authority === undefined;
@@ -245,7 +245,7 @@ export class WorkspaceController {
       if (!load.isCurrent() || !isCurrent()) return;
       this.activeSessionListKey = sessionListKey(machineId, workspace);
       this.onWorkspaceSessionsLoaded(machineId, workspace.id, sessions);
-      this.setState({ sessions });
+      this.setState({ sessions, isLoadingSessions: false });
       if (cachedSession !== undefined) {
         // A deliberate session change while revalidating owns its selection.
         if (this.getState().selectedSession?.id !== cachedSession.id) return;
@@ -270,6 +270,11 @@ export class WorkspaceController {
       if (requestIsCurrent() && workspaceMutationIsCurrent(target)) reportProjectWorkspaceError(this.browserErrors, errorScope, error);
       if (providerAdmitted && requestIsCurrent() && isCurrent() && cachedSessions !== undefined && target.updateUrl !== false) this.updateUrl();
       return selectionError(error);
+    } finally {
+      // A newer selection owns the indicator even if this request finishes last.
+      if (this.isCurrentWorkspaceSelection(machineId, workspace, selectionSeq) && this.getState().isLoadingSessions) {
+        this.setState({ isLoadingSessions: false });
+      }
     }
     return undefined;
   }

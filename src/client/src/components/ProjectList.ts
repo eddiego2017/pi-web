@@ -34,6 +34,7 @@ export class ProjectList extends LitElement implements KeyboardNavigableSection 
   @property({ attribute: false }) machineId = "local";
   @property({ attribute: false }) selected?: Project;
   @property({ type: Boolean }) selectionLoading = false;
+  @property({ type: Boolean }) loading = false;
   /** Status tree of the machine these projects belong to; absent means no indicators. */
   @property({ attribute: false }) statusSnapshot: MachineStatusSnapshot | undefined;
   @property({ type: Boolean, reflect: true }) collapsible = false;
@@ -100,8 +101,9 @@ export class ProjectList extends LitElement implements KeyboardNavigableSection 
       <span class="list-reorder-status" role="status">${this.reorder.announcement}</span>
       <section data-ui-context="projects" data-collapsed=${String(this.collapsed)}>
         <h2 class="ui-toolbar">${this.renderHeading()}</h2>
+        ${this.loading ? html`<div class="list-status" role="status">${messages.t("loadingProjects")}</div>` : null}
         ${this.collapsed ? null : html`
-          <div class="list-body ui-nav-list" aria-busy=${String(this.selectionLoading)}>
+          <div class="list-body ui-nav-list" aria-busy=${String(this.loading || this.selectionLoading)}>
             ${repeat(this.projects, (project) => project.id, (project, index) => {
               const flags = this.statusSnapshot?.projects[project.id];
               const kind = statusActivityKind(flags);

@@ -10,6 +10,7 @@ export default {
   reconnecting: message<{ machine: string; detail: string; hasDetail: string }>("{machine} is unavailable; reconnecting…{hasDetail, select, yes { {detail}} other {}}", "Route reconnection banner; machine name and optional diagnostic stay unchanged"),
   exhausted: message<{ machine: string; detail: string; hasDetail: string }>("{machine} is still unavailable.{hasDetail, select, yes { {detail}} other {}}", "Route reconnection attempts exhausted; machine name and optional diagnostic stay unchanged"),
   loadingProjects: message("Loading projects…", "Session area while route projects load"),
+  retryLoading: message("Retry", "Retry loading the current project, workspace, or session list"),
   selectSession: message("Select or start a session.", "Session area with a selected workspace but no session"),
   selectWorkspace: message("Select a workspace to start a session.", "Session area with a selected project but no workspace"),
   addProject: message("Add a project to start a session.", "Session area with no projects"),

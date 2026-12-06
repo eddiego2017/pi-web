@@ -20,6 +20,8 @@ export default {
   cancel: message("Cancel", "Cancel project dialog"),
   projects: message("Projects", "Project navigation heading"),
   openingProject: message("Opening project…", "Mobile navigation while resolving a selected project's worktrees"),
+  loadingProjects: message("Loading projects…", "Projects sidebar while its initial list loads"),
+  loadingWorkspaces: message("Loading workspaces…", "Workspaces sidebar while a project's workspaces load"),
   noProject: message("No project selected", "Collapsed project navigation empty selection"),
   projectActions: message("Project actions", "Project action menu tooltip"),
   actionsFor: message<{ name: string }>("Actions for {name}", "Project actions accessible name"),

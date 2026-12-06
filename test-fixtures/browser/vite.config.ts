@@ -23,6 +23,7 @@ export default defineConfig({
         codeScroll: fileURLToPath(new URL("code-scroll.html", import.meta.url)),
         cleanup: fileURLToPath(new URL("cleanup.html", import.meta.url)),
         navigation: fileURLToPath(new URL("navigation.html", import.meta.url)),
+        loadingFeedback: fileURLToPath(new URL("loading-feedback.html", import.meta.url)),
         appTabs: fileURLToPath(new URL("app-tabs.html", import.meta.url)),
         navigationReorder: fileURLToPath(new URL("navigation-reorder.html", import.meta.url)),
         navigationTabs: fileURLToPath(new URL("navigation-tabs.html", import.meta.url)),

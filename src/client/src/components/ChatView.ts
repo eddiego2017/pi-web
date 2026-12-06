@@ -26,7 +26,6 @@ import { openTranscriptQuestion, transcriptQuestionOutcomes } from "../chatQuest
 import { ChatScrollFlows } from "../ChatScrollFlows";
 import { chatScrollScopeKey } from "../chatScrollPosition";
 import { ChatRenderKeys } from "../chatRenderKeys";
-import { adjacentMessageNavigationEntry, currentMessageNavigationEntry, messageNavigationEntries, resolveMessageNavigationEntry, type MessageNavigationEntry } from "../messageNavigator";
 import { DEFAULT_CHAT_BEHAVIORS, type ChatBehaviors } from "../chatBehaviors";
 import type { AskUserSubmission, PendingExtensionDialog, QueuedSessionMessage, SessionActivity, SessionRef, SessionStatus } from "../api";
 import type { ClosedExtensionDialog } from "../appState";
@@ -114,7 +113,6 @@ export class ChatView extends LitElement {
       this.messageMetaCache = new WeakMap();
       this.messageActionController.localizationChanged();
       this.navigationLocalizationChanged = true;
-      this.navigationMessages = undefined;
     });
   }
 
@@ -174,7 +172,6 @@ export class ChatView extends LitElement {
   @property({ type: Boolean }) queuedMessageActionPending = false;
   @state() private queuedCopyFailed = false;
   @property({ attribute: false }) onLoadMore?: () => void;
-  @property({ attribute: false }) onOpenMessageNavigator?: () => void;
   @property({ attribute: false }) onEditMessage?: (entryId: string, partIndex: number | undefined, text: string) => Promise<void> | void;
   private readonly messageEditing = new ChatMessageEditingController(() => ({
     machineId: this.machineId,
@@ -194,9 +191,6 @@ export class ChatView extends LitElement {
   @query(".chat") private chat?: HTMLDivElement;
   @query("pi-web-image-gallery-dialog") private imageGalleryDialog?: ImageGalleryDialog;
   @state() private followingLive = false;
-  @state() private currentMessageKey: string | undefined;
-  @state() private highlightedMessageKey: string | undefined;
-  private highlightTimer: ReturnType<typeof setTimeout> | undefined;
   @state() private expandedMetaKey: string | undefined;
   private readonly disclosures = new ChatDisclosureController();
   private readonly transientDisclosures = new Map<string, boolean>();
@@ -238,7 +232,6 @@ export class ChatView extends LitElement {
   private readonly onContentLayoutChanged = () => { this.scrollFlows.onViewportResize(); };
   private readonly handleScroll = () => {
     this.scrollFlows.onScroll();
-    this.updateCurrentMessage();
   };
   // Native details toggles do not bubble; capture layout changes independently
   // of the listener that remembers a group's disclosure choice.
@@ -305,7 +298,6 @@ export class ChatView extends LitElement {
 
   override disconnectedCallback(): void {
     this.scrollFlows.dispose();
-    clearTimeout(this.highlightTimer);
     this.messageActionController.reset();
     this.messageEditing.reset();
     window.removeEventListener("resize", this.onViewportResize);
@@ -316,9 +308,6 @@ export class ChatView extends LitElement {
 
   private prepareSessionUiState(): void {
     if (this.behaviors.rememberDisclosures) this.disclosures.syncSession(this.sessionId, this.machineId);
-    this.currentMessageKey = undefined;
-    this.highlightedMessageKey = undefined;
-    clearTimeout(this.highlightTimer);
     this.loadMoreRequested = false;
   }
 
@@ -330,13 +319,6 @@ export class ChatView extends LitElement {
     if (changed.has("messages")) {
       this.questionOutcomes = transcriptQuestionOutcomes(this.messages);
       this.questionIds = new Set(this.messages.flatMap((line) => line.parts.flatMap((part) => part.type === "askUserQuestion" ? [part.ask.askId] : [])));
-    }
-    if (changed.has("messages") || changed.has("messageStart")) {
-      const current = this.navigationEntryCache.find((entry) => entry.key === this.currentMessageKey);
-      const highlighted = this.navigationEntryCache.find((entry) => entry.key === this.highlightedMessageKey);
-      const entries = this.navigableEntries();
-      this.currentMessageKey = resolveMessageNavigationEntry(entries, current)?.key;
-      this.highlightedMessageKey = resolveMessageNavigationEntry(entries, highlighted)?.key;
     }
     if (changed.has("sessionId") || changed.has("machineId") || (changed.has("behaviors") && !this.behaviors.loadImages)) this.imageGalleryDialog?.close();
     if (changed.has("sessionId") || changed.has("machineId")) {
@@ -420,7 +402,6 @@ export class ChatView extends LitElement {
     }));
     return html`
       <div class=${this.behaviors.visualEffects ? "chat-wrap" : "chat-wrap plain"}>
-        ${this.renderMessageNavigation()}
         <div class="chat" @image-open=${(event: CustomEvent<ImageOpenDetail>) => { this.openImageZoom(event.detail); }}
           @scroll=${this.handleScroll}
           @toggle=${this.behaviors.followTail ? this.handleDisclosureToggle : undefined}
@@ -477,51 +458,6 @@ export class ChatView extends LitElement {
         aria-label=${chrome.t("jumpEnd")} aria-describedby="chat-follow-state" @click=${this.handleJumpEnd}>↓</button>
       <span id="chat-follow-state" class="chat-follow-state">${chrome.t("followState", { state })}</span>
     </nav>`;
-  }
-
-  private renderMessageNavigation() {
-    const entries = this.navigableEntries();
-    const current = currentMessageNavigationEntry(entries, this.followingLive ? undefined : this.currentMessageKey);
-    if (current === undefined && this.onOpenMessageNavigator === undefined) return nothing;
-    const previous = adjacentMessageNavigationEntry(entries, current?.key, -1);
-    const next = adjacentMessageNavigationEntry(entries, current?.key, 1);
-    return html`<nav class="message-navigation ui-toolbar" aria-label=${chrome.t("messageNavigation")}>
-      <button class="ui-button ui-button--compact" type="button" aria-label=${chrome.t("previousMessage")} ?disabled=${previous === undefined} @click=${() => { if (previous !== undefined) this.navigateToMessage(previous); }}>↑</button>
-      <button class="ui-button ui-button--compact" type="button" ?disabled=${this.onOpenMessageNavigator === undefined || !this.historyReady} aria-label=${chrome.t("jumpMessage")} @click=${() => { this.onOpenMessageNavigator?.(); }}>${current?.position ?? 0} / ${entries.length}${this.hasMore ? "+" : ""} ▾</button>
-      <button class="ui-button ui-button--compact" type="button" aria-label=${chrome.t("nextMessage")} ?disabled=${next === undefined} @click=${() => { if (next !== undefined) this.navigateToMessage(next); }}>↓</button>
-    </nav>`;
-  }
-
-  currentNavigableMessage(): MessageNavigationEntry | undefined {
-    return currentMessageNavigationEntry(this.navigableEntries(), this.followingLive ? undefined : this.currentMessageKey);
-  }
-
-  navigateToMessage(target: MessageNavigationEntry): void {
-    // A dialog may outlive a prepend, branch refresh, or stream finalization.
-    // Resolve identity again, never act on the captured display offset.
-    const entry = resolveMessageNavigationEntry(this.navigableEntries(), target);
-    const article = entry === undefined ? undefined : Array.from(this.renderRoot.querySelectorAll<HTMLElement>("[data-message-navigation-key]"))
-      .find((element) => element.dataset["messageNavigationKey"] === entry.key);
-    if (entry === undefined || article === undefined || this.chat === undefined) return;
-    this.scrollFlows.onUpIntent();
-    this.currentMessageKey = entry.key;
-    const top = article.getBoundingClientRect().top - this.chat.getBoundingClientRect().top + this.chat.scrollTop - this.chat.clientHeight * .15;
-    this.chat.scrollTop = Math.max(0, top);
-    this.highlightedMessageKey = entry.key;
-    clearTimeout(this.highlightTimer);
-    this.highlightTimer = setTimeout(() => { this.highlightedMessageKey = undefined; }, 1400);
-  }
-
-  private updateCurrentMessage(): void {
-    if (this.chat === undefined) return;
-    if (this.followingLive) {
-      this.currentMessageKey = undefined;
-      return;
-    }
-    const top = this.chat.getBoundingClientRect().top;
-    const articles = Array.from(this.renderRoot.querySelectorAll<HTMLElement>("[data-message-navigation-key]"));
-    const current = articles.find((article) => article.getBoundingClientRect().bottom > top) ?? articles.at(-1);
-    this.currentMessageKey = current?.dataset["messageNavigationKey"];
   }
 
   private groupedMessages(): ChatGroup[] {
@@ -661,26 +597,6 @@ export class ChatView extends LitElement {
     return Math.max(this.messageEnd, this.messageStart + this.messages.length);
   }
 
-  private navigationMessages: ChatLine[] | undefined;
-  private navigationStart = 0;
-  private navigationEntryCache: MessageNavigationEntry[] = [];
-  private navigationKeyCache = new Map<number, string>();
-
-  private navigableEntries(): MessageNavigationEntry[] {
-    if (this.navigationMessages !== this.messages || this.navigationStart !== this.messageStart) {
-      this.navigationMessages = this.messages;
-      this.navigationStart = this.messageStart;
-      this.navigationEntryCache = messageNavigationEntries(this.messages, this.messageStart);
-      this.navigationKeyCache = new Map(this.navigationEntryCache.map((entry) => [entry.index, entry.key]));
-    }
-    return this.navigationEntryCache;
-  }
-
-  private navigationKeys(): ReadonlyMap<number, string> {
-    this.navigableEntries();
-    return this.navigationKeyCache;
-  }
-
   private transcriptRenderContext(): TranscriptRenderContext {
     const workspace = this.workspaceContext?.machineId === this.machineId ? this.workspaceContext : undefined;
     if (this.rendererScope?.machineId !== this.machineId || this.rendererScope.sessionId !== this.sessionId
@@ -701,10 +617,6 @@ export class ChatView extends LitElement {
       rendererScope: this.rendererScope,
       workspaceContext: this.workspaceContext,
       anchors: { message: chatMessageAnchorKey, event: chatEventAnchorKey },
-      navigation: {
-        key: (index) => this.navigationKeys().get(index),
-        highlightedKey: this.highlightedMessageKey,
-      },
       disclosure: {
         isOpen: (key, defaultOpen) => this.isDisclosureOpen(key, defaultOpen),
         toggle: (key, event, defaultOpen) => { this.onDisclosureToggle(key, event, defaultOpen); },

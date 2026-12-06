@@ -353,9 +353,9 @@ export class SessionList extends LitElement implements KeyboardNavigableSection 
     return html`
       <section data-ui-context="sessions" data-collapsed=${this.collapsed}>
         ${this.renderHeading(tree.currentRows.length + tree.archivedRows.length, tree.currentSelectableSessions, unreadCount)}
+        ${this.loading ? html`<div class="list-status" role="status">${sessionNavigationMessages.t("loadingSessions")}</div>` : null}
         ${this.collapsed ? null : html`
           <div class="list-body ui-nav-list" aria-busy=${String(this.loading)}>
-            ${this.loading ? html`<div class="list-status" role="status">${sessionNavigationMessages.t("loadingSessions")}</div>` : null}
             ${this.renderCurrentSelectionToolbar(tree.currentSelectableSessions)}
             ${this.startingCount > 0 ? this.renderStartingSession() : null}
             ${pinnedRowCount > 0 ? html`<h2 class="subheading pin-heading">${sessionNavigationMessages.t("pinned")}</h2>` : null}

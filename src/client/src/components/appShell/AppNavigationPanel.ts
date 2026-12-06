@@ -45,6 +45,8 @@ export class AppNavigationPanel extends LitElement {
   @property({ attribute: false }) workspaces: Workspace[] = [];
   @property({ attribute: false }) selectedWorkspace?: Workspace;
   @property({ attribute: false }) sessions: SessionInfo[] = [];
+  @property({ type: Boolean }) projectsLoading = false;
+  @property({ type: Boolean }) workspacesLoading = false;
   @property({ type: Boolean }) projectSelectionLoading = false;
   @property({ type: Boolean }) sessionsLoading = false;
   @property({ attribute: false }) selectedSession?: SessionInfo;
@@ -265,6 +267,7 @@ export class AppNavigationPanel extends LitElement {
         style=${styleMap(this.sectionSizeStyle("projects"))}
         ?data-manual-size=${!this.compact && this.sectionSizes.height("projects") !== undefined}
         .projects=${this.projects}
+        .loading=${this.projectsLoading}
         .machineId=${this.selectedMachine?.id ?? "local"}
         .selected=${this.selectedProject}
         .selectionLoading=${this.projectSelectionLoading}
@@ -295,6 +298,7 @@ export class AppNavigationPanel extends LitElement {
         .workspaceRemovalStatuses=${this.workspaceRemovalStatuses}
         .collapsible=${this.collapsible}
         .collapsed=${this.workspacesCollapsed}
+        .loading=${this.workspacesLoading}
         .workspaceLabelItems=${this.workspaceLabelItems}
         .onToggleCollapsed=${this.childCallbacks.toggleWorkspaces}
         .onSelect=${this.childCallbacks.selectWorkspace}

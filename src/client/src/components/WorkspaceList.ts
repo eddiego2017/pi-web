@@ -111,6 +111,8 @@ export class WorkspaceList extends LitElement implements KeyboardNavigableSectio
     return focusSelectedOrFirstSelectableRow(this.renderRoot, { fallbackSelector: ".section-toggle" });
   }
 
+  @property({ type: Boolean }) loading = false;
+
   override render() {
     return html`
       <section data-ui-context="workspaces" data-collapsed=${String(this.collapsed)}>
@@ -118,8 +120,9 @@ export class WorkspaceList extends LitElement implements KeyboardNavigableSectio
           ${this.renderHeading()}
           ${this.createAction === undefined ? null : html`<span class="ui-toolbar-group"><button type="button" class="ui-button ui-button--icon" title=${this.createAction.title} aria-label=${this.createAction.title} @click=${() => { void this.createAction?.run(); }}>+</button></span>`}
         </h2>
+        ${this.loading ? html`<div class="list-status" role="status">${messages.t("loadingWorkspaces")}</div>` : null}
         ${this.collapsed ? null : html`
-          <div class="list-body ui-nav-list">
+          <div class="list-body ui-nav-list" aria-busy=${String(this.loading)}>
             ${repeat(this.workspaces, (workspace) => workspace.id, (workspace, index) => {
               const label = workspacePrimaryLabel(workspace);
               const items = this.workspaceLabelItems(workspace);

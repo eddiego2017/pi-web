@@ -4,7 +4,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { initialAppState, type AppState } from "../appState";
 import { tabsApi, type AppTabsSnapshot } from "../api";
 import { readRoute, type ParsedAppRoute } from "../route";
-import { messageNavigationEntries, type MessageNavigationEntry } from "../messageNavigator";
 import { AppTabStore, type AppTab, type AppTabLocation, type AppTabsState } from "../openSessionTabs";
 import { SessionController } from "../controllers/sessionController";
 import { machineSessionKey } from "../machineKeys";
@@ -31,55 +30,6 @@ afterEach(async () => {
 });
 
 describe("PiWebApp cross-device app-tab wiring", () => {
-  it("retires a pending message index when switching tabs of the same session", async () => {
-    const app = await createApp();
-    selectSessionState(app);
-    const first = tab("first", "one");
-    const second = tab("second", "one");
-    applyAppTabsState(app, { tabs: [first, second], activeTabId: first.id });
-    const sessions: unknown = Reflect.get(app, "sessions");
-    if (!(sessions instanceof SessionController)) throw new Error("Missing session controller");
-    let finish!: (complete: boolean) => void;
-    vi.spyOn(sessions, "loadAllMessages").mockReturnValue(new Promise<boolean>((resolve) => { finish = resolve; }));
-    const open: unknown = Reflect.get(app, "openMessageNavigator");
-    if (typeof open !== "function") throw new Error("Missing message navigator");
-    const loading: unknown = open.call(app);
-    expect(Reflect.get(app, "messageNavigatorOpen")).toBe(true);
-    expect(Reflect.get(app, "messageNavigatorLoading")).toBe(true);
-
-    applyAppTabsState(app, { tabs: [first, second], activeTabId: second.id });
-    finish(false);
-    await loading;
-
-    expect(Reflect.get(app, "messageNavigatorOpen")).toBe(false);
-    expect(Reflect.get(app, "messageNavigatorLoading")).toBe(false);
-    expect(Reflect.get(app, "messageNavigatorIncomplete")).toBe(false);
-  });
-
-  it("retires a delayed message jump even after switching away and back to the same tab", async () => {
-    const app = await createApp();
-    selectSessionState(app);
-    const first = tab("first", "one");
-    const second = tab("second", "one");
-    applyAppTabsState(app, { tabs: [first, second], activeTabId: first.id });
-    let finish!: (complete: boolean) => void;
-    Object.defineProperty(app, "updateComplete", { configurable: true, value: new Promise<boolean>((resolve) => { finish = resolve; }) });
-    const navigateToMessage = vi.fn<(entry: MessageNavigationEntry) => void>();
-    Object.defineProperty(app, "chatView", { configurable: true, value: { updateComplete: Promise.resolve(true), navigateToMessage } });
-    const entry = messageNavigationEntries([{ entryId: "prompt", role: "user", parts: [{ type: "text", text: "Prompt" }] }])[0];
-    if (entry === undefined) throw new Error("Missing message target");
-    const pick: unknown = Reflect.get(app, "handlePickNavigableMessage");
-    if (typeof pick !== "function") throw new Error("Missing navigator selection boundary");
-    const jumping: unknown = pick.call(app, entry);
-
-    applyAppTabsState(app, { tabs: [first, second], activeTabId: second.id });
-    applyAppTabsState(app, { tabs: [first, second], activeTabId: first.id });
-    finish(true);
-    await jumping;
-
-    expect(navigateToMessage).not.toHaveBeenCalled();
-  });
-
   it("cancels finder work when switching tabs without closing unrelated overlays", async () => {
     const app = await createApp();
     const first = tab("first", "one");

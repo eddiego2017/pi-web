@@ -38,6 +38,7 @@ export interface AppState {
   startingSessionCount: number;
   isLoadingProjects: boolean;
   isLoadingWorkspaces: boolean;
+  isLoadingSessions: boolean;
   selectedProject: Project | undefined;
   selectedWorkspace: Workspace | undefined;
   selectedSession: SessionInfo | undefined;
@@ -110,6 +111,7 @@ export type AuthDialogState =
 
 export type WorkspaceScopedStateReset = Pick<AppState,
   | "sessions"
+  | "isLoadingSessions"
   | "sessionLoadError"
   | "clientQueuedSessionMessages"
   | "startingSessionCount"
@@ -121,6 +123,7 @@ export type WorkspaceScopedStateReset = Pick<AppState,
 export function resetWorkspaceScopedState(): WorkspaceScopedStateReset {
   return {
     sessions: [],
+    isLoadingSessions: false,
     sessionLoadError: undefined,
     clientQueuedSessionMessages: {},
     startingSessionCount: 0,
@@ -152,6 +155,7 @@ export function initialAppState(): AppState {
     startingSessionCount: 0,
     isLoadingProjects: false,
     isLoadingWorkspaces: false,
+    isLoadingSessions: false,
     selectedProject: undefined,
     selectedWorkspace: undefined,
     selectedSession: undefined,

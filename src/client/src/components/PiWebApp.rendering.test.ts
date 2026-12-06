@@ -24,7 +24,6 @@ import { PiWebApp } from "./PiWebApp";
 import { themeStylesheetFetch } from "./themeStylesheetFetch.testSupport";
 import * as themeCatalogApi from "../themeCatalog";
 import { ChatView } from "./ChatView";
-import { MessageNavigatorDialog } from "./MessageNavigatorDialog";
 import { ConversationLayout } from "./ConversationLayout";
 import type { ActionPalette } from "./ActionPalette";
 import { FormattedText } from "./FormattedText";
@@ -91,58 +90,23 @@ afterEach(async () => {
 });
 
 describe("application rendering boundaries", () => {
-  it("wires the message index through loading, retry and durable jump selection", async () => {
-    const app = await mountApp({
-      selectedWorkspace: workspace, selectedSession: session, sessions: [session], mainView: "chat",
-      messages: [{ entryId: "prompt", role: "user", parts: [{ type: "text", text: "Prompt" }] }],
-    });
-    await settle(app);
-    const controller: unknown = Reflect.get(app, "sessions");
-    const chat = app.renderRoot.querySelector("chat-view");
-    if (!(controller instanceof SessionController) || !(chat instanceof ChatView)) throw new Error("Expected conversation owners");
-    let finish!: (complete: boolean) => void;
-    const pending = new Promise<boolean>((resolve) => { finish = resolve; });
-    const load = vi.spyOn(controller, "loadAllMessages").mockReturnValueOnce(pending).mockResolvedValueOnce(true);
-    const jump = vi.spyOn(chat, "navigateToMessage");
-    chat.onOpenMessageNavigator?.();
-    await settle(app);
-    const dialog = app.renderRoot.querySelector("message-navigator-dialog");
-    if (!(dialog instanceof MessageNavigatorDialog)) throw new Error("Expected message navigator");
-    expect(dialog.loading).toBe(true);
-    finish(false);
-    await settle(app);
-    expect(dialog.loading).toBe(false);
-    expect(dialog.incomplete).toBe(true);
-    dialog.onRetry?.();
-    await settle(app);
-    expect(load).toHaveBeenCalledTimes(2);
-    expect(dialog.incomplete).toBe(false);
-    const entry = dialog.entries[0];
-    if (entry === undefined) throw new Error("Expected durable message target");
-    dialog.onPick?.(entry);
-    await settle(app);
-    expect(app.renderRoot.querySelector("message-navigator-dialog")).toBeNull();
-    expect(jump).toHaveBeenCalledExactlyOnceWith(entry);
-  });
-
-  it("does not reopen a dismissed message index when its history read finishes", async () => {
+  it("shows loading for a cold conversation, not for cached text or a failed read", async () => {
     const app = await mountApp({ selectedWorkspace: workspace, selectedSession: session, sessions: [session], mainView: "chat" });
     await settle(app);
-    const controller: unknown = Reflect.get(app, "sessions");
-    const chat = app.renderRoot.querySelector("chat-view");
-    if (!(controller instanceof SessionController) || !(chat instanceof ChatView)) throw new Error("Expected conversation owners");
-    let finish!: (complete: boolean) => void;
-    const pending = new Promise<boolean>((resolve) => { finish = resolve; });
-    vi.spyOn(controller, "loadAllMessages").mockReturnValue(pending);
-    chat.onOpenMessageNavigator?.();
+    const loading = () => [...(app.shadowRoot?.querySelectorAll('[role="status"]') ?? [])]
+      .some((node) => node.textContent === appFeedbackMessages.t("loadingConversation"));
+    expect(loading()).toBe(true);
+    patchState(app, { messages: [{ role: "user", parts: [{ type: "text", text: "Cached text" }] }] });
     await settle(app);
-    const dialog = app.renderRoot.querySelector("message-navigator-dialog");
-    if (!(dialog instanceof MessageNavigatorDialog)) throw new Error("Expected message navigator");
-    dialog.onClose?.();
+    expect(loading()).toBe(false);
+    patchState(app, { messages: [], sessionLoadError: "History lookup failed" });
     await settle(app);
-    finish(true);
+    expect(loading()).toBe(false);
+    const chat = app.shadowRoot?.querySelector("chat-view");
+    expect(chat?.shadowRoot?.querySelector('[role="alert"]')?.textContent).toContain("History lookup failed");
+    patchState(app, { sessionLoadError: undefined, conversationRefreshedAt: Date.now() });
     await settle(app);
-    expect(app.renderRoot.querySelector("message-navigator-dialog")).toBeNull();
+    expect(loading()).toBe(false);
   });
 
   it("places sustained stale-chat feedback above the conversation, outside the composer, and hides it after recovery", async () => {

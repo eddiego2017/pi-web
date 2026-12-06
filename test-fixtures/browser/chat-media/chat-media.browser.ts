@@ -201,7 +201,7 @@ test("CAS ChatMedia playback resolves, advances and seeks without sharing player
     .toEqual({ paused: true, time: pausedTime });
 });
 
-test("native CAS audio playback survives identity handoff, navigation, same-session tab retirement, prepend and neighbor completion", async ({ page, mediaRequests }) => {
+test("native CAS audio playback survives identity handoff, same-session tab retirement, prepend and neighbor completion", async ({ page, mediaRequests }) => {
   await page.goto("index.html?retention");
   await expect(page.locator("body")).toHaveAttribute("data-ready", "true");
   const chat = page.locator("chat-view");
@@ -214,7 +214,6 @@ test("native CAS audio playback survives identity handoff, navigation, same-sess
   expect(await article.getAttribute("data-scroll-anchor-id")).toBeNull();
   const initial = await page.evaluate(() => window.chatMediaRetention.state());
   expect(initial.messages.find((line) => line.mediaToolCallIds !== undefined)?.entryId).toBeUndefined();
-  expect(initial.current?.streamId).toBe("retention-neighbor");
 
   const play = page.getByRole("button", { name: "Play recording 1", exact: true });
   await play.click();
@@ -270,50 +269,28 @@ test("native CAS audio playback survives identity handoff, navigation, same-sess
     const handedOff = await page.evaluate(() => window.chatMediaRetention.state());
     expect(handedOff.messages.find((line) => line.role === "tool")).toMatchObject({ entryId: "retention-call", toolResultEntryId: "cas-first" });
     expect(handedOff.messages.find((line) => line.mediaToolCallIds !== undefined)).toMatchObject({ entryId: "cas-first", mediaToolCallIds: ["call-cas-first"] });
-    expect(handedOff.capturedTarget?.entryId).toBe("cas-first");
     await expect(article).toHaveAttribute("data-scroll-anchor-id", 'm:["cas-first","assistant","message"]');
-
-    await page.evaluate(() => window.chatMediaRetention.navigateToMedia());
-    await expectPlaybackRetained("ChatView navigation");
-    const selected = await page.evaluate(() => window.chatMediaRetention.state().current);
-    expect(selected?.entryId).toBe("cas-first");
-    await expect(article).toHaveAttribute("data-message-navigation-key", selected?.key ?? "missing-selection");
-    await expect(article).toHaveClass(/navigation-highlight/u);
 
     await page.evaluate(() => window.chatMediaRetention.retireTab());
     await expectPlaybackRetained("same-session scrollKey retirement");
     const retired = await page.evaluate(() => window.chatMediaRetention.state());
     expect(retired.sessionId).toBe(initial.sessionId);
     expect(retired.scrollKey).not.toBe(initial.scrollKey);
-    expect(retired.current?.streamId).toBe("retention-neighbor");
-    await expect(chat.locator(".navigation-highlight")).toHaveCount(0);
 
-    await page.evaluate(() => window.chatMediaRetention.navigateToMedia());
-    await expectPlaybackRetained("reselection in the same-session tab");
-    expect(await page.evaluate(() => window.chatMediaRetention.state().current?.entryId)).toBe("cas-first");
     await page.evaluate(() => window.chatMediaRetention.prependHistory());
     await expectPlaybackRetained("history prepend");
     const prepended = await page.evaluate(() => window.chatMediaRetention.state());
     expect(prepended.messageStart).toBeLessThan(initial.messageStart);
     expect(prepended.messages[0]?.entryId).toBe("retention-earlier");
-    expect(prepended.current?.entryId).toBe("cas-first");
-    await page.evaluate(() => window.chatMediaRetention.navigateToMedia());
-    await expectPlaybackRetained("captured navigator target after prepend");
-    const navigated = await page.evaluate(() => window.chatMediaRetention.state());
-    expect(navigated.current?.entryId).toBe("cas-first");
-    expect(navigated.current?.key).toBe(handedOff.capturedTarget?.key);
-    expect(navigated.current?.index).toBeGreaterThan(handedOff.capturedTarget?.index ?? Number.POSITIVE_INFINITY);
 
     await page.evaluate(() => window.chatMediaRetention.completeNeighbor());
     await expectPlaybackRetained("neighbor message.end");
     const completed = await page.evaluate(() => window.chatMediaRetention.state());
     expect(completed.messages.find((line) => line.streamId === "retention-neighbor")?.parts).toEqual([{ type: "text", text: "Finished", partIndex: 0 }]);
-    expect(completed.current?.entryId).toBe("cas-first");
     await page.evaluate(() => window.chatMediaRetention.handoffNeighbor());
     await expectPlaybackRetained("neighbor message.identity");
     const finalized = await page.evaluate(() => window.chatMediaRetention.state());
     expect(finalized.messages.find((line) => line.streamId === "retention-neighbor")?.entryId).toBe("retention-reply");
-    expect(finalized.current?.entryId).toBe("cas-first");
     await expect(player).toHaveCount(1);
     expect(new Set(mediaRequests)).toEqual(new Set([`${origin}${blobPrefix}${audioHash}`]));
   } finally {

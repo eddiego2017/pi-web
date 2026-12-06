@@ -49,10 +49,6 @@ export interface TranscriptRenderContext {
     message: (index: number, message: ChatLine) => string | undefined;
     event: (index: number, message: ChatLine) => string | undefined;
   };
-  navigation: {
-    key: (index: number) => string | undefined;
-    highlightedKey: string | undefined;
-  };
   disclosure: {
     isOpen: (key: string, defaultOpen: boolean) => boolean;
     toggle: (key: string, event: Event, defaultOpen: boolean) => void;
@@ -81,7 +77,7 @@ export function renderMessage(context: TranscriptRenderContext, message: ChatLin
     const conversationClass = hasHeader && (message.role === "user" || message.role === "assistant") ? " conversation-message conversation-layout chat-message" : "";
     const body = html`${message.parts.map((part, partIndex) => renderPart(context, part, message, index, partIndex))}`;
     return html`
-      <article class=${`${hasHeader ? `msg ${message.role}${conversationClass}` : shellClass} ui-transcript-surface${context.navigation.key(index) !== undefined && context.navigation.key(index) === context.navigation.highlightedKey ? " navigation-highlight" : ""}`} data-message-navigation-key=${context.navigation.key(index) ?? nothing} data-speaker=${conversationClass !== "" ? message.role : nothing} data-index=${index} data-scroll-anchor-id=${context.anchors.message(index, message) ?? nothing}>
+      <article class=${`${hasHeader ? `msg ${message.role}${conversationClass}` : shellClass} ui-transcript-surface`} data-speaker=${conversationClass !== "" ? message.role : nothing} data-index=${index} data-scroll-anchor-id=${context.anchors.message(index, message) ?? nothing}>
         ${hasHeader ? renderFramedMessage(context, message, String(index), index, entryActionHeaders, body, {
           actionPlacement: conversationClass !== "" ? "corner" : "header", conversation: conversationClass !== "",
         }) : body}

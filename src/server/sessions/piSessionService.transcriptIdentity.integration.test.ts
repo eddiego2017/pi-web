@@ -10,7 +10,6 @@ import { normalizeMessages } from "../../client/src/chatMessages.js";
 import { groupChatMessages } from "../../client/src/chatGroups.js";
 import { applyTranscriptEvent } from "../../client/src/chatTranscript.js";
 import type { ChatLine } from "../../client/src/chatTypes.js";
-import { messageNavigationEntries, resolveMessageNavigationEntry } from "../../client/src/messageNavigator.js";
 import { parseSessionSocketEvent } from "../../client/src/sessionSocket.js";
 import { SessionEventHub, type RealtimeSocket } from "../realtime/sessionEventHub.js";
 import { PiSessionService, type PiSessionRuntime } from "./piSessionService.js";
@@ -19,7 +18,7 @@ import { createTestModelRuntime, emptyArchiveStore, runtimeCreator, sessionGatew
 // Real SDK subscriptions, appends, hub serialization and service snapshots;
 // only provider transport and runtime construction are injected.
 describe("native transcript identity handoff", () => {
-  it("retains selections, tool-image and CAS result identities across live completion and snapshot replacement", async () => {
+  it("retains assistant, tool-image and CAS result identities across live completion and snapshot replacement", async () => {
     const directory = await mkdtemp(join(tmpdir(), "pi-web-transcript-identity-"));
     const modelRuntime = await createTestModelRuntime();
     await modelRuntime.setRuntimeApiKey("anthropic", "isolated-test-key");
@@ -79,7 +78,7 @@ describe("native transcript identity handoff", () => {
     const nativeAppends: unknown[] = [];
     const nativeEndWasPersisted: boolean[] = [];
     let live: ChatLine[] = [];
-    const provisional: ReturnType<typeof messageNavigationEntries> = [];
+    const provisional: ChatLine[] = [];
     const socket: RealtimeSocket = {
       OPEN: 1, readyState: 1, terminate() { /* no transport to close */ }, on() { /* fixture lifetime */ },
       send(payload) {
@@ -87,7 +86,7 @@ describe("native transcript identity handoff", () => {
         if (event === undefined) throw new Error("Invalid producer frame");
         events.push(event);
         live = applyTranscriptEvent(live, event) ?? live;
-        if (event.type === "assistant.start") provisional.push(...messageNavigationEntries(live).filter((entry) => entry.streamId !== undefined && entry.entryId === undefined));
+        if (event.type === "assistant.start") provisional.push(...live.filter((line) => line.streamId !== undefined && line.entryId === undefined));
       },
     };
     const observe = session.subscribe((event) => {
@@ -106,16 +105,14 @@ describe("native transcript identity handoff", () => {
       const ref = { id: session.sessionId, cwd: directory };
       const snapshot = await service.transcriptSnapshot(ref);
       const page = await service.messages(ref);
-      const durable = messageNavigationEntries(normalizeMessages(snapshot.page.messages));
-      const firstTarget = provisional.find((entry) => entry.preview === "Repeated reply");
-      expect(firstTarget).toBeDefined();
-      const first = resolveMessageNavigationEntry(durable, firstTarget);
-      expect(first).toMatchObject({ projection: 0, streamId: firstTarget?.streamId });
-      expect(first?.entryId).toBeDefined();
-      expect(first?.entryId).not.toBe(durable.at(-1)?.entryId);
-      expect(resolveMessageNavigationEntry(messageNavigationEntries(live), firstTarget)?.entryId).toBe(first?.entryId);
-      expect(messageNavigationEntries(live).filter((entry) => entry.role === "assistant").map((entry) => entry.key))
-        .toEqual(durable.filter((entry) => entry.role === "assistant").map((entry) => entry.key));
+      const assistantTextIdentities = (lines: ChatLine[]) => lines.flatMap((line) =>
+        line.role === "assistant" && line.parts.some((part) => part.type === "text") ? [{ streamId: line.streamId, entryId: line.entryId }] : []);
+      const durable = assistantTextIdentities(normalizeMessages(snapshot.page.messages));
+      expect(durable).toHaveLength(3);
+      expect(new Set(durable.map((line) => line.entryId)).size).toBe(3);
+      expect(durable.every((line) => line.entryId !== undefined && line.streamId !== undefined)).toBe(true);
+      expect(durable.map((line) => line.streamId)).toEqual([...new Set(provisional.map((line) => line.streamId))]);
+      expect(assistantTextIdentities(live)).toEqual(durable);
       expect(page.messages).toEqual(snapshot.page.messages);
       expect(snapshot.partial).toBeNull();
       expect(snapshot.tools).toEqual([]);
