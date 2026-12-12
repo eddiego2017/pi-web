@@ -1,10 +1,12 @@
 import { argumentSummaryPresentation, summarizeArgs } from "./chatPresentation";
+import { sessionMessagePresentation } from "./chatSessionMessages";
+import { trailingTranscriptQuestion } from "./chatQuestions";
 import { ASK_USER_ANSWERS_CUSTOM_TYPE } from "../../shared/apiTypes";
 import { chatMediaFromToolDetails } from "../../shared/chatMedia";
 import { parseImageMediaReferences } from "../../shared/mediaReferences";
 import { parseAskUserOutcome, parseAskUserRequest } from "./api/parsers";
 import { isSessionMediaId, validImageDimensions } from "../../shared/sessionMedia";
-import type { ChatLine, ChatPart, ToolExecutionPart, ToolPreview } from "./chatTypes";
+import type { ChatFallbackPart, ChatLine, ChatPart, ToolExecutionPart, ToolPreview } from "./chatTypes";
 
 export { summarizeArgs } from "./chatPresentation";
 
@@ -12,14 +14,15 @@ export function normalizeMessages(messages: unknown[]): ChatLine[] {
   const lines: ChatLine[] = [];
   for (const message of messages) {
     const normalized = normalizeMessage(message);
-    if (normalized.every((line) => line.parts.length === 0) && getString(message, "role") !== undefined
-      && lines.at(-1)?.parts.at(-1)?.type === "askUserQuestion") {
-      // Even a non-visible conversation entry closes the preceding question.
+    if (normalized.every((line) => line.parts.length === 0) && trailingTranscriptQuestion(lines) !== undefined) {
       const emptyLine = normalized[0] ?? withMessageMeta({ role: normalizeRole(getString(message, "role")), parts: [] }, message);
-      lines.push({ ...emptyLine, parts: [{ type: "empty" }] });
-    } else {
-      lines.push(...normalized);
+      if (emptyLine.role === "user" || emptyLine.role === "assistant" || emptyLine.role === "tool" || emptyLine.role === "skill") {
+        // Even a non-visible conversation entry closes the preceding question.
+        lines.push({ ...emptyLine, parts: [{ type: "empty" }] });
+        continue;
+      }
     }
+    lines.push(...normalized);
   }
   return coalesceToolExecutions(lines).filter((message) => message.parts.length > 0);
 }
@@ -73,6 +76,7 @@ export function appendThinking(messages: ChatLine[], text: string): ChatLine[] {
 }
 
 export function normalizeMessage(message: unknown): ChatLine[] {
+  if (getString(message, "role") === "custom" && getBoolean(message, "display") === false) return [];
   if (isChatLine(message)) {
     if (!message.parts.some((part) => getString(part, "type") === "image")) return [message];
     return [{ ...message, parts: message.parts.flatMap((part) => getString(part, "type") === "image" ? normalizeImage(part) : [part]) }];
@@ -80,7 +84,21 @@ export function normalizeMessage(message: unknown): ChatLine[] {
   if (getString(message, "role") === "bashExecution") return [withMessageMeta(normalizeBashExecution(message), message)];
   const rawRole = getString(message, "role");
   const role = normalizeRole(rawRole);
-  const contentParts = normalizeContent(getProperty(message, "content"), message);
+  const content = getProperty(message, "content");
+  const contentParts = normalizeContent(content, message);
+  const customType = getString(message, "customType");
+  // Preserve every typed custom message; specialized host presentation stays
+  // in the fallback without restricting plugin selection.
+  if (rawRole === "custom" && customType !== undefined) {
+    const details = getProperty(message, "details");
+    const presentation = sessionMessagePresentation(customType, content, details);
+    return [withMessageMeta({ role: "system", parts: [{
+      type: "customMessage", customType, content,
+      ...(details === undefined ? {} : { details }),
+      parts: contentParts.filter((part) => part.type !== "empty").map((part) =>
+        part.type === "text" && presentation !== undefined ? { ...part, displayText: presentation.body } : part),
+    }] }, message)];
+  }
   const supersededRecord = rawRole === "toolResult"
     ? askUserRecordFromToolDetails(getString(message, "toolName") ?? "", getProperty(message, "details"))
     : undefined;
@@ -222,7 +240,7 @@ function normalizeRole(role: unknown): ChatLine["role"] {
   return "system";
 }
 
-function normalizeContent(content: unknown, message: unknown): ChatPart[] {
+function normalizeContent(content: unknown, message: unknown): ChatFallbackPart[] {
   const askUserRecord = askUserRecordPart(message);
   if (askUserRecord !== undefined) return [askUserRecord];
   // Preserve SDK content indexes before filtering, tool coalescing or CAS splits.
@@ -235,7 +253,7 @@ function normalizeContent(content: unknown, message: unknown): ChatPart[] {
   }
   if (!Array.isArray(content)) return objectFallback(content);
 
-  return content.flatMap((part, partIndex): ChatPart[] => {
+  return content.flatMap((part, partIndex): ChatFallbackPart[] => {
     const type = getString(part, "type");
     const text = getString(part, "text");
     const displayText = getString(part, "displayText");
@@ -261,7 +279,7 @@ function normalizeContent(content: unknown, message: unknown): ChatPart[] {
     : part);
 }
 
-function normalizeImage(part: unknown): ChatPart[] {
+function normalizeImage(part: unknown): ChatFallbackPart[] {
   const mimeType = getString(part, "mimeType");
   const mediaId = getProperty(part, "mediaId");
   const dimensions = validImageDimensions(getProperty(part, "width"), getProperty(part, "height"));
@@ -311,13 +329,13 @@ function parsedAskUserRecord(value: unknown): Extract<ChatPart, { type: "askUser
   }
 }
 
-function referenceTextParts(text: string, displayText?: string, partIndex?: number): ChatPart[] {
+function referenceTextParts(text: string, displayText?: string, partIndex?: number): ChatFallbackPart[] {
   const references = parseImageMediaReferences(text);
   const editableIndex = partIndex === undefined ? {} : { partIndex };
   if (references.length === 0) return [{ type: "text", text, ...editableIndex, ...(displayText === undefined ? {} : { displayText }) }];
   // Media display fragments must still edit the complete canonical text block.
   const editing = partIndex === undefined ? {} : { partIndex, editText: text };
-  const parts: ChatPart[] = [];
+  const parts: ChatFallbackPart[] = [];
   let cursor = 0;
   for (const reference of references) {
     const before = text.slice(cursor, reference.start);
@@ -390,7 +408,7 @@ function coalesceToolExecutions(lines: ChatLine[]): ChatLine[] {
           pendingTools.delete(part.toolCallId ?? "");
           // Coalescing must not erase a later conversation entry and reopen an
           // earlier question. The question itself always stays at result position.
-          if (result.at(-1)?.parts.at(-1)?.type === "askUserQuestion"
+          if (trailingTranscriptQuestion(result) !== undefined
             && !line.parts.some((item) => item.type === "askUserQuestion" || item.type === "askUserRecord")) {
             passthroughParts.push({ type: "toolResultBoundary", ...(part.toolCallId === undefined ? {} : { toolCallId: part.toolCallId }) });
           }
@@ -474,7 +492,7 @@ export function previewFromDetails(details: unknown): ToolPreview | undefined {
   };
 }
 
-function objectFallback(value: unknown): ChatPart[] {
+function objectFallback(value: unknown): ChatFallbackPart[] {
   if (value == null) return [];
   if (typeof value === "object") return [{ type: "text", text: summarizeArgs(value), presentation: { kind: "arguments", args: value } }];
   return [{ type: "text", text: stringifyPrimitive(value) }];

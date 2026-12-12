@@ -39,7 +39,15 @@ class AppTabsFixture extends LitElement {
   ];
 
   async refresh(): Promise<void> {
-    await this.store.refresh();
+    const before = this.store.state();
+    const activeIndex = before.tabs.findIndex((tab) => tab.id === before.activeTabId);
+    const after = await this.store.refresh();
+    // PiWebApp owns replacement selection after a remote close. Mirror that
+    // policy in this isolated shell rather than relying on a store fallback.
+    if (activeIndex >= 0 && after.activeTabId === "") {
+      const next = after.tabs[activeIndex] ?? after.tabs[activeIndex - 1];
+      if (next !== undefined) this.selectTab(next);
+    }
     this.requestUpdate();
     await this.updateComplete;
   }

@@ -3,6 +3,7 @@ import { uiButtonStyles, uiToolbarStyles } from "./controlStyles";
 import { uiTranscriptStyles } from "./transcriptStyles";
 import { chatNavigationStyles } from "./chatNavigationStyles";
 import { uiFormStyles } from "./formStyles";
+import { messageFrameStyles } from "./messageFrameStyles";
 
 export const chatStyles = css`
   ${uiButtonStyles}
@@ -10,23 +11,19 @@ export const chatStyles = css`
   ${uiTranscriptStyles}
   ${uiFormStyles}
   ${chatNavigationStyles}
+  ${messageFrameStyles}
   @layer pi-web-base {
   :host { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: visible; color: var(--pi-text); font: 14px var(--pi-font, system-ui, sans-serif); }
   .session-load-error { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 12px; padding: 12px; border-block-start: 1px solid var(--pi-danger); background: var(--pi-bg-overlay); color: var(--pi-danger); }
   .session-load-error div { min-width: 0; display: grid; gap: 4px; }
   .session-load-error span { overflow-wrap: anywhere; }
   .chat-wrap { --pi-chat-jump-size: 28px; position: relative; flex: 1 1 auto; min-width: 0; min-height: 0; overflow: visible; display: flex; flex-direction: column; }
-  .top-notices { box-sizing: border-box; flex: 0 0 auto; max-height: 40%; min-height: 0; display: flex; flex-direction: column; overflow: hidden; border-bottom: 1px solid var(--pi-border); background: var(--pi-bg-overlay); }
-  /* Empty notification hosts retain live regions without leaving a visible stack boundary. */
-  .top-notices:has(> session-notification-tray[empty]) { border-bottom: 0; }
   .visually-hidden { position: absolute !important; width: 1px !important; height: 1px !important; padding: 0 !important; margin: -1px !important; overflow: hidden !important; clip: rect(0 0 0 0) !important; clip-path: inset(50%) !important; white-space: nowrap !important; border: 0 !important; }
   /* Contain sticky headers below the overlay scrollbar. Disable native anchoring
      to avoid browser-driven jumps; ChatScrollFlows anchors history prepends. */
   .chat { isolation: isolate; --pi-chat-sticky-top: 0px; flex: 1 1 auto; min-width: 0; min-height: 0; overflow-x: hidden; overflow-y: auto; overflow-anchor: none; padding: 0; box-sizing: border-box; }
   .chat-wrap > .chat-jumps { position: absolute; right: 0; bottom: 0; }
-  .message-navigation { flex: none; justify-content: flex-end; }
-  .msg.navigation-highlight { outline: 2px solid var(--pi-accent); outline-offset: -2px; }
-  .chat-wrap.plain .msg-header, .chat-wrap.plain .event-group > summary { position: static; top: auto; }
+  .chat-wrap.plain .event-group > summary { position: static; top: auto; }
   .chat-wrap.plain *, .chat-wrap.plain *::before, .chat-wrap.plain *::after { transition: none !important; animation: none !important; box-shadow: none !important; text-shadow: none !important; filter: none !important; backdrop-filter: none !important; transform: none !important; border-radius: 0 !important; }
   .chat-wrap.plain .chat-image { --pi-image-radius: 0; }
   .msg { --ui-transcript-bg: var(--pi-bg); display: flow-root; max-width: 100%; min-width: 0; margin: 0; padding: 12px 16px 16px; overflow: visible; }
@@ -34,9 +31,17 @@ export const chatStyles = css`
   .msg.conversation-message { padding: 12px; --ui-transcript-bg: var(--pi-chat-conversation-bg, color-mix(in srgb, var(--pi-muted) 6%, var(--pi-bg))); --formatted-link-color: color-mix(in srgb, var(--pi-accent) 45%, var(--pi-text) 55%); --formatted-muted-color: color-mix(in srgb, var(--pi-text-secondary) 80%, var(--pi-text) 20%); border-inline-start: 3px solid var(--pi-chat-conversation-border, color-mix(in srgb, var(--pi-muted) 55%, var(--pi-border) 45%)); padding-inline-start: 12px; }
   .msg.user { --ui-transcript-bg: var(--pi-chat-user-bg, color-mix(in srgb, var(--pi-accent) 6%, var(--pi-bg))); border-inline-start-color: var(--pi-chat-user-border, color-mix(in srgb, var(--pi-accent) 55%, var(--pi-bg))); }
   .msg.tool { color: var(--pi-text); }
-  .msg.tool-execution-shell, .msg.ask-user-record-shell { padding: 0; border: 0; background: transparent; color: var(--pi-text); }
-  .msg.ask-user-record-shell ask-user-card { margin: 0 auto; }
-  .msg.system { --ui-transcript-bg: var(--pi-chat-system-bg, color-mix(in srgb, var(--pi-surface) 40%, var(--pi-bg))); color: var(--pi-text-secondary); }
+  .msg.tool-execution-shell, .msg.ask-user-request-shell, .msg.ask-user-record-shell { padding: 0; border: 0; background: transparent; color: var(--pi-text); }
+  .msg.ask-user-request-shell { --message-frame-header-padding: 0 12px; }
+  .msg:is(.ask-user-request-shell, .ask-user-record-shell) ask-user-card { margin: 0 auto; }
+  .msg.system, .group-msg.system { --ui-transcript-bg: var(--pi-chat-system-bg, color-mix(in srgb, var(--pi-surface) 40%, var(--pi-bg))); color: var(--pi-text); }
+  .msg.system { --message-frame-header-padding: 8px 12px; padding: 0; border-inline-start: 3px solid var(--pi-border); }
+  .system > .message-frame-content > .message-frame-header { margin-bottom: 0; }
+  .system > .message-frame-content > .message-frame-header > .label { color: var(--pi-text-secondary); font-weight: 600; }
+  .msg.system > .message-frame-content > .message-frame-body { padding: 0 12px 12px; }
+  .system-message-sender { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+  .system-message-sender:hover { color: var(--pi-text); }
+  .system-message-sender:focus-visible { outline: 2px solid var(--pi-accent); outline-offset: 2px; }
   .msg.event-group { --ui-activity-tone: var(--pi-border); --ui-transcript-bg: var(--pi-bg); --ui-transcript-heading-bg: var(--pi-bg); padding: 0; color: var(--pi-text); }
   .msg.event-group > summary { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 8px; padding-inline: 13px; }
   .msg.event-group > summary:hover { background: var(--pi-surface-hover); }
@@ -58,8 +63,7 @@ export const chatStyles = css`
   .image-output-sources { margin-top: 4px; }
   .image-output-source { padding: 4px 12px; }
   .image-output-source + .image-output-source { border-top: 1px solid var(--pi-border-muted); }
-  .group-msg { display: flow-root; max-width: 100%; min-width: 0; padding: 0; color: var(--pi-text); overflow: visible; }
-  .group-msg.system { color: var(--pi-text-secondary); }
+  .group-msg { --message-frame-header-padding: 8px 12px; display: flow-root; max-width: 100%; min-width: 0; padding: 0; color: var(--pi-text); overflow: visible; }
   .history-boundary { position: relative; z-index: 5; display: grid; gap: 3px; justify-items: center; margin: 0 0 14px; color: var(--pi-muted); font-size: 12px; text-align: center; }
   .history-load-button { color: var(--pi-text-secondary); }
   .queued-messages { --ui-transcript-bg: color-mix(in srgb, var(--pi-warning) 5%, var(--pi-bg)); max-width: 100%; min-width: 0; display: grid; gap: 8px; margin: 0; padding: 12px 16px; color: var(--pi-text); overflow: hidden; }
@@ -82,24 +86,20 @@ export const chatStyles = css`
   .session-activity strong { color: var(--pi-purple); }
   .session-activity span, .session-activity small { color: var(--pi-muted); }
   .history-boundary small { color: var(--pi-dim); }
-  .msg-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 28px; margin-bottom: 4px; }
   .msg.conversation-layout { padding: 0; }
-  .conversation-content { position: relative; min-width: 0; }
-  .conversation-body { min-width: 0; padding: 12px; }
-  .conversation-layout > .msg-meta-details { padding: 6px 12px; }
-  .conversation-content > .msg-header.conversation-header { position: absolute; inset-block-end: 0; inset-inline-end: 0; z-index: 6; min-height: 0; margin: 0; }
+  .conversation-body { padding: 12px; }
   .msg-actions { display: contents; }
-  .msg-actions-strip { display: flex; flex-wrap: nowrap; width: max-content; background: var(--ui-transcript-bg, var(--pi-bg)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pi-text) 12%, transparent); }
+  .msg-actions-panel { display: flex; flex-wrap: wrap; align-items: center; background: var(--ui-transcript-bg, var(--pi-bg)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pi-text) 12%, transparent); }
+  .msg-actions-strip { display: flex; flex: 0 0 auto; width: max-content; margin-inline-start: auto; }
   pi-message-actions-menu[open] { background: var(--ui-transcript-bg, var(--pi-bg)); }
   .msg-actions-strip .ui-button { flex: 0 0 auto; white-space: nowrap; }
   .msg-actions [role="alert"] { max-width: 240px; padding: 4px 10px; color: var(--pi-danger); }
   .msg-fork-icon { font-size: 14px; }
-  .msg-info-icon { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
   pi-message-actions-menu { flex: 0 0 auto; }
   .label { display: block; color: var(--pi-muted); font-size: 12px; font-weight: 400; }
   .msg-header .label { min-width: 0; margin: 0; overflow-wrap: anywhere; }
-  .msg-actions-strip .ui-button:hover:not(:disabled), .msg-meta[aria-expanded="true"] { background: color-mix(in srgb, var(--pi-text) 8%, transparent); color: var(--pi-text); }
-  .msg-meta-details { clear: both; min-width: 0; padding: 6px 0; color: var(--pi-muted); font: 12px/18px var(--pi-font, system-ui, sans-serif); overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+  .msg-actions-strip .ui-button:hover:not(:disabled) { background: color-mix(in srgb, var(--pi-text) 8%, transparent); color: var(--pi-text); }
+  .msg-meta-details { padding: 5px 12px; color: var(--pi-muted); font: 12px/18px var(--pi-font, system-ui, sans-serif); overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
   formatted-text.part { display: block; }
   formatted-text.part, .queued-message formatted-text { text-align: start; unicode-bidi: plaintext; }
   .part { max-width: 100%; min-width: 0; box-sizing: border-box; overflow: visible; overflow-wrap: anywhere; }
@@ -116,6 +116,9 @@ export const chatStyles = css`
   .part:is(details) > formatted-text { padding: 8px 12px 0; box-sizing: border-box; }
   .part.ui-transcript-activity > formatted-text { padding: 8px 12px 12px; }
   .part > formatted-text { display: block; max-width: 100%; min-width: 0; overflow: visible; }
+  .intervention-request { --ui-activity-tone: var(--pi-warning); }
+  .intervention-request > .ui-transcript-heading { font-weight: 600; }
+  .intervention-request-text { margin: 0; padding: 8px 12px 12px; white-space: pre-wrap; overflow-wrap: anywhere; text-align: start; unicode-bidi: plaintext; }
   .skill-invocation, .skill-read { padding: 8px 0; }
   .skill-invocation > summary, .skill-read > strong { color: var(--pi-purple); }
   .skill-invocation > summary > b { flex: 0 0 auto; }

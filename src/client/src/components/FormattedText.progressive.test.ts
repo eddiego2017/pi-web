@@ -35,7 +35,7 @@ function viewport() {
 }
 
 it("paints escaped source before Markdown, renderer inspection, and plugin execution in separate turns", async () => {
-  const format = vi.spyOn(markdown, "toSafeMarkdownHtml");
+  const format = vi.spyOn(markdown, "parseChatMarkdown");
   const draw = vi.fn<ContentRendererContribution["render"]>(() => html`<b>Enhanced</b>`);
   const select = vi.fn(() => [{ id: "test", label: "Test", renderer: { id: "test", renderMode: "automatic" as const, render: draw } }]);
   const view = new FormattedText();
@@ -68,20 +68,20 @@ it.each([false, true])("defers math and preserves it through streaming and conte
   view.text = "Computing $\\sqrt{x";
   document.body.append(view);
   await settleDeferredContent(view);
-  expect(view.renderRoot.querySelector("math")).toBeNull();
+  expect(view.renderRoot.querySelector(".katex")).toBeNull();
   expect(view.renderRoot.textContent).toContain(view.text);
 
   view.text += "}$ with `$literal$`.";
   await view.updateComplete;
-  expect(view.renderRoot.querySelector("math")).toBeNull();
+  expect(view.renderRoot.querySelector(".katex")).toBeNull();
   await settleDeferredContent(view);
-  expect(view.renderRoot.querySelector("math annotation")?.textContent).toBe("\\sqrt{x}");
+  expect(view.renderRoot.querySelector(".katex-html")).not.toBeNull();
   expect(view.renderRoot.querySelector("code")?.textContent).toBe("$literal$");
 
   view.text += "\n\n$$\nx^2 + y^2 = z^2\n$$";
   await settleDeferredContent(view);
-  expect(view.renderRoot.querySelectorAll("math")).toHaveLength(2);
-  expect(view.renderRoot.querySelector('math[display="block"] annotation')?.textContent).toBe("x^2 + y^2 = z^2");
+  expect(view.renderRoot.querySelectorAll(".katex")).toHaveLength(2);
+  expect(view.renderRoot.querySelector(".katex-display .katex-html")).not.toBeNull();
 });
 
 it("does not mistake indented display math for source blocks when matching later previews", async () => {
@@ -92,7 +92,7 @@ it("does not mistake indented display math for source blocks when matching later
   view.text = "$$\n\\begin{aligned}\n\n    x &= 1\n\\end{aligned}\n$$\n\n```diagram\nactual diagram\n```";
   document.body.append(view);
   await settleDeferredContent(view);
-  expect(view.renderRoot.querySelector('math[display="block"]')).not.toBeNull();
+  expect(view.renderRoot.querySelector(".katex-display .katex-html")).not.toBeNull();
   expect(select).toHaveBeenCalledExactlyOnceWith({ machineId: "local", text: "actual diagram", language: "diagram" });
   const host = view.renderRoot.querySelector<ContentRendererHost>("pi-web-content-renderer");
   expect(host?.renderRoot.querySelector("b")?.textContent).toBe("actual diagram");
@@ -102,11 +102,15 @@ it("does not mistake indented display math for source blocks when matching later
 it.each([false, true])("keeps formatted content without a raw tail between streaming updates (previews: %s)", async (previews) => {
   const view = new FormattedText();
   if (previews) view.contentRendering = createContentRenderingService(() => []);
+  const changing = vi.fn();
+  view.addEventListener("content-layout-changing", changing);
   view.text = "A **streaming** paragraph";
   document.body.append(view);
   await settleDeferredContent(view);
   const paragraph = view.renderRoot.querySelector("p");
   expect(paragraph?.textContent).toBe("A streaming paragraph");
+  expect(changing).toHaveBeenCalled();
+  changing.mockClear();
 
   for (const chunk of [" with", " more", " words"]) {
     const previousText = view.renderRoot.querySelector("p")?.textContent;
@@ -116,6 +120,7 @@ it.each([false, true])("keeps formatted content without a raw tail between strea
     expect(view.renderRoot.querySelector<HTMLElement>(".pending-source")?.hidden).toBe(true);
     await settleDeferredContent(view);
   }
+  expect(changing).not.toHaveBeenCalled();
   expect(view.renderRoot.querySelector("p")?.textContent).toBe("A streaming paragraph with more words");
   expect(view.renderRoot.querySelector<HTMLElement>(".pending-source")?.hidden).toBe(true);
 });
@@ -140,7 +145,7 @@ it("falls back to the latest source if formatting a streaming update fails", asy
   view.text = "**Original**";
   document.body.append(view);
   await settleDeferredContent(view);
-  vi.spyOn(markdown, "toSafeMarkdownHtml").mockImplementation(() => { throw new Error("Formatting failed"); });
+  vi.spyOn(markdown, "parseChatMarkdown").mockImplementation(() => { throw new Error("Formatting failed"); });
   const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
   view.text += " latest words";
   await settleDeferredContent(view);
@@ -153,7 +158,7 @@ it("falls back to the latest source if formatting a streaming update fails", asy
 
 it("formats only intersecting content and coalesces invisible updates to the latest source", async () => {
   const intersect = viewport();
-  const format = vi.spyOn(markdown, "toSafeMarkdownHtml");
+  const format = vi.spyOn(markdown, "parseChatMarkdown");
   const view = new FormattedText();
   view.text = "**Old**";
   document.body.append(view);
@@ -238,7 +243,7 @@ it.each(["chat", "public"] as const)("resumes %s Markdown after an update comple
 });
 
 it("cancels queued formatting on detach and resumes the latest content on reconnect", async () => {
-  const format = vi.spyOn(markdown, "toSafeMarkdownHtml");
+  const format = vi.spyOn(markdown, "parseChatMarkdown");
   const view = new FormattedText();
   view.text = "**Before**";
   document.body.append(view);
@@ -258,7 +263,7 @@ it("keeps Markdown readable when inspection fails and lets other content finish"
   const inspect = vi.fn(() => { throw new Error("Plugin inspection failed"); });
   const first = new FormattedText();
   first.text = "**First**";
-  first.contentRendering = { renderMarkdown: inspect };
+  first.contentRendering = { ...createContentRenderingService(() => []), renderMarkdown: inspect };
   const second = new FormattedText();
   second.text = "**Second**";
   document.body.append(first, second);
@@ -270,7 +275,7 @@ it("keeps Markdown readable when inspection fails and lets other content finish"
 });
 
 it("does not prepare Markdown inside closed composed disclosures", async () => {
-  const format = vi.spyOn(markdown, "toSafeMarkdownHtml");
+  const format = vi.spyOn(markdown, "parseChatMarkdown");
   const group = document.createElement("details");
   const bridge = document.createElement("div");
   const view = new FormattedText();
@@ -301,13 +306,16 @@ it("keeps public plugin Markdown calls independent of formatting work", async ()
   expect(boundary.querySelector("strong")?.textContent).toBe("Public content");
 });
 
-it("defers offscreen plugin callbacks and aborts active previews when they leave the viewport", async () => {
+it("defers offscreen plugin callbacks but keeps started previews mounted when they leave the viewport", async () => {
   const intersect = viewport();
   const draw = vi.fn<ContentRendererContribution["render"]>(() => html`<b>Preview</b>`);
   const host = new ContentRendererHost();
   host.text = "source";
   host.choices = [{ id: "test", label: "Test", renderer: { id: "test", renderMode: "automatic", render: draw } }];
-  document.body.append(host);
+  const group = document.createElement("details");
+  group.open = true;
+  group.append(document.createElement("summary"), host);
+  document.body.append(group);
   await settleDeferredContent(host);
   expect(draw).not.toHaveBeenCalled();
   intersect(host, true);
@@ -319,8 +327,19 @@ it("defers offscreen plugin callbacks and aborts active previews when they leave
   await settleDeferredContent(host);
   expect(draw).toHaveBeenCalledOnce();
   const input = draw.mock.calls[0]?.[0];
+  const preview = host.renderRoot.querySelector("b");
+  // Reverting to source offscreen changes height, which can scroll it back into view and loop.
   intersect(host, false);
-  expect(input?.signal.aborted).toBe(true);
   await settleDeferredContent(host);
+  expect(input?.signal.aborted).toBe(false);
+  expect(host.renderRoot.querySelector("b")).toBe(preview);
+  intersect(host, true);
+  await settleDeferredContent(host);
+  expect(draw).toHaveBeenCalledOnce();
+  // Closing a disclosure still releases the preview, even while it is offscreen.
+  intersect(host, false);
+  group.open = false;
+  await settleDeferredContent(host);
+  expect(input?.signal.aborted).toBe(true);
   expect(host.renderRoot.querySelector("pre")?.textContent).toBe("source");
 });

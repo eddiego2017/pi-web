@@ -94,7 +94,7 @@ export function sessionRef(id: string, cwd = "/workspace") {
 }
 
 export const TEST_MODEL_PROVIDER = "anthropic";
-export const TEST_MODEL_ID = "claude-sonnet-4-5-20250929";
+export const TEST_MODEL_ID = "claude-sonnet-4-6";
 
 /**
  * Seed a credential into an {@link InMemoryCredentialStore}. `modify` is the
@@ -168,7 +168,7 @@ export function fakeRuntime(sessionId = "session-1", patch: Partial<TestSession>
   const calls = { abort: 0, bindExtensions: bindExtensionCalls, clearQueue: 0, refreshContext: 0, dispose: 0, prompt: promptCalls, reload: 0, sendCustomMessage: customMessageCalls };
   const session: TestSession = {
     sessionId,
-    sessionFile: `/tmp/${sessionId}.jsonl`,
+    sessionFile: `/sessions/${sessionId}.jsonl`,
     messages: [],
     state: {},
     sessionName: undefined,
@@ -333,13 +333,13 @@ export function stubReadonlySessionManager(
  * `ExtensionToolContext` surface which extends `ExtensionContext` with
  * `tools` and `executeTool`, and adds ui, mode, signal, etc.
  */
-// eslint-disable @typescript-eslint/consistent-type-assertions
+// oxlint-disable typescript/consistent-type-assertions
 export function stubExtensionToolContext(
   patch: { sessionManager?: Partial<LocalReadonlySessionManager> } & Record<string, unknown> = {},
 ): import("../../piSdk.js").ExtensionToolContext {
   const { sessionManager, model, thinkingLevel, ...rest } = patch;
   // @ts-expect-error -- pi 0.99+ ExtensionToolContext uses unique-symbol-based TranscriptContext from a nested pi-coding-agent dependency.
-  // eslint-disable-next-line @typescript-eslint/consistent-type-assertions
+  // oxlint-disable-next-line typescript/consistent-type-assertions
   return {
     ui: {},
     mode: "tui",

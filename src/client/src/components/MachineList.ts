@@ -5,8 +5,10 @@ import { LitElement, css, html, type PropertyValues } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import type { Machine, MachineHealth } from "../api";
 import type { MachineStatusSnapshot } from "../../../shared/machineStatus";
+import { renderCopyIdAction } from "./copyIdAction";
+import { DetailCopyController } from "./detailCopy";
 import { createActionMenuController } from "./actionMenu";
-import { hasStatusUnread, renderActionActivityIndicator, statusActivityKind } from "./activityBadge";
+import { hasStatusUnread, renderActionActivityIndicator, statusActivityKind, statusWorkKind } from "./activityBadge";
 import type { KeyboardNavigableSection } from "./navigationFocus";
 import { activateSelectableRow, focusSelectedOrFirstSelectableRow, handleSelectableRowKeyboard } from "./selectableRow";
 import { listStyles } from "./shared";
@@ -33,6 +35,7 @@ export class MachineList extends LitElement implements KeyboardNavigableSection 
   @property({ attribute: false }) onToggleCollapsed?: () => void;
   @property({ attribute: false }) onFocusNextSection?: () => void | Promise<void>;
   @property({ attribute: false }) onCancelKeyboardNavigation?: () => void | Promise<void>;
+  private readonly detailCopy = new DetailCopyController(this);
   @state() private openMenuMachineId: string | undefined;
   readonly actionMenu = createActionMenuController(this, () => {
     const row = [...this.renderRoot.querySelectorAll<HTMLElement>("[data-machine-id]")].find((item) => item.dataset["machineId"] === this.openMenuMachineId);
@@ -65,10 +68,9 @@ export class MachineList extends LitElement implements KeyboardNavigableSection 
   private renderMachine(machine: Machine) {
     const status = this.statuses[machine.id]?.status ?? machine.status ?? "unknown";
     const statusLabel = messages.t(status);
-    const hasRemoveAction = canRemoveMachine(machine) && (this.onRemove !== undefined || this.onEdit !== undefined);
     return html`
       <div
-        class=${`action-row machine-row ${this.selected?.id === machine.id ? "selected" : ""} ${hasRemoveAction ? "" : "no-actions"}`}
+        class=${`action-row machine-row ${this.selected?.id === machine.id ? "selected" : ""} `}
         tabindex="0"
         title=${machine.baseUrl ?? machine.name}
         data-machine-id=${machine.id}
@@ -79,7 +81,7 @@ export class MachineList extends LitElement implements KeyboardNavigableSection 
           <span class="action-name machine-primary"><span class="machine-primary-label"><bdi>${machine.name}</bdi></span></span><small>${messages.t("subtitle", { location: machine.kind === "local" ? messages.t("local") : machine.baseUrl ?? messages.t("remote"), status: statusLabel })}</small>
           ${this.renderActivity(machine)}
         </div>
-        ${hasRemoveAction ? this.renderMachineMenu(machine) : null}
+        ${this.renderMachineMenu(machine)}
       </div>
     `;
   }
@@ -91,7 +93,8 @@ export class MachineList extends LitElement implements KeyboardNavigableSection 
     // state (stale-but-present still counts), so only the work dot is gated.
     const kind = status === "offline" || status === "error" ? undefined : statusActivityKind(flags);
     const unreadLabel = hasStatusUnread(flags) ? messages.t("unread") : undefined;
-    return renderActionActivityIndicator(kind, kind === "terminal" ? messages.t("terminal") : messages.t("active"), unreadLabel);
+    const workKind = kind === undefined ? undefined : statusWorkKind(flags);
+    return renderActionActivityIndicator(kind, workKind === "terminal" ? messages.t("terminal") : messages.t("active"), unreadLabel, workKind);
   }
 
   private renderMachineMenu(machine: Machine) {
@@ -108,9 +111,16 @@ export class MachineList extends LitElement implements KeyboardNavigableSection 
           @click=${(event: MouseEvent) => { event.stopPropagation(); this.toggleMenu(machine.id); }}
         >⋯</button>
         ${open ? html`
-          <div popover="auto" class="action-menu-panel machine-menu-panel ui-menu ui-popup-panel" data-ui-context="machine-actions" id=${menuId} @click=${(event: MouseEvent) => { event.stopPropagation(); }}>
-            ${this.onEdit === undefined ? null : html`<button class="ui-button ui-menu-item" @click=${() => { this.openMenuMachineId = undefined; this.onEdit?.(machine); }}>${messages.t("edit")}</button>`}
-            ${this.onRemove === undefined ? null : html`<button class="danger ui-button ui-menu-item" title=${messages.t("removeNamed", { name: machine.name })} @click=${() => { this.removeMachine(machine); }}>${messages.t("remove")}</button>`}
+          <div popover="auto" class="action-menu-panel machine-menu-panel ui-menu ui-menu--grouped ui-popup-panel" data-ui-context="machine-actions" id=${menuId} @click=${(event: MouseEvent) => { event.stopPropagation(); }}>
+            ${canRemoveMachine(machine) && (this.onEdit !== undefined || this.onRemove !== undefined) ? html`
+              <div class="ui-menu-group" data-menu-group="actions">
+                ${this.onEdit === undefined ? null : html`<button class="ui-button ui-menu-item" @click=${() => { this.openMenuMachineId = undefined; this.onEdit?.(machine); }}>${messages.t("edit")}</button>`}
+                ${this.onRemove === undefined ? null : html`<button class="danger ui-button ui-menu-item" title=${messages.t("removeNamed", { name: machine.name })} @click=${() => { this.removeMachine(machine); }}>${messages.t("remove")}</button>`}
+              </div>
+            ` : null}
+            <div class="ui-menu-group" data-menu-group="details">
+              ${renderCopyIdAction("machine", machine.id, this.detailCopy)}
+            </div>
           </div>
         ` : null}
       </div>

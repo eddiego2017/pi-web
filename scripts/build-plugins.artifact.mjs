@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { Window } from "happy-dom";
@@ -77,7 +78,7 @@ describe("plugin delivery artifacts", () => {
     expect(distFiles.filter(isTestArtifact)).toEqual([]);
     expect(packagedFiles.filter(isTestArtifact)).toEqual([]);
     expect(packagedFiles).toEqual(expect.arrayContaining([
-      "docs/scheduled-tasks.md",
+      "docs/private-input.md", "docs/scheduled-tasks.md",
       "dist/cli.js", "dist/server/app.js", "dist/server/index.js", "dist/server/sessiond.js",
       "dist/bin/pi-web.sh", "dist/bin/pi-web-server.sh", "dist/bin/pi-web-sessiond.sh", "dist/runtimePreflight.js",
       "dist/plugin-api.d.ts", "dist/server-plugin-api.d.ts", "dist/server-plugin-api.js",
@@ -110,11 +111,20 @@ describe("plugin delivery artifacts", () => {
     const builtPackageFiles = (await recursiveFiles(builtPackagesRoot)).map((path) => `dist/pi-packages/${path}`).sort();
     expect(builtPackageFiles).toContain("dist/pi-packages/relays/package.json");
     expect(builtPackageFiles).toContain("dist/pi-packages/relays/pi-web-plugin.js");
+    // A remote Relays viewer cannot resolve the host's node_modules or private URLs.
+    expect(moduleSpecifiers(await readFile(join(builtPackagesRoot, "relays/markdownDocument.js"), "utf8"))).toEqual([]);
+    expect(await readFile(join(builtPackagesRoot, "relays/markdownDocument.licenses.md"), "utf8")).toContain("MarkedJS");
     expect(builtPackageFiles).toContain("dist/pi-packages/relays/prompts/relay.md");
     expect(builtPackageFiles).toContain("dist/pi-packages/relays/prompts/relay-worktree.md");
     expect(builtPackageFiles).toContain("dist/pi-packages/relays/skills/relay/SKILL.md");
     expect(builtPackageFiles).toContain("dist/pi-packages/relays/skills/relay-runner/SKILL.md");
     expect(builtPackageFiles).toEqual(expect.arrayContaining([
+      "dist/pi-packages/session-naming/package.json",
+      "dist/pi-packages/session-naming/extensions/index.js",
+      "dist/pi-packages/mcp-manager/package.json",
+      "dist/pi-packages/mcp-manager/extensions/index.ts",
+      "dist/pi-packages/mcp-manager/server-plugin.js",
+      "dist/pi-packages/mcp-manager/browser/pi-web-plugin.js",
       "dist/pi-packages/scheduled-tasks/package.json",
       "dist/pi-packages/scheduled-tasks/server-plugin.js",
       "dist/pi-packages/scheduled-tasks/browser/pi-web-plugin.js",
@@ -136,13 +146,125 @@ describe("plugin delivery artifacts", () => {
     if (!isRecord(builtRelaysPackage)) throw new Error("Built relays package metadata was not an object");
     expect(builtRelaysPackage["name"]).toBe("@jmfederico/pi-relay");
   });
+  it("loads the naming extension solely through its removable Pi package", async () => {
+    const source = join(repoRoot, "dist", "pi-packages", "session-naming");
+    // A compiled extension must not resolve a second physical Pi SDK alongside
+    // the selected host; runtime inference comes from the extension context.
+    const imports = (await Promise.all((await recursiveFiles(source)).filter((path) => path.endsWith(".js"))
+      .map(async (path) => moduleSpecifiers(await readFile(join(source, path), "utf8"))))).flat();
+    expect(imports.filter((specifier) => specifier.startsWith("@earendil-works/"))).toEqual([]);
+    const settings = SettingsManager.inMemory({ packages: [source] });
+    const loader = new DefaultResourceLoader({ cwd: tempDir, agentDir: tempDir, settingsManager: settings, noThemes: true, noPromptTemplates: true });
+    await loader.reload();
+    expect(loader.getExtensions().errors).toEqual([]);
+    expect(loader.getExtensions().extensions).toHaveLength(1);
+    expect(loader.getExtensions().extensions[0].handlers.has("before_agent_start")).toBe(true);
+    settings.setPackages([]);
+    await loader.reload();
+    expect(loader.getExtensions().extensions).toHaveLength(0);
+  });
+
+  it("ships a standalone MCP loader and an independently disableable management plugin", async () => {
+    const source = join(repoRoot, "dist", "pi-packages", "mcp-manager");
+    const standalone = join(tempDir, "mcp-manager");
+    await mkdir(join(standalone, "extensions"), { recursive: true });
+    for (const path of ["package.json", "extensions/index.ts", "server-plugin.js"]) await cp(join(source, path), join(standalone, path));
+    const extensionImports = moduleSpecifiers(await readFile(join(standalone, "extensions/index.ts"), "utf8"));
+    expect(extensionImports.every((specifier) => specifier.startsWith("node:") || specifier === "@earendil-works/pi-coding-agent")).toBe(true);
+    const loader = new DefaultResourceLoader({
+      cwd: tempDir, agentDir: tempDir,
+      settingsManager: SettingsManager.inMemory({ packages: [standalone] }),
+      noThemes: true, noPromptTemplates: true,
+    });
+    await loader.reload();
+    expect(loader.getExtensions().errors).toEqual([]);
+    expect(loader.getExtensions().extensions).toHaveLength(1);
+    const extension = loader.getExtensions().extensions[0];
+    expect(extension.handlers.has("session_start")).toBe(true);
+    expect(extension.commands.size).toBe(0);
+    expect(extension.tools.size).toBe(0);
+    const browserEntry = await readFile(join(source, "browser", "pi-web-plugin.js"), "utf8");
+    expect(moduleSpecifiers(browserEntry)).toEqual([]);
+    expect(Buffer.byteLength(browserEntry)).toBeLessThan(PI_WEB_PLUGIN_ARTIFACT_MAX_BYTES);
+    const catalog = new PiWebPluginCatalog({ roots: [],
+      packageProvider: { listPackages: () => [{ source, installedPath: source, scope: "user" }], getInstalledPath: () => source },
+      configProvider: () => ({ plugins: { "mcp-manager": { enabled: false } } }),
+    });
+    expect((await catalog.snapshot()).plugins).toContainEqual(expect.objectContaining({ id: "mcp-manager", enabled: false, defaultEnabled: true }));
+    await loader.reload();
+    expect(loader.getExtensions().extensions).toHaveLength(1);
+    // The backend imports outside this checkout too; no host internals or SDK copy.
+    const probe = join(standalone, "probe.mjs");
+    await writeFile(probe, `
+      import { mkdirSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      import plugin from "./server-plugin.js";
+      process.env.PI_CODING_AGENT_DIR = join(process.cwd(), "agent");
+      delete process.env.PI_MCP_MANAGER;
+      mkdirSync(join(process.env.PI_CODING_AGENT_DIR, "mcp-manager"), { recursive: true });
+      writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "mcp-manager/config.json"), JSON.stringify({
+        servers: { docs: { url: "https://private.example", headers: { Authorization: "secret-token" } } }, enabledServers: ["docs"],
+      }));
+      const activation = plugin.activate({});
+      await activation.start({ capabilities: { resolve() { return { version: 1 }; } } });
+      const view = await activation.peer.request({ scope: { kind: "machine" }, operation: "view", input: {}, signal: new AbortController().signal });
+      if (!view.servers[0]?.effectiveEnabled || JSON.stringify(view).includes("secret-token")) throw new Error("Invalid standalone MCP view");
+      console.log("standalone MCP manager passed");
+      await activation.dispose();
+    `);
+    expect(await execUtf8(process.execPath, [probe], standalone, 10_000)).toContain("standalone MCP manager passed");
+  });
+
+  it("ships private-input with an isolated browser bundle, standalone backend and model-only companion", async () => {
+    const source = join(repoRoot, "dist", "pi-packages", "private-input");
+    const packageProvider = { listPackages: () => [{ source, installedPath: source, scope: "user" }], getInstalledPath: () => source };
+    const catalog = new PiWebPluginCatalog({ roots: [], packageProvider, configProvider: () => ({}) });
+    expect((await catalog.snapshot()).plugins).toContainEqual(expect.objectContaining({
+      id: "private-input", enabled: true, defaultEnabled: true, machineSpecific: true,
+      browserModule: expect.objectContaining({ path: "browser/pi-web-plugin.js" }),
+      serverModule: expect.objectContaining({ path: "server-plugin.js" }),
+    }));
+    const disabled = new PiWebPluginCatalog({ roots: [], packageProvider,
+      configProvider: () => ({ plugins: { "private-input": { enabled: false } } }),
+    });
+    expect((await disabled.snapshot()).plugins).toContainEqual(expect.objectContaining({ id: "private-input", enabled: false }));
+    const browserEntry = await readFile(join(source, "browser", "pi-web-plugin.js"), "utf8");
+    expect(moduleSpecifiers(browserEntry)).toEqual([]);
+    expect((await readdir(join(source, "browser"))).sort()).toEqual(["pi-web-plugin.js", "pi-web-plugin.licenses.md"]);
+    const standalone = join(tempDir, "private-input");
+    await mkdir(join(standalone, "extensions"), { recursive: true });
+    for (const path of ["package.json", "extensions/index.js", "server-plugin.js"]) await cp(join(source, path), join(standalone, path));
+    const loader = new DefaultResourceLoader({
+      cwd: tempDir, agentDir: tempDir,
+      settingsManager: SettingsManager.inMemory({ packages: [standalone] }),
+      noThemes: true, noPromptTemplates: true,
+    });
+    await loader.reload();
+    expect(loader.getExtensions().errors).toEqual([]);
+    const tools = loader.getExtensions().extensions.flatMap((extension) => [...extension.tools.values()]);
+    expect(loader.getExtensions().warnings ?? []).toEqual([]);
+    expect(tools.map((tool) => tool.definition.name)).toEqual(["request_private_input"]);
+    expect(tools[0].definition.exposure).toBe("model-only");
+    const probe = join(standalone, "probe.mjs");
+    await writeFile(probe, `
+      import plugin from "./server-plugin.js";
+      const signal = new AbortController().signal;
+      const activation = plugin.activate({ lifetimeSignal: signal });
+      activation.start({ capabilities: { resolve() { return { version: 1 }; } } });
+      const result = await activation.peer.request({ scope: { kind: "machine" }, operation: "available", input: null, signal });
+      if (result.available !== true) throw new Error("Private input backend unavailable");
+      console.log("standalone private input passed");
+    `);
+    expect(await execUtf8(process.execPath, [probe], standalone, 10_000)).toContain("standalone private input passed");
+  });
+
   it("ships an optional disabled scheduler with standalone SQLite and cron dispatch", async () => {
     const source = join(repoRoot, "dist", "pi-packages", "scheduled-tasks");
     const metadata = JSON.parse(await readFile(join(source, "package.json"), "utf8"));
     expect(metadata).toMatchObject({ pi: { extensions: ["./extensions/index.js"], skills: ["./skills"] }, piWeb: { plugins: [{ id: "scheduled-tasks", defaultEnabled: false, browserRoot: "browser", module: "browser/pi-web-plugin.js" }] } });
     const browserEntry = await readFile(join(source, "browser", "pi-web-plugin.js"), "utf8");
     expect(moduleSpecifiers(browserEntry)).toEqual([]);
-    expect(await readdir(join(source, "browser"))).toEqual(["pi-web-plugin.js"]);
+    expect((await readdir(join(source, "browser"))).sort()).toEqual(["pi-web-plugin.js", "pi-web-plugin.licenses.md"]);
     const loader = new DefaultResourceLoader({
       cwd: tempDir, agentDir: tempDir,
       settingsManager: SettingsManager.inMemory({ packages: [source] }),
@@ -155,9 +277,15 @@ describe("plugin delivery artifacts", () => {
     const tools = loader.getExtensions().extensions.flatMap((extension) => [...extension.tools.values()]);
     expect(tools.map((tool) => tool.definition.name)).toContain("scheduled_tasks_report");
     expect(tools.every((tool) => tool.definition.exposure === "deferred")).toBe(true);
-    // Execute outside PI WEB's dependency tree: the server bundle must carry cron and public host API values.
+    expect(moduleSpecifiers(await readFile(join(source, "extensions/index.js"), "utf8"))).toContain("typebox");
+    // Run outside PI WEB's tree with just the declared runtime dependency installed.
+    // Link the real package (and its transitive resolution) without a registry request.
     const standalone = join(tempDir, "scheduler");
-    await mkdir(standalone);
+    await mkdir(join(standalone, "node_modules"), { recursive: true });
+    expect(metadata.dependencies["cron-parser"]).toEqual(expect.any(String));
+    expect(moduleSpecifiers(await readFile(join(source, "server-plugin.js"), "utf8"))).toContain("cron-parser");
+    const cronRoot = dirname(fileURLToPath(import.meta.resolve("cron-parser/package.json")));
+    await symlink(cronRoot, join(standalone, "node_modules/cron-parser"), "junction");
     await cp(join(source, "server-plugin.js"), join(standalone, "server-plugin.mjs"));
     const probe = join(standalone, "probe.mjs");
     await writeFile(probe, `
@@ -244,8 +372,34 @@ describe("plugin delivery artifacts", () => {
     expect(moduleSpecifiers(await readFile(browserModule, "utf8"))).toEqual(["./worktreeDialog.js", "./workflows.messages.js"]);
     expect((await import(pathToFileURL(browserModule).href)).default).toMatchObject({ name: "Workflows", apiVersion: 5 });
     const serverModule = join(source, metadata.piWeb.plugins[0].serverModule);
-    expect(moduleSpecifiers(await readFile(serverModule, "utf8"))).toEqual([]);
-    expect((await import(pathToFileURL(serverModule).href)).default).toMatchObject({ name: "Workflows", apiVersion: 5 });
+    // Importing succeeds even if Vite has stubbed Node built-ins; exercise prepare.
+    await cp(serverModule, join(tempDir, "workflows.mjs"));
+    const probe = join(tempDir, "probe.mjs");
+    await writeFile(probe, `
+      import assert from "node:assert/strict";
+      import { execFileSync } from "node:child_process";
+      import { realpathSync } from "node:fs";
+      import plugin from "./workflows.mjs";
+      const path = realpathSync(process.cwd());
+      const signal = new AbortController().signal;
+      const project = { id: "project", path };
+      const workspace = { id: "main-workspace", projectId: project.id, path, isMain: true };
+      const git = (args) => execFileSync("git", args, { cwd: path, encoding: "utf8" });
+      git(["init", "-b", "main"]);
+      git(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "Initial"]);
+      const activation = await plugin.activate({
+        async execFile({ args }) {
+          return { stdout: git(args), stderr: "", exitCode: 0, signal: null, stdoutTruncated: false, stderrTruncated: false };
+        },
+      });
+      await activation.start({ capabilities: { resolve: ({ id }) => id === "catalog"
+        ? { workspaces: { list: () => Promise.resolve([workspace]) } } : {} } });
+      const result = await activation.peer.request({ scope: { kind: "project", project }, operation: "prepare", input: null, signal });
+      assert.equal(plugin.apiVersion, 5);
+      assert.equal(result.defaultBase, "main");
+      assert.deepEqual(result.manual, { startingRefs: ["refs/heads/main"] });
+    `);
+    await execUtf8(process.execPath, [probe], tempDir, 10_000);
     enabled = false;
     expect((await catalog.snapshot()).plugins[0].enabled).toBe(false);
     // Disabling web contributions leaves Pi prompt resources installed.
@@ -255,7 +409,7 @@ describe("plugin delivery artifacts", () => {
 
   it("ships Code highlighting as a self-contained, enabled portable browser plugin", async () => {
     const target = join(repoRoot, "dist/pi-web-plugins/code-highlight");
-    expect(await recursiveFiles(target)).toEqual(["browser/pi-web-plugin.js", "package.json"]);
+    expect(await recursiveFiles(target)).toEqual(["browser/pi-web-plugin.js", "browser/pi-web-plugin.licenses.md", "package.json"]);
     const entry = await readFile(join(target, "browser/pi-web-plugin.js"), "utf8");
     expect(moduleSpecifiers(entry)).toEqual([]);
     expect(Buffer.byteLength(entry)).toBeLessThan(PI_WEB_PLUGIN_ARTIFACT_MAX_BYTES);
@@ -270,11 +424,37 @@ describe("plugin delivery artifacts", () => {
     }));
   });
 
+  it("ships bundled third-party licenses beside each minified browser bundle", async () => {
+    // Minification strips upstream notices, so each bundle carries Vite's license file.
+    for (const [file, dependency] of [
+      ["dist/pi-web-plugins/files/browser/pi-web-plugin.licenses.md", "@codemirror/view"],
+      ["dist/pi-web-plugins/terminal/browser/pi-web-plugin.licenses.md", "@xterm/xterm"],
+      ["dist/pi-web-plugins/code-highlight/browser/pi-web-plugin.licenses.md", "highlight.js"],
+      ["dist/pi-web-plugins/mermaid/browser/pi-web-plugin.licenses.md", "lit"],
+      ["dist/pi-packages/mcp-manager/browser/pi-web-plugin.licenses.md", "lit"],
+      ["dist/pi-packages/private-input/browser/pi-web-plugin.licenses.md", "lit"],
+      ["dist/pi-packages/scheduled-tasks/browser/pi-web-plugin.licenses.md", "lit"],
+      ["dist/pi-packages/relays/markdownDocument.licenses.md", "marked"],
+    ]) expect(await readFile(join(repoRoot, file), "utf8"), file).toContain(`## ${dependency} - `);
+  });
+
   describe("Mermaid browser package build", () => {
     it("ships a self-contained sandbox engine and browser entry within artifact limits", { timeout: 60_000 }, async () => {
       const target = join(repoRoot, "dist/pi-web-plugins/mermaid");
       const files = await recursiveFiles(target);
-      expect(files).toEqual(["browser/mermaid-engine.js", "browser/pi-web-plugin.js", "package.json"]);
+      expect(files).toEqual(["browser/mermaid-engine.js", "browser/mermaid-engine.licenses.md", "browser/pi-web-plugin.js", "browser/pi-web-plugin.licenses.md", "package.json"]);
+      const notice = await readFile(join(target, "browser/mermaid-engine.licenses.md"), "utf8");
+      for (const name of ["mermaid", "dompurify", "d3-selection", "katex", "elkjs"]) expect(notice).toContain(`## ${name} - `);
+      const requireMermaid = createRequire(createRequire(join(repoRoot, "pi-web-plugins/mermaid/mermaid-engine.ts")).resolve("mermaid"));
+      const elkRoot = dirname(requireMermaid.resolve("elkjs/package.json"));
+      const { version, license } = JSON.parse(await readFile(join(elkRoot, "package.json"), "utf8"));
+      expect(notice).toContain(`https://github.com/kieler/elkjs/tree/${version}`);
+      if (license !== "EPL-2.0") expect(notice).toContain(`elkjs ${version} is offered under ${license}. PI WEB distributes it under the Eclipse Public License 2.0 option.`);
+      expect(notice).toContain((await readFile(join(elkRoot, "LICENSE.md"), "utf8")).trim());
+      const upstream = await readFile(join(elkRoot, "lib/elk.bundled.js"), "utf8");
+      const copyrightHeaders = (upstream.match(/\/\*[\s\S]*?\*\//gu) ?? []).filter((comment) => /copyright/iu.test(comment));
+      expect(copyrightHeaders.length).toBeGreaterThan(0);
+      for (const header of copyrightHeaders) expect(notice).toContain(header);
       let bytes = 0;
       for (const file of files) bytes += (await stat(join(target, file))).size;
       expect(bytes).toBeLessThan(PI_WEB_PLUGIN_ARTIFACT_MAX_BYTES);
@@ -284,6 +464,7 @@ describe("plugin delivery artifacts", () => {
       const entry = await readFile(join(target, "browser/pi-web-plugin.js"), "utf8");
       expect(moduleSpecifiers(entry)).toEqual([]);
       expect(entry).toContain("./mermaid-engine.js");
+      expect(engine.split("\n", 1)[0]).toContain("./mermaid-engine.licenses.md");
       expect(entry).toContain("allow-scripts");
       expect(entry).not.toContain("allow-same-origin");
     });

@@ -18,13 +18,12 @@ import { StatusBar } from "./StatusBar";
 import { PluginRegistry } from "../plugins/registry";
 import type { ExternalPluginLoadResult } from "../plugins/external";
 import type { ContentRendererInput } from "../../../plugin-api";
-import { corePlugin } from "../plugins/core";
+import * as core from "../plugins/core";
 import type { WorkspacePanelContext } from "../plugins/types";
 import { PiWebApp } from "./PiWebApp";
 import { themeStylesheetFetch } from "./themeStylesheetFetch.testSupport";
 import * as themeCatalogApi from "../themeCatalog";
 import { ChatView } from "./ChatView";
-import { MessageNavigatorDialog } from "./MessageNavigatorDialog";
 import { ConversationLayout } from "./ConversationLayout";
 import type { ActionPalette } from "./ActionPalette";
 import { FormattedText } from "./FormattedText";
@@ -33,7 +32,7 @@ import { WorkspacePanel } from "./WorkspacePanel";
 import { WorkspaceList } from "./WorkspaceList";
 import { ProjectList } from "./ProjectList";
 import { SessionList } from "./SessionList";
-import { loadNavigationPreferences, saveNavigationPreferences } from "../navigationPreferences";
+import { loadNavigationPreferences, moveNavigationTab, saveNavigationPreferences } from "../navigationPreferences";
 import { NavigationDialog } from "./appShell/NavigationDialog";
 import type { AppMobileMainTabs } from "./appShell/AppMobileMainTabs";
 import { deepActiveElement } from "./modalLayerRegistry";
@@ -91,58 +90,23 @@ afterEach(async () => {
 });
 
 describe("application rendering boundaries", () => {
-  it("wires the message index through loading, retry and durable jump selection", async () => {
-    const app = await mountApp({
-      selectedWorkspace: workspace, selectedSession: session, sessions: [session], mainView: "chat",
-      messages: [{ entryId: "prompt", role: "user", parts: [{ type: "text", text: "Prompt" }] }],
-    });
-    await settle(app);
-    const controller: unknown = Reflect.get(app, "sessions");
-    const chat = app.renderRoot.querySelector("chat-view");
-    if (!(controller instanceof SessionController) || !(chat instanceof ChatView)) throw new Error("Expected conversation owners");
-    let finish!: (complete: boolean) => void;
-    const pending = new Promise<boolean>((resolve) => { finish = resolve; });
-    const load = vi.spyOn(controller, "loadAllMessages").mockReturnValueOnce(pending).mockResolvedValueOnce(true);
-    const jump = vi.spyOn(chat, "navigateToMessage");
-    chat.onOpenMessageNavigator?.();
-    await settle(app);
-    const dialog = app.renderRoot.querySelector("message-navigator-dialog");
-    if (!(dialog instanceof MessageNavigatorDialog)) throw new Error("Expected message navigator");
-    expect(dialog.loading).toBe(true);
-    finish(false);
-    await settle(app);
-    expect(dialog.loading).toBe(false);
-    expect(dialog.incomplete).toBe(true);
-    dialog.onRetry?.();
-    await settle(app);
-    expect(load).toHaveBeenCalledTimes(2);
-    expect(dialog.incomplete).toBe(false);
-    const entry = dialog.entries[0];
-    if (entry === undefined) throw new Error("Expected durable message target");
-    dialog.onPick?.(entry);
-    await settle(app);
-    expect(app.renderRoot.querySelector("message-navigator-dialog")).toBeNull();
-    expect(jump).toHaveBeenCalledExactlyOnceWith(entry);
-  });
-
-  it("does not reopen a dismissed message index when its history read finishes", async () => {
+  it("shows loading for a cold conversation, not for cached text or a failed read", async () => {
     const app = await mountApp({ selectedWorkspace: workspace, selectedSession: session, sessions: [session], mainView: "chat" });
     await settle(app);
-    const controller: unknown = Reflect.get(app, "sessions");
-    const chat = app.renderRoot.querySelector("chat-view");
-    if (!(controller instanceof SessionController) || !(chat instanceof ChatView)) throw new Error("Expected conversation owners");
-    let finish!: (complete: boolean) => void;
-    const pending = new Promise<boolean>((resolve) => { finish = resolve; });
-    vi.spyOn(controller, "loadAllMessages").mockReturnValue(pending);
-    chat.onOpenMessageNavigator?.();
+    const loading = () => [...(app.shadowRoot?.querySelectorAll('[role="status"]') ?? [])]
+      .some((node) => node.textContent === appFeedbackMessages.t("loadingConversation"));
+    expect(loading()).toBe(true);
+    patchState(app, { messages: [{ role: "user", parts: [{ type: "text", text: "Cached text" }] }] });
     await settle(app);
-    const dialog = app.renderRoot.querySelector("message-navigator-dialog");
-    if (!(dialog instanceof MessageNavigatorDialog)) throw new Error("Expected message navigator");
-    dialog.onClose?.();
+    expect(loading()).toBe(false);
+    patchState(app, { messages: [], sessionLoadError: "History lookup failed" });
     await settle(app);
-    finish(true);
+    expect(loading()).toBe(false);
+    const chat = app.shadowRoot?.querySelector("chat-view");
+    expect(chat?.shadowRoot?.querySelector('[role="alert"]')?.textContent).toContain("History lookup failed");
+    patchState(app, { sessionLoadError: undefined, conversationRefreshedAt: Date.now() });
     await settle(app);
-    expect(app.renderRoot.querySelector("message-navigator-dialog")).toBeNull();
+    expect(loading()).toBe(false);
   });
 
   it("places sustained stale-chat feedback above the conversation, outside the composer, and hides it after recovery", async () => {
@@ -273,17 +237,54 @@ describe("application rendering boundaries", () => {
     await settle(app);
     const focus: unknown = Reflect.get(app, "openChatAndFocusComposer");
     if (typeof focus !== "function") throw new Error("Expected Chat navigation action");
-    const focusing: unknown = Reflect.apply(focus, app, []);
+    Reflect.apply(focus, app, []);
     await settle(app);
     runFrame();
     await settle(app);
     expect(app.shadowRoot?.querySelector("prompt-editor")).toBeNull();
     runFrame();
-    await focusing;
     await settle(app);
     const editor = app.shadowRoot?.querySelector("prompt-editor");
     expect(editor).toBeInstanceOf(PromptEditor);
     expect(deepActiveElement(document)).toBe(editor?.shadowRoot?.querySelector(".cm-content"));
+  });
+
+  it.each([
+    ["no composer is mounted", undefined],
+    ["the reused composer was disabled", { ...session, archived: true }],
+  ] as const)("focuses a started session's composer in the installed app when %s", async (_case, previous) => {
+    const app = new RenderOnlyApp();
+    const shell: unknown = Reflect.get(app, "appShell");
+    const controller: unknown = Reflect.get(app, "sessions");
+    if (!(shell instanceof AppShellController) || !(controller instanceof SessionController)) throw new Error("Expected app controllers");
+    // The installed app does not auto-focus after scroll transitions; only the
+    // explicit start request can focus the new composer.
+    shell.isPwaDisplayMode = true;
+    const backendStart = new Promise<SessionInfo>(() => undefined);
+    if (!Reflect.set(controller, "api", { startSession: () => backendStart })) throw new Error("Could not stub session start API");
+    patchState(app, { selectedWorkspace: workspace, workspaces: [workspace], sessions: previous === undefined ? [] : [previous], selectedSession: previous, mainView: "chat" });
+    document.body.append(app);
+    await settle(app);
+    const previousEditor = app.shadowRoot?.querySelector<PromptEditor>("prompt-editor") ?? undefined;
+    expect(previousEditor?.disabled).toBe(previous === undefined ? undefined : true);
+    // Browsers cannot focus non-editable CodeMirror content; happy-dom can, so
+    // record editability at the moment focus arrives.
+    const editableAtFocus: (string | null)[] = [];
+    app.shadowRoot?.addEventListener("focusin", (event) => {
+      const target = event.composedPath()[0];
+      if (target instanceof HTMLElement && target.classList.contains("cm-content")) editableAtFocus.push(target.getAttribute("contenteditable"));
+    });
+
+    const start: unknown = Reflect.get(app, "startSessionAndOpenChat");
+    if (typeof start !== "function") throw new Error("Expected session start action");
+    Reflect.apply(start, app, []);
+    await settle(app);
+
+    const editor = app.shadowRoot?.querySelector("prompt-editor");
+    expect(editor).toBeInstanceOf(PromptEditor);
+    if (previousEditor !== undefined) expect(editor).toBe(previousEditor);
+    expect(deepActiveElement(document)).toBe(editor?.shadowRoot?.querySelector(".cm-content"));
+    expect(editableAtFocus).toEqual(["true"]);
   });
 
   it.each(["hide", "disconnect"] as const)("cancels scheduled Chat loading when the shell changes before paint: %s", async (action) => {
@@ -613,6 +614,221 @@ describe("application rendering boundaries", () => {
     const reloaded = await mountApp({});
     await settle(reloaded);
     expect(Reflect.get(reloaded, "navigationPreferences")).toEqual(loadNavigationPreferences());
+  });
+
+  it.each([false, true])("restores the same destination after reordering while Navigation is open (desktop=%s)", async (desktop) => {
+    saveNavigationPreferences({ pinnedIds: [], orderedIds: ["render-test:panel", "other:panel"], mobileCollapsed: false });
+    const app = await mountApp({ selectedWorkspace: workspace, mainView: "workspace", workspaceTool: "other:panel" }, () => html`<p>Test content</p>`);
+    const registry: unknown = Reflect.get(app, "plugins");
+    const shell: unknown = Reflect.get(app, "appShell");
+    if (!(registry instanceof PluginRegistry) || !(shell instanceof AppShellController)) throw new Error("Expected app controllers");
+    await registry.register({ id: "other", plugin: { apiVersion: 4, name: "Other", activate: () => ({ contributions: {
+      workspacePanels: [{ id: "panel", title: "Other", order: 100, render: () => html`<p>Other content</p>` }],
+    } }) } });
+    shell.isMobileNavigationLayout = !desktop;
+    shell.isDesktopSideBySideLayout = desktop;
+    app.requestUpdate();
+    await settle(app);
+    const strip = app.shadowRoot?.querySelector<WorkspacePanel | AppMobileMainTabs>(desktop ? "workspace-panel" : "app-mobile-main-tabs");
+    const opener = namedButton(strip?.shadowRoot, "Test");
+    opener.focus();
+    // Like the keyboard shortcut, this opens Navigation without focusing its menu button.
+    strip?.onShowNavigation?.();
+    await settle(app);
+    const dialog = app.shadowRoot?.querySelector<NavigationDialog>("navigation-dialog");
+    const move = namedButton(dialog?.shadowRoot, "Move Test down");
+    expect(move.disabled).toBe(false);
+    move.click();
+    await settle(app);
+    expect(dialog?.tabs.slice(0, 2).map((tab) => tab.id)).toEqual(["other:panel", "render-test:panel"]);
+    namedButton(dialog?.shadowRoot, "Close").click();
+    await settle(app);
+
+    expect(deepActiveElement(document)).toBe(namedButton(strip?.shadowRoot, "Test"));
+    expect(namedButton(strip?.shadowRoot, "Test")).toBe(opener);
+    opener.click();
+    await settle(app);
+    expect(Reflect.get(app, "state")).toMatchObject({ mainView: "workspace", workspaceTool: "render-test:panel" });
+    expect(app.shadowRoot?.querySelector("workspace-panel")?.shadowRoot?.querySelector(".panel-content")?.textContent).toContain("Test content");
+  });
+
+  it.each(["read", "write"] as const)("keeps failed navigation edits through reopening and retries them after blocked %s recovers", async (blocked) => {
+    const initial = { pinnedIds: [], mobileCollapsed: false };
+    saveNavigationPreferences(initial);
+    const { app } = await mountMobileNavigationApp({ mainView: "chat" });
+    const strip = app.shadowRoot?.querySelector<AppMobileMainTabs>("app-mobile-main-tabs");
+    namedButton(strip?.shadowRoot, "Navigation").click();
+    await settle(app);
+    const dialog = app.shadowRoot?.querySelector<NavigationDialog>("navigation-dialog");
+    if (dialog == null) throw new Error("Expected navigation dialog");
+    const unrelatedErrors = reportBrowserError({}, { kind: "global" }, "Unrelated failure");
+    patchState(app, { browserErrors: unrelatedErrors });
+    const storage = localStorage;
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => { if (blocked === "read") throw new Error("Storage blocked"); return storage.getItem(key); },
+      setItem: () => { throw new Error("Storage blocked"); },
+      clear: () => { storage.clear(); },
+    });
+    namedButton(dialog.shadowRoot, "Move Chat up").click();
+    await settle(app);
+    namedButton(dialog.shadowRoot, "Pin Sessions").click();
+    await settle(app);
+    const changed = { ...initial, orderedIds: ["chat", "navigation"], pinnedIds: ["chat"] };
+    expect(dialog.preferences).toEqual(changed);
+    expect(strip?.tabs.map((tab) => tab.id)).toEqual(["chat"]);
+    expect(loadNavigationPreferences(storage)).toEqual(initial);
+    expect(dialog.preferencesSaveFailed).toBe(true);
+    expect(dialog.shadowRoot?.querySelector("modal-surface [role=alert]")).not.toBeNull();
+    expect(dialog.shadowRoot?.querySelector(".list-reorder-status")?.textContent).toBe("");
+    namedButton(dialog.shadowRoot, "Close").click();
+    await settle(app);
+    namedButton(strip?.shadowRoot, "Navigation").click();
+    await settle(app);
+    const reopened = app.shadowRoot?.querySelector<NavigationDialog>("navigation-dialog");
+    expect(reopened?.preferencesSaveFailed).toBe(true);
+    expect(reopened?.preferences).toEqual(changed);
+    vi.stubGlobal("localStorage", storage);
+    // A different field retries every pending edit, including the earlier order.
+    namedButton(reopened?.shadowRoot, "Collapsed").click();
+    await settle(app);
+    expect(loadNavigationPreferences()).toEqual({ ...changed, mobileCollapsed: true });
+    expect(reopened?.preferencesSaveFailed).toBe(false);
+    expect(reopened?.shadowRoot?.querySelector("[role=alert]")).toBeNull();
+    expect(Reflect.get(app, "state")).toMatchObject({ browserErrors: unrelatedErrors });
+  });
+
+  it("saves only edited fields from a stale tab, including an explicit reset of an unseen order", async () => {
+    const { app } = await mountMobileNavigationApp();
+    namedButton(app.shadowRoot?.querySelector("app-mobile-main-tabs")?.shadowRoot, "Navigation").click();
+    await settle(app);
+    const dialog = app.shadowRoot?.querySelector<NavigationDialog>("navigation-dialog");
+    if (dialog == null) throw new Error("Expected navigation dialog");
+    // Another tab reorders after this app loaded its default snapshot.
+    const external = { pinnedIds: [], orderedIds: ["chat", "navigation"], mobileCollapsed: false };
+    saveNavigationPreferences(external);
+    namedButton(dialog.shadowRoot, "Collapsed").click();
+    await settle(app);
+    namedButton(dialog.shadowRoot, "Pin Sessions").click();
+    await settle(app);
+    expect(loadNavigationPreferences()).toEqual({ ...external, pinnedIds: ["chat"], mobileCollapsed: true });
+    expect(dialog.preferences.orderedIds).toBeUndefined();
+    namedButton(dialog.shadowRoot, "Reset order").click();
+    await settle(app);
+    expect(loadNavigationPreferences()).toEqual({ pinnedIds: ["chat"], mobileCollapsed: true });
+  });
+
+  it("retries a failed explicit reset without overwriting another tab's unrelated preferences", async () => {
+    const { app } = await mountMobileNavigationApp();
+    namedButton(app.shadowRoot?.querySelector("app-mobile-main-tabs")?.shadowRoot, "Navigation").click();
+    await settle(app);
+    const dialog = app.shadowRoot?.querySelector<NavigationDialog>("navigation-dialog");
+    if (dialog == null) throw new Error("Expected navigation dialog");
+    saveNavigationPreferences({ pinnedIds: [], orderedIds: ["chat", "navigation"], mobileCollapsed: false });
+    const storage = localStorage;
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => storage.getItem(key),
+      setItem: () => { throw new Error("Storage blocked"); },
+      clear: () => { storage.clear(); },
+    });
+    namedButton(dialog.shadowRoot, "Reset order").click();
+    await settle(app);
+    expect(dialog.preferencesSaveFailed).toBe(true);
+    vi.stubGlobal("localStorage", storage);
+    // Pins change elsewhere while our reset is pending. Retry must preserve them.
+    saveNavigationPreferences({ pinnedIds: ["chat"], orderedIds: ["chat", "navigation"], mobileCollapsed: false });
+    namedButton(dialog.shadowRoot, "Collapsed").click();
+    await settle(app);
+    expect(loadNavigationPreferences()).toEqual({ pinnedIds: ["chat"], mobileCollapsed: true });
+    expect(dialog.preferencesSaveFailed).toBe(false);
+  });
+
+  it("persists order changes across the dialog, mobile tabs, and desktop tools without changing selection", async () => {
+    saveNavigationPreferences({ pinnedIds: [], orderedIds: ["missing:tool"], mobileCollapsed: false });
+    const app = new RenderOnlyApp();
+    const registry: unknown = Reflect.get(app, "plugins");
+    const shell: unknown = Reflect.get(app, "appShell");
+    if (!(registry instanceof PluginRegistry) || !(shell instanceof AppShellController)) throw new Error("Expected app controllers");
+    Reflect.set(app, "verifiedPluginModeByMachine", new Map([["local", "recovery-disabled"]]));
+    await registry.register({
+      id: "render-test",
+      plugin: { apiVersion: 4, name: "Render test", activate: () => ({ contributions: {
+        workspacePanels: [
+          { id: "panel", title: "First", order: 1, render: () => html`<p>Selected content</p>` },
+          { id: "second", title: "Second", order: 2, render: () => html`<p>Other content</p>` },
+        ],
+      } }) },
+    });
+    patchState(app, { selectedWorkspace: workspace, workspaces: [workspace], mainView: "workspace", workspaceTool: "render-test:panel" });
+    shell.isMobileNavigationLayout = true;
+    shell.isDesktopSideBySideLayout = false;
+    document.body.append(app);
+    await settle(app);
+    namedButton(app.shadowRoot?.querySelector("app-mobile-main-tabs")?.shadowRoot, "Navigation").click();
+    await settle(app);
+    const dialog = app.shadowRoot?.querySelector<NavigationDialog>("navigation-dialog");
+    if (dialog == null) throw new Error("Expected navigation dialog");
+    const sharedTitles = () => [...app.shadowRoot?.querySelector("app-mobile-main-tabs")?.shadowRoot?.querySelectorAll<HTMLButtonElement>(".mobile-tabs button") ?? []].map((button) => button.title);
+    const toolTitles = () => [...app.shadowRoot?.querySelector("workspace-panel")?.shadowRoot?.querySelectorAll<HTMLButtonElement>(".tabs button") ?? []].map((button) => button.title);
+    const destinations = () => dialog.tabs.map((tab) => tab.id);
+    const universe = ["navigation", "chat", "render-test:panel", "render-test:second"];
+    expect(dialog.pinUniverse).toEqual(universe);
+    expect(destinations()).toEqual(universe);
+
+    // Drive the dialog's public preference boundary; reorder gestures have their own UI tests.
+    const move = async (id: string, neighbor: string, position: "before" | "after") => {
+      dialog.onPreferencesChange?.({ ...dialog.preferences, orderedIds: moveNavigationTab(id, neighbor, position, dialog.preferences.orderedIds, dialog.pinUniverse ?? []) }, "orderedIds");
+      await settle(app);
+      expect(app.shadowRoot?.querySelector("workspace-panel")?.shadowRoot?.querySelector(".panel-content")?.textContent).toContain("Selected content");
+      expect(dialog.selectedTab).toBe("render-test:panel");
+    };
+    await move("render-test:second", "navigation", "before");
+    expect(destinations()).toEqual(["render-test:second", "navigation", "chat", "render-test:panel"]);
+    expect(sharedTitles()).toEqual(["Second", "Sessions", "Chat", "First", "Navigation"]);
+
+    shell.isMobileNavigationLayout = false;
+    shell.isDesktopSideBySideLayout = true;
+    app.requestUpdate();
+    await settle(app);
+    expect(destinations()).toEqual(["render-test:second", "render-test:panel"]);
+    expect(toolTitles()).toEqual(["Second", "First"]);
+    expect(dialog.pinUniverse).toEqual(universe);
+    await move("render-test:panel", "render-test:second", "before");
+    expect(destinations()).toEqual(["render-test:panel", "render-test:second"]);
+    expect(toolTitles()).toEqual(["First", "Second"]);
+    expect(loadNavigationPreferences().orderedIds).toEqual(["missing:tool", "render-test:panel", "render-test:second", "navigation", "chat"]);
+
+    // Pin filtering must not undo ordering, including when the shared strip returns.
+    dialog.onPreferencesChange?.({ ...dialog.preferences, pinnedIds: ["chat", "render-test:second"] }, "pinnedIds");
+    await settle(app);
+    expect(toolTitles()).toEqual(["Second"]);
+    for (const mobile of [false, true]) {
+      shell.isDesktopSideBySideLayout = false;
+      shell.isMobileNavigationLayout = mobile;
+      app.requestUpdate();
+      await settle(app);
+      expect(sharedTitles()).toEqual(["Second", "Chat", "Navigation"]);
+      expect(destinations()).toEqual(["render-test:panel", "render-test:second", ...(mobile ? ["navigation"] : []), "chat"]);
+    }
+    dialog.onPreferencesChange?.({ ...dialog.preferences, pinnedIds: [] }, "pinnedIds");
+    await settle(app);
+    document.body.replaceChildren();
+    const reloaded = await mountApp({ selectedWorkspace: workspace }, () => html`<p>Restored tool</p>`);
+    const restoredShell: unknown = Reflect.get(reloaded, "appShell");
+    if (!(restoredShell instanceof AppShellController)) throw new Error("Expected shell controller");
+    restoredShell.isMobileNavigationLayout = true;
+    restoredShell.isDesktopSideBySideLayout = false;
+    reloaded.requestUpdate();
+    await settle(reloaded);
+    expect([...reloaded.shadowRoot?.querySelector("app-mobile-main-tabs")?.shadowRoot?.querySelectorAll<HTMLButtonElement>(".mobile-tabs button") ?? []].map((button) => button.title)).toEqual(["Test", "Sessions", "Chat", "Navigation"]);
+    namedButton(reloaded.shadowRoot?.querySelector("app-mobile-main-tabs")?.shadowRoot, "Navigation").click();
+    await settle(reloaded);
+    const restoredDialog = reloaded.shadowRoot?.querySelector<NavigationDialog>("navigation-dialog");
+    expect(restoredDialog?.preferences).toEqual(loadNavigationPreferences());
+    namedButton(restoredDialog?.shadowRoot, "Reset order").click();
+    await settle(reloaded);
+    expect(loadNavigationPreferences()).not.toHaveProperty("orderedIds");
+    expect([...reloaded.shadowRoot?.querySelector("app-mobile-main-tabs")?.shadowRoot?.querySelectorAll<HTMLButtonElement>(".mobile-tabs button") ?? []].map((button) => button.title)).toEqual(["Sessions", "Chat", "Test", "Navigation"]);
+    expect(restoredDialog?.tabs.map((tab) => tab.id)).toEqual(["navigation", "chat", "render-test:panel"]);
   });
 
   it("collapses only the mobile tab bar, keeping breadcrumbs and separate Navigation and Actions controls", async () => {
@@ -1038,11 +1254,14 @@ describe("application rendering boundaries", () => {
   it("refreshes guarded surfaces when built-in registration finishes asynchronously", async () => {
     let finishActivation: () => void = () => { throw new Error("Activation gate was not initialized"); };
     const ready = new Promise<void>((resolve) => { finishActivation = resolve; });
-    vi.spyOn(corePlugin, "activate").mockImplementationOnce(async () => {
-      await ready;
-      return { contributions: { workspacePanels: [{
-        id: "late-panel", title: "Late panel", render: () => html`<p>Loaded asynchronously</p>`,
-      }] } };
+    vi.spyOn(core, "createCorePlugin").mockReturnValueOnce({
+      ...core.corePlugin,
+      activate: async () => {
+        await ready;
+        return { contributions: { workspacePanels: [{
+          id: "late-panel", title: "Late panel", render: () => html`<p>Loaded asynchronously</p>`,
+        }] } };
+      },
     });
     const app = await mountApp({ selectedWorkspace: workspace, workspaces: [workspace] });
     Reflect.set(app, "verifiedPluginModeByMachine", new Map([["local", "recovery-disabled"]]));
@@ -1164,7 +1383,7 @@ describe("application rendering boundaries", () => {
     const app = await mountApp({
       selectedProject: { id: "project", name: "Project", path: "/repo", createdAt: "now" },
       selectedWorkspace: workspace, workspaces: [workspace], selectedSession: session, sessions: [session],
-      mainView: "chat", messages: [{ role: "assistant", parts: [{ type: "text", text: "[file](./reports/a%20%231.txt)" }] }],
+      mainView: "chat", messages: [{ role: "assistant", parts: [{ type: "text", text: "file://./reports/a%20%231.txt" }] }],
     });
     const registry: unknown = Reflect.get(app, "plugins");
     if (!(registry instanceof PluginRegistry)) throw new Error("Expected plugin registry");
@@ -1225,8 +1444,7 @@ describe("application rendering boundaries", () => {
     const refreshSelected = vi.spyOn(sessions, "refreshSelectedSession").mockResolvedValue();
     const refreshWorkspace = vi.spyOn(sessions, "refreshCurrentWorkspaceSessions").mockResolvedValue();
     await settle(app);
-    const retry = [...app.shadowRoot?.querySelectorAll<HTMLButtonElement>("main .error button") ?? []].find((button) => button.textContent.trim() === "Retry");
-    if (retry === undefined) throw new Error("Expected a recovery Retry button");
+    const retry = namedButton(app.shadowRoot?.querySelector("notification-area")?.shadowRoot, "Retry");
     retry.click();
 
     if (recovery === "session-refresh") {
@@ -1246,9 +1464,9 @@ describe("application rendering boundaries", () => {
       browserErrors: reportBrowserError({}, sessionBrowserErrorScope("local", session.id), "Prompt delivery could not be confirmed"),
     });
     await settle(app);
-    expect(app.shadowRoot?.textContent).toContain("Prompt delivery could not be confirmed");
-    const retry = [...app.shadowRoot?.querySelectorAll<HTMLButtonElement>("main .error button") ?? []].find((button) => button.textContent.trim() === "Retry");
-    expect(retry).toBeUndefined();
+    const notifications = app.shadowRoot?.querySelector("notification-area")?.shadowRoot;
+    expect(notifications?.textContent).toContain("Prompt delivery could not be confirmed");
+    expect(notifications?.querySelector(".notification-retry")).toBeNull();
   });
 
   it("updates the workspace empty state as project loading completes", async () => {

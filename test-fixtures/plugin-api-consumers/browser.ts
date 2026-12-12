@@ -14,7 +14,10 @@ import type {
   QualifiedContributionId,
   SessionLabelContext,
   ContentRenderingCapability,
+  MarkdownExtensionContribution,
+  MarkdownRenderingCapability,
   ContentRendererInput,
+  TranscriptRendererContribution,
   JsonValue,
   PluginCapability,
   StylesheetIntegrationCapabilityV1,
@@ -40,6 +43,61 @@ import type {
   TerminalCommandRun,
 } from "@jmfederico/pi-web/plugin-api";
 
+export const transcriptToolRenderer: TranscriptRendererContribution = {
+  id: "tool", target: "tool",
+  resolve(toolName, next) {
+    const name: string = toolName;
+    if (name !== "read") return next();
+    const downstream = next();
+    return {
+      render(input) {
+        const status: "pending" | "running" | "success" | "error" = input.entry.status;
+        const sessionId: string = input.scope.sessionId;
+        void [status, sessionId, input.entry.args, input.entry.details, input.signal, input.fail];
+        // @ts-expect-error Tool targets infer tool input, not custom-message input.
+        input.entry.customType;
+        // @ts-expect-error Transcript rendering conveys no provenance.
+        input.source;
+        return downstream?.render(input);
+      },
+    };
+  },
+};
+
+export const transcriptMessageRenderer: TranscriptRendererContribution = {
+  id: "message", target: "custom-message", customType: "notice",
+  render(input) {
+    const customType: string = input.entry.customType;
+    void [customType, input.entry.content];
+    // @ts-expect-error Custom-message targets infer message input, not tool input.
+    input.entry.toolName;
+    return undefined;
+  },
+};
+
+export function checkTranscriptContributions(v4: PluginContributions, v5: PluginContributionsV5): void {
+  v5.transcriptRenderers = [transcriptToolRenderer, transcriptMessageRenderer];
+  // @ts-expect-error Transcript contributions are v5-only.
+  v4.transcriptRenderers = [];
+}
+
+export function checkMarkdownExtensions(v4: PluginContributions, v5: PluginContributionsV5, capability: MarkdownRenderingCapability): void {
+  const extension: MarkdownExtensionContribution = {
+    id: "highlight", level: "inline",
+    start: (source) => source.includes("==") ? source.indexOf("==") : undefined,
+    tokenize: (source) => source.startsWith("==x==") ? { raw: "==x==", text: "x" } : undefined,
+    render: (token) => `<mark>${token.text}</mark>`,
+  };
+  v5.markdownExtensions = [extension];
+  // @ts-expect-error Syntax contributions are v5-only.
+  v4.markdownExtensions = [extension];
+  capability.render({ machineId: "local", text: "==x==", allowManualPreview: true });
+  // @ts-expect-error Document HTML policy belongs to the host, not the caller.
+  capability.render({ machineId: "local", text: "x", toSafeHtml: (text: string) => text });
+  // @ts-expect-error Synchronous rendering cannot return a Promise.
+  extension.render = async () => "<mark>x</mark>";
+}
+
 export function previewSessionAgePolicy(sessions: readonly PluginSessionSnapshot[], cutoff: number) {
   return sessions.filter((session) => {
     if (session.pinned !== false || session.runtime === "busy") return false;
@@ -53,6 +111,8 @@ export async function manageSavedSession(context: PluginRuntimeContextV5): Promi
   if (sessions === undefined) return; // Hosts predating this optional service.
   const selected = { projectId: "fixture-project", workspaceId: "fixture-workspace", sessionId: "fixture-session" };
   await sessions.get(selected);
+  if (sessions.abort !== undefined) await sessions.abort(selected);
+  if (sessions.close !== undefined) await sessions.close(selected);
   await sessions.pin(selected);
   await sessions.unpin(selected);
   await sessions.archive(selected);

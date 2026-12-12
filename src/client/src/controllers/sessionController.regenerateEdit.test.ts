@@ -25,15 +25,15 @@ describe("message mutation ownership", () => {
   it("never mutates a newly selected conversation after the leaf read resolves", async () => {
     let state: AppState = { ...initialAppState(), selectedSession: oldSession };
     const read = deferred<CommandResult>();
-    const regenerate = vi.fn<typeof defaultApi.regenerate>();
+    const editMessage = vi.fn<typeof defaultApi.editMessage>();
     const controller = new SessionController(() => state, (patch) => { state = { ...state, ...patch }; }, () => undefined,
-      new InMemorySessionSelectionMemory(), { api: { ...defaultApi, runCommand: () => read.promise, regenerate }, socket: new FakeSocket() });
-    const action = controller.regenerate({ entryId: "assistant" });
+      new InMemorySessionSelectionMemory(), { api: { ...defaultApi, runCommand: () => read.promise, editMessage }, socket: new FakeSocket() });
+    const action = controller.editMessage("assistant", 0, "old conversation draft");
     const rejection = expect(action).rejects.toThrow();
     state = { ...state, selectedSession: replacementSession };
     read.resolve({ type: "tree", tree });
     await rejection;
-    expect(regenerate).not.toHaveBeenCalled();
+    expect(editMessage).not.toHaveBeenCalled();
     controller.dispose();
   });
 

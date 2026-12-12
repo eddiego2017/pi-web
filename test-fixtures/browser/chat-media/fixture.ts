@@ -2,7 +2,6 @@ import { normalizeMessages } from "../../../src/client/src/chatMessages";
 import { DEFAULT_CHAT_BEHAVIORS } from "../../../src/client/src/chatBehaviors";
 import { applyTranscriptEvent } from "../../../src/client/src/chatTranscript";
 import type { ChatLine } from "../../../src/client/src/chatTypes";
-import { messageNavigationEntries, type MessageNavigationEntry } from "../../../src/client/src/messageNavigator";
 import type { SessionUiEvent } from "../../../src/client/src/sessionSocket";
 import type { ChatMedia } from "../../../src/client/src/components/ChatMedia";
 import { ChatView } from "../../../src/client/src/components/ChatView";
@@ -99,7 +98,6 @@ await Promise.all([layout.updateComplete, chat.updateComplete]);
 
 interface RetentionFixture {
   handoffResult(): Promise<void>;
-  navigateToMedia(): Promise<void>;
   retireTab(): Promise<void>;
   prependHistory(): Promise<void>;
   completeNeighbor(): Promise<void>;
@@ -109,8 +107,6 @@ interface RetentionFixture {
     scrollKey: string;
     messageStart: number;
     messages: ChatLine[];
-    current: MessageNavigationEntry | undefined;
-    capturedTarget: MessageNavigationEntry | undefined;
   };
 }
 
@@ -119,7 +115,6 @@ declare global {
 }
 
 if (retention) {
-  let capturedTarget: MessageNavigationEntry | undefined;
   const settle = async (): Promise<void> => {
     await chat.updateComplete;
     await chat.updateComplete;
@@ -134,20 +129,13 @@ if (retention) {
   window.chatMediaRetention = {
     async handoffResult() {
       await apply({ type: "message.identity", toolCallId: "call-cas-first", entryId: "cas-first" });
-      capturedTarget = messageNavigationEntries(chat.messages, chat.messageStart).find((entry) => entry.entryId === "cas-first");
-      if (capturedTarget === undefined) throw new Error("Missing durable media navigation target");
-    },
-    async navigateToMedia() {
-      if (capturedTarget === undefined) throw new Error("Capture the media target after its public identity handoff");
-      chat.navigateToMessage(capturedTarget);
-      await settle();
     },
     async retireTab() {
       chat.scrollKey = "retention-tab-two";
       await settle();
     },
     async prependHistory() {
-      // One raw history entry expands into two display lines, moving the captured target's index.
+      // One raw history entry expands into two display lines, changing display indexes.
       chat.messages = [...normalizeMessages([{
         role: "assistant", entryId: "retention-earlier", content: [
           { type: "text", text: "Earlier" },
@@ -161,7 +149,7 @@ if (retention) {
     handoffNeighbor: () => apply({ type: "message.identity", streamId: "retention-neighbor", entryId: "retention-reply" }),
     state: () => ({
       sessionId: chat.sessionId, scrollKey: chat.scrollKey, messageStart: chat.messageStart,
-      messages: chat.messages, current: chat.currentNavigableMessage(), capturedTarget,
+      messages: chat.messages,
     }),
   };
   await settle();

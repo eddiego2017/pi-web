@@ -1,5 +1,6 @@
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
+import { ASK_USER_CONTEXT_MAX_LENGTH } from "../../shared/apiTypes.js";
 import { createAskUserToolDefinition } from "./askUserTool.js";
 import { AskUserValidationError } from "./askUserDomain.js";
 import { stubExtensionToolContext } from "./piSessionService.testSupport.js";
@@ -35,11 +36,14 @@ describe("createAskUserToolDefinition", () => {
     expect(tool.exposure).toBe("model-only");
   });
 
-  it("bounds the question set in its parameter schema", () => {
+  it("bounds questions and optional context in its parameter schema", () => {
     const { tool } = testTool();
     expect(tool.parameters).toMatchObject({
       type: "object", required: ["questions"],
-      properties: { questions: { type: "array", minItems: 1, maxItems: 20 } },
+      properties: {
+        context: { type: "string", maxLength: ASK_USER_CONTEXT_MAX_LENGTH },
+        questions: { type: "array", minItems: 1, maxItems: 20 },
+      },
     });
   });
 
@@ -52,10 +56,9 @@ describe("createAskUserToolDefinition", () => {
 
     expect(getSessionId).not.toHaveBeenCalled();
     expect(result.terminate).toBe(true);
-    expect(result.details).toEqual({ ask: {
+    expect(result.details).toEqual({ interventionRequired: true, ask: {
       askId: "ask-1", askedAt: "2026-02-01T10:00:00.000Z", questions: twoQuestions.questions,
     } });
-    expect(firstText(result.content)).toBe("Posted 2 questions to the user as ask ask-1. Ending this run; the answers arrive as a follow-up message that wakes you, naming every question the user left unanswered. Do not repost these questions.");
   });
 
   it("defaults omitted options to an empty list for free-text questions", async () => {
@@ -74,11 +77,19 @@ describe("createAskUserToolDefinition", () => {
     expect(result.details.ask.questions).toEqual(rich);
   });
 
+  it("stores a full task proposal with a 48 KiB prompt as context", async () => {
+    const { tool } = testTool();
+    const prompt = "x".repeat(48 * 1024);
+    const context = `**Proposed task**\n\n- **Schedule:** Mondays at 09:00 UTC\n- **Target:** Demo workspace\n\n**Prompt**\n\n${prompt}`;
+    const result = await tool.execute("call-context", { ...twoQuestions, context }, undefined, undefined, ctx);
+    expect(result.details).toMatchObject({ ask: { context } });
+  });
+
   it("builds independent results without superseding prior questions", async () => {
     const { tool } = testTool();
     const first = await tool.execute("call-first", twoQuestions, undefined, undefined, ctx);
     const second = await tool.execute("call-second", { questions: [{ id: "again", question: "Still there?" }] }, undefined, undefined, ctx);
-    expect(second.details).toEqual({ ask: {
+    expect(second.details).toEqual({ interventionRequired: true, ask: {
       askId: "ask-2", askedAt: "2026-02-01T10:00:00.000Z", questions: [{ id: "again", question: "Still there?", options: [] }],
     } });
     expect(first.details).toMatchObject({ ask: { askId: "ask-1" } });

@@ -3,10 +3,6 @@ import { message } from "../localization/service";
 export default {
   anthropicSubscriptionAuth: message<{ usageUrl: string }>("Anthropic subscription auth is active. Third-party harness usage draws from extra usage and is billed per token, not your Claude plan limits. Manage extra usage at {usageUrl}.", "Billing notice for Anthropic subscription credentials; Claude is a product name, usageUrl is the unchanged billing settings URL"),
   navigation: message("Chat navigation", "Accessible name for transcript jump controls"),
-  messageNavigation: message("Message navigation", "Readable user and agent message controls"),
-  previousMessage: message("Previous message", "Move to the previous readable message"),
-  nextMessage: message("Next message", "Move to the next readable message"),
-  jumpMessage: message("Jump to message", "Open the paginated readable message index"),
   jumpTop: message("Jump to top", "Scroll to the beginning of loaded chat history"),
   jumpEnd: message("Jump to end", "Scroll to the end of chat history"),
   endTitle: message<{ state: string }>("{state, select, disabled {Jump to end} following {Following live — jump to end} other {Jump to end and follow live}}", "End button tooltip according to automatic following state"),

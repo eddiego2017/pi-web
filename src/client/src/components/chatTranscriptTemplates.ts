@@ -1,15 +1,20 @@
-import { html, nothing } from "lit";
+import { html, nothing, type TemplateResult } from "lit";
 import "./ChatMedia";
+import { resolveAppUrl } from "../appUrl";
+import { stripTerminalFormatting } from "../formatting/terminalText";
+import { sessionMessagePresentation } from "../chatSessionMessages";
 import { localizedArgumentSummary, localizedChatText } from "../localizedChatPresentation";
 import { chatTranscriptMessages as messages } from "../chatTranscriptMessages";
 import { live } from "lit/directives/live.js";
 import { cache } from "lit/directives/cache.js";
-import { MessageActionsMenu } from "./chat/MessageActionsMenu";
-import { renderSessionWarningIcon } from "./shared";
+import "./chat/MessageActionsMenu";
+import { renderMessageFrame } from "./chat/MessageFrame";
 import { chatToolOutputLabel, chatMessageGroupClassName, chatMessageGroupLabel, localizedChatGroupSummary } from "./chat/transcriptLabels";
+import { interventionRequestText } from "../chatInterventions";
 import { chatMessageHasHeader, summarizeChatGroup, type ChatDisplayGroup, type ChatGroup } from "../chatGroups";
 import type { ChatBehaviors } from "../chatBehaviors";
 import type { AskUserSubmission, SessionRef } from "../api";
+import type { QuestionActionsCallback } from "./questionActions";
 import type { AskUserOutcome } from "../../../shared/apiTypes";
 import type { ChatContentRendering } from "../formatting/contentRendering";
 import type { MarkdownWorkspaceContext } from "../formatting/workspaceLinks";
@@ -17,6 +22,8 @@ import type { ChatLine, ChatPart } from "../chatTypes";
 import type { ImageOpenDetail } from "./ImagePresentation";
 import type { ChatMessageActionController } from "./ChatMessageActionController";
 import type { ChatMessageEditingController } from "./ChatMessageEditingController";
+import type { RegisteredTranscriptRenderer, TranscriptToolRendererSelection } from "../plugins/transcriptRenderers";
+import type { TranscriptRendererScope, TranscriptToolEntry } from "../../../plugin-api";
 
 export interface TranscriptGroupDisclosure {
   open: boolean;
@@ -33,30 +40,26 @@ export interface TranscriptRenderContext {
   messageStart: number;
   behaviors: ChatBehaviors;
   contentRendering: ChatContentRendering | undefined;
+  transcriptRenderers: readonly RegisteredTranscriptRenderer[];
+  toolRendererSelection: (entry: TranscriptToolEntry) => TranscriptToolRendererSelection;
+  rendererScope: TranscriptRendererScope;
   workspaceContext: MarkdownWorkspaceContext | undefined;
   anchors: {
     message: (index: number, message: ChatLine) => string | undefined;
     event: (index: number, message: ChatLine) => string | undefined;
   };
-  navigation: {
-    key: (index: number) => string | undefined;
-    highlightedKey: string | undefined;
-  };
   disclosure: {
     isOpen: (key: string, defaultOpen: boolean) => boolean;
     toggle: (key: string, event: Event, defaultOpen: boolean) => void;
   };
-  metadata: {
-    expandedKey: string | undefined;
-    label: (message: ChatLine) => string;
-    expand: (key: string | undefined) => void;
-  };
+  metadataLabel: (message: ChatLine) => string;
   actions: ChatMessageActionController;
   editing?: ChatMessageEditingController;
   openQuestionId: () => string | undefined;
   questionOutcomes: ReadonlyMap<string, AskUserOutcome[]>;
   questionIds: ReadonlySet<string>;
   askDraftSessionId: string;
+  onQuestionActionsChange?: QuestionActionsCallback | undefined;
   onSubmitAsk: ((askId: string, submission: AskUserSubmission) => void | Promise<void>) | undefined;
   openImageGallery: (images: readonly { part: Extract<ChatPart, { type: "image" }>; description: () => string }[], selectedIndex: number) => void;
 }
@@ -66,19 +69,14 @@ export function renderMessage(context: TranscriptRenderContext, message: ChatLin
     const toolOnly = isToolExecutionOnlyMessage(message);
     const hasHeader = chatMessageHasHeader(message);
     const shellClass = toolOnly ? "msg tool-execution-shell" : "msg ask-user-record-shell";
+    const requestClass = message.parts.every((part) => part.type === "askUserQuestion") ? " ask-user-request-shell" : "";
     const conversationClass = hasHeader && (message.role === "user" || message.role === "assistant") ? " conversation-message conversation-layout chat-message" : "";
+    const body = html`${message.parts.map((part, partIndex) => renderPart(context, part, message, index, partIndex))}`;
     return html`
-      <article class=${`${hasHeader ? `msg ${message.role}${conversationClass}` : shellClass} ui-transcript-surface${context.navigation.key(index) !== undefined && context.navigation.key(index) === context.navigation.highlightedKey ? " navigation-highlight" : ""}`} data-message-navigation-key=${context.navigation.key(index) ?? nothing} data-speaker=${conversationClass !== "" ? message.role : nothing} data-index=${index} data-scroll-anchor-id=${context.anchors.message(index, message) ?? nothing}>
-        ${conversationClass !== "" ? html`
-          <div class="conversation-content chat-message-content">
-            ${renderMessageHeader(context, message, String(index), index, entryActionHeaders, undefined, true)}
-            <div class="conversation-body chat-message-body">${message.parts.map((part, partIndex) => renderPart(context, part, message, index, partIndex))}</div>
-          </div>
-          ${renderMessageMetadata(context, message, String(index))}
-        ` : html`
-          ${hasHeader ? renderMessageHeader(context, message, String(index), index, entryActionHeaders) : null}
-          ${message.parts.map((part, partIndex) => renderPart(context, part, message, index, partIndex))}
-        `}
+      <article class=${`${hasHeader ? `msg ${message.role}${conversationClass}${requestClass}` : shellClass} ui-transcript-surface`} data-speaker=${conversationClass !== "" ? message.role : nothing} data-index=${index} data-scroll-anchor-id=${context.anchors.message(index, message) ?? nothing}>
+        ${hasHeader ? renderFramedMessage(context, message, String(index), index, entryActionHeaders, body, {
+          actionPlacement: conversationClass !== "" ? "corner" : "header", conversation: conversationClass !== "",
+        }) : body}
       </article>
     `;
   }
@@ -96,9 +94,7 @@ export function renderToolImageOutputs(context: TranscriptRenderContext, group: 
     const images = parts.map((image, imageIndex) => ({ ...image,
       description: () => messages.t("toolImage", { name: image.output.toolName ?? "", named: image.output.toolName === undefined || image.output.toolName === "" ? "no" : "yes", index: imageIndex + 1, total: parts.length }),
     }));
-    return html`
-      <article class="msg tool-image-output conversation-message ui-transcript-surface" data-index=${first.index} data-scroll-anchor-id=${context.anchors.message(first.index, first.message) ?? nothing}>
-        ${outputs.length === 1 ? renderMessageHeader(context, first.message, String(first.index), first.index, entryActionHeaders, label) : html`<div class="msg-header"><span class="label">${label}</span></div>`}
+    const body = html`
         <div class="tool-image-thumbnails">
           ${images.map((image, imageIndex) => html`
             <pi-web-transcript-image .imagePart=${image.part} .thumbnail=${true} .description=${image.description}
@@ -112,10 +108,18 @@ export function renderToolImageOutputs(context: TranscriptRenderContext, group: 
           <details class="image-output-sources" ?open=${live(sourcesOpen)} @toggle=${(event: Event) => { context.disclosure.toggle(sourcesKey, event, false); }}>
             <summary class="ui-transcript-disclosure">${messages.t("sources", { count: outputs.length })}</summary>
             ${sourcesOpen ? outputs.map((output, outputIndex) => html`<section class="image-output-source" aria-label=${messages.t("output", { index: outputIndex + 1 })}>
-              ${renderMessageHeader(context, output.message, `image-source:${String(output.index)}`, output.index, entryActionHeaders, messages.t("sourceHeader", { name: output.toolName ?? "", named: output.toolName === undefined || output.toolName === "" ? "no" : "yes", index: outputIndex + 1 }))}
+              ${renderFramedMessage(context, output.message, `image-source:${String(output.index)}`, output.index, entryActionHeaders, undefined, {
+                actionPlacement: "header", label: messages.t("sourceHeader", { name: output.toolName ?? "", named: output.toolName === undefined || output.toolName === "" ? "no" : "yes", index: outputIndex + 1 }),
+              })}
             </section>`) : nothing}
           </details>
         `}
+    `;
+    return html`
+      <article class="msg tool-image-output conversation-message ui-transcript-surface" data-index=${first.index} data-scroll-anchor-id=${context.anchors.message(first.index, first.message) ?? nothing}>
+        ${outputs.length === 1
+          ? renderFramedMessage(context, first.message, String(first.index), first.index, entryActionHeaders, body, { actionPlacement: "header", label })
+          : renderMessageFrame({ heading: label, actionPlacement: "header", body })}
       </article>
     `;
   }
@@ -151,8 +155,10 @@ export function renderMessageGroupBody(context: TranscriptRenderContext, { messa
         ${messages.map(({ message, index }, offset) => {
           return html`
             <section class=${`group-msg ${message.role} ui-transcript-surface`} data-index=${index} data-scroll-anchor-id=${context.anchors.event(index, message) ?? nothing}>
-              ${chatMessageHasHeader(message) ? html`<div class="transcript-content">${renderMessageHeader(context, message, `${String(startIndex)}:${String(offset)}`, index, entryActionHeaders)}</div>` : null}
-              ${renderGroupedParts(context, message, index)}
+              ${chatMessageHasHeader(message) ? renderFramedMessage(context, message, `${String(startIndex)}:${String(offset)}`, index, entryActionHeaders,
+                html`${renderGroupedParts(context, message, index)}`, {
+                  actionPlacement: message.role === "assistant" || message.role === "user" ? "corner" : "header",
+                }) : renderGroupedParts(context, message, index)}
             </section>`;
         })}
       </div>
@@ -178,39 +184,63 @@ function renderGroupedParts(context: TranscriptRenderContext, message: ChatLine,
   `);
 }
 
-export function renderMessageHeader(context: TranscriptRenderContext, message: ChatLine, key: string, index: number, entryActionHeaders: ReadonlySet<ChatLine>, label?: string, metadataBelow = false) {
-    const meta = context.metadata.label(message);
-    const expanded = context.metadata.expandedKey === key;
-    const detailId = `message-meta-${key}`;
-    const conversation = label === undefined && (message.role === "user" || message.role === "assistant");
-    const heading = label ?? messages.t("role", { role: message.role });
-    return html`
-      <div class=${conversation ? "msg-header conversation-header chat-message-header" : "msg-header"}>
-        <span class=${conversation ? "visually-hidden" : "label"}>${heading}</span>
-        <pi-message-actions-menu>
-          <div class="msg-actions-strip">
-            ${renderMessageActions(context, message, key, context.messages[index - context.messageStart] ?? message, entryActionHeaders.has(message))}
-            ${context.editing?.renderActions(context.messages[index - context.messageStart] ?? message, entryActionHeaders.has(message)) ?? nothing}
-            <button type="button" class="msg-meta ui-button ui-button--icon ui-button--small" title=${meta} aria-label=${messages.t("information")} aria-controls=${detailId} aria-expanded=${String(expanded)} @click=${(event: MouseEvent) => {
-              context.metadata.expand(expanded ? undefined : key);
-              const menu = event.currentTarget instanceof HTMLElement ? event.currentTarget.closest("pi-message-actions-menu") : null;
-              if (menu instanceof MessageActionsMenu) menu.close();
-            }}>${renderSessionWarningIcon("info", "msg-info-icon")}</button>
-          </div>
-        </pi-message-actions-menu>
-      </div>
-      ${metadataBelow ? null : renderMessageMetadata(context, message, key)}
-    `;
-  }
-
-function renderMessageMetadata(context: TranscriptRenderContext, message: ChatLine, key: string) {
-  return html`<div id=${`message-meta-${key}`} class="msg-meta-details chat-message-meta" ?hidden=${context.metadata.expandedKey !== key}>${context.metadata.label(message)}</div>`;
+function renderFramedMessage(context: TranscriptRenderContext, message: ChatLine, key: string, index: number, entryActionHeaders: ReadonlySet<ChatLine>, body: TemplateResult | undefined,
+  options: { actionPlacement: "corner" | "header"; conversation?: boolean; label?: string }) {
+  return renderMessageFrame({
+    ...options,
+    heading: options.label ?? renderMessageHeading(context, message),
+    ...(body === undefined ? {} : { body }),
+    actions: renderMessageMenu(context, message, key, index, entryActionHeaders),
+  });
 }
 
-export function renderPart(context: TranscriptRenderContext, part: ChatPart, message: ChatLine, messageIndex: number, partIndex: number) {
+function renderMessageHeading(context: TranscriptRenderContext, message: ChatLine): string | TemplateResult {
+  if (message.role !== "system") return messages.t("role", { role: message.role });
+  const part = message.parts.length === 1 ? message.parts[0] : undefined;
+  const presentation = part?.type === "customMessage" ? sessionMessagePresentation(part.customType, part.content, part.details) : undefined;
+  if (presentation !== undefined) {
+    const sender = presentation.sendingSessionId;
+    // Session-only links resolve the sender's workspace on the original machine.
+    const href = resolveAppUrl(`?${new URLSearchParams({ machine: context.machineId, session: sender, view: "chat" })}`);
+    return html`${messages.rich("sessionMessage", {
+      sender, link: (chunks) => html`<a class="system-message-sender" href=${href}><bdi>${chunks}</bdi></a>`,
+    })}`;
+  }
+  return messages.t("system");
+}
+
+function renderMessageMenu(context: TranscriptRenderContext, message: ChatLine, key: string, index: number, entryActionHeaders: ReadonlySet<ChatLine>) {
+  const source = context.messages[index - context.messageStart] ?? message;
+  const includeEntryActions = entryActionHeaders.has(message);
+  const actions = renderMessageActions(context, message, key, source, includeEntryActions);
+  const editing = context.editing?.renderActions(source, includeEntryActions) ?? nothing;
+  return html`
+    <pi-message-actions-menu>
+      <div class="msg-actions-panel">
+        <div class="msg-meta-details chat-message-meta">${context.metadataLabel(message)}</div>
+        ${actions === null && editing === nothing ? nothing : html`<div class="msg-actions-strip">${actions}${editing}</div>`}
+      </div>
+    </pi-message-actions-menu>
+  `;
+}
+
+function renderTranscriptMarkdown(context: TranscriptRenderContext, text: string, intentKey: string): TemplateResult {
+  return html`<formatted-text class="part" .imagesEnabled=${context.behaviors.loadImages} .codeBlocks=${context.behaviors.codeBlocks}
+    .intentKey=${intentKey} .contentRendering=${context.contentRendering} .machineId=${context.machineId}
+    .workspaceContext=${context.workspaceContext} .text=${text}></formatted-text>`;
+}
+
+export function renderPart(context: TranscriptRenderContext, part: ChatPart, message: ChatLine, messageIndex: number, partIndex: number): TemplateResult | typeof nothing | null {
     const intentKey = JSON.stringify([context.machineId, context.sessionId, message.entryId ?? messageIndex, partIndex]);
+    if (part.type === "customMessage") {
+      const fallback = part.parts.map((fallbackPart, index) => renderPart(context, fallbackPart, message, messageIndex, index));
+      const renderer = context.transcriptRenderers.find((candidate) => candidate.target === "custom-message" && candidate.customType === part.customType);
+      if (renderer?.target !== "custom-message") return html`${fallback}`;
+      return html`<pi-web-transcript-renderer class="part" .itemKey=${intentKey} .scope=${context.rendererScope}
+        .entryId=${message.entryId} .request=${{ kind: "custom-message", renderer, entry: part }}>${fallback}</pi-web-transcript-renderer>`;
+    }
     if (part.type === "text" || part.type === "thinking") {
-      const renderEditable = (content: ReturnType<typeof html>) => context.editing?.renderPart(message, part, content) ?? content;
+      const renderEditable = (content: TemplateResult) => context.editing?.renderPart(message, part, content) ?? content;
       const text = part.type === "text" && part.presentation !== undefined ? localizedChatText(part.presentation) : part.displayText ?? part.text;
       if (text === "") return null;
       if (part.type === "thinking") {
@@ -226,7 +256,7 @@ export function renderPart(context: TranscriptRenderContext, part: ChatPart, mes
       }
       if (part.presentation !== undefined && part.presentation.kind !== "bash" && part.presentation.kind !== "liveShell") return html`<div class="part generated-text" dir="auto">${text}</div>`;
       if (message.role === "bash") return html`<pre class="part shell-output">${text}</pre>`;
-      return renderEditable(html`<formatted-text .imagesEnabled=${context.behaviors.loadImages} .codeBlocks=${context.behaviors.codeBlocks} .intentKey=${intentKey} class="part" .contentRendering=${context.contentRendering} .machineId=${context.machineId} .workspaceContext=${context.workspaceContext} .text=${text}></formatted-text>`);
+      return renderEditable(renderTranscriptMarkdown(context, text, intentKey));
     }
     if (part.type === "skillInvocation") {
       const key = `skill:${intentKey}`;
@@ -247,13 +277,21 @@ export function renderPart(context: TranscriptRenderContext, part: ChatPart, mes
     `;
     if (part.type === "askUserQuestion") {
       const open = context.openQuestionId() === part.ask.askId;
-      return html`<ask-user-card
-        class=${open ? "part open-question-card" : "part closed-question-card"}
-        .ask=${part.ask} .open=${open}
-        .outcomes=${context.questionOutcomes.get(part.ask.askId) ?? []}
-        .draftSessionId=${context.askDraftSessionId}
-        .onSubmit=${open ? context.onSubmitAsk : undefined}
-      ></ask-user-card>`;
+      return html`
+        <div class="part ask-user-request">
+          ${part.ask.context === undefined ? nothing : html`
+            <div class="transcript-content">${renderTranscriptMarkdown(context, part.ask.context, `${intentKey}:ask-context`)}</div>
+          `}
+          <ask-user-card
+            class=${open ? "open-question-card" : "closed-question-card"}
+            .ask=${part.ask} .open=${open}
+            .outcomes=${context.questionOutcomes.get(part.ask.askId) ?? []}
+            .draftSessionId=${context.askDraftSessionId}
+            .onSubmit=${open ? context.onSubmitAsk : undefined}
+            .onActionsChange=${open ? context.onQuestionActionsChange : undefined}
+          ></ask-user-card>
+        </div>
+      `;
     }
     if (part.type === "askUserRecord") return html`
       <ask-user-card
@@ -272,14 +310,25 @@ export function renderPart(context: TranscriptRenderContext, part: ChatPart, mes
       ></pi-web-transcript-image>`;
     }
     if (part.type === "toolCall") return html`<div class="part tool-line ui-transcript-surface ui-transcript-activity ui-transcript-tool"><div class="ui-transcript-heading"><span aria-hidden="true">▶</span> ${part.toolName}<span class="summary">${part.summaryPresentation === undefined ? part.summary : localizedArgumentSummary(part.summaryPresentation)}</span></div></div>`;
-    if (part.type === "toolExecution") return html`<tool-execution-view class="part" .execution=${part}></tool-execution-view>`;
+    if (part.type === "toolExecution") {
+      const request = interventionRequestText(part);
+      if (request !== undefined) return html`
+      <section class="part intervention-request ui-transcript-surface ui-transcript-activity" aria-label=${messages.t("interventionRequest")}>
+        <div class="ui-transcript-heading">${messages.t("interventionRequest")}</div>
+        <p class="intervention-request-text" dir="auto">${request}</p>
+      </section>`;
+      const fallback = html`<tool-execution-view class="part" .execution=${part}></tool-execution-view>`;
+      if (!context.transcriptRenderers.some((candidate) => candidate.target === "tool")) return fallback;
+      return html`<pi-web-transcript-renderer class="part" .itemKey=${intentKey} .scope=${context.rendererScope}
+        .request=${{ kind: "tool", renderers: context.transcriptRenderers, entry: part, selection: context.toolRendererSelection(part) }}>${fallback}</pi-web-transcript-renderer>`;
+    }
     if (part.type === "toolResult") {
       const key = `tool-result:${intentKey}`;
       const open = context.disclosure.isOpen(key, part.isError);
       return html`
       <details class=${`part tool-result ui-transcript-surface ui-transcript-activity ui-transcript-tool${part.isError ? " error" : ""}`} ?open=${live(open)} @toggle=${(event: Event) => { context.disclosure.toggle(key, event, part.isError); }}>
         <summary class="ui-transcript-disclosure ui-transcript-heading">${part.isError ? "✖" : "✓"} ${messages.t("toolResult", { name: part.toolName, failed: part.isError ? "yes" : "no" })}</summary>
-        ${open ? html`<formatted-text .imagesEnabled=${context.behaviors.loadImages} .codeBlocks=${context.behaviors.codeBlocks} .intentKey=${intentKey} .contentRendering=${context.contentRendering} .machineId=${context.machineId} .workspaceContext=${context.workspaceContext} .text=${part.text}></formatted-text>` : nothing}
+        ${open ? html`<formatted-text .imagesEnabled=${context.behaviors.loadImages} .codeBlocks=${context.behaviors.codeBlocks} .intentKey=${intentKey} .contentRendering=${context.contentRendering} .machineId=${context.machineId} .workspaceContext=${context.workspaceContext} .text=${stripTerminalFormatting(part.text)}></formatted-text>` : nothing}
       </details>
     `;
     }

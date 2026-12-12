@@ -5,10 +5,11 @@ import type { SessionNotificationPresentation } from "./sessionNotificationPrese
 import type { RuntimeActivityPresentation } from "./sessionActivityPresentation.js";
 import type { MachineStatusUiEvent } from "./machineStatus.js";
 import type { TerminalPluginMode } from "./requiredTerminalPlugin.js";
-import type { ThinkingLevel } from "./thinkingLevels.js";
+import type { PiWebLogLevel } from "./logLevel.js";
 import type { PiWebDefaultLocalization } from "./defaultLocalization.js";
 export type { PiWebDefaultLocalization, LocalizationHourCycle } from "./defaultLocalization.js";
 import type {
+  DeleteWorkspaceDirectoryOptions,
   DeleteWorkspaceFileResponse,
   FileContentMediaType,
   FileContentResponse,
@@ -40,9 +41,12 @@ import type {
   WorkspaceRemovalPresentation,
   WriteWorkspaceFileOptions,
   WriteWorkspaceFileResponse,
+  MoveWorkspaceDirectoryResponse,
 } from "./pluginApiTypes.js";
 
 export type {
+  MoveWorkspaceDirectoryResponse,
+  DeleteWorkspaceDirectoryOptions,
   DeleteWorkspaceFileResponse,
   FileContentMediaType,
   FileContentResponse,
@@ -248,7 +252,14 @@ export interface PiWebConfigValues {
   quietMode?: boolean;
   host?: string;
   port?: number;
+  /** Minimum service logger level; silent disables this logger. */
+  logLevel?: PiWebLogLevel;
+  /** Emit info-level HTTP request completion logs on this machine. */
+  httpAccessLog?: boolean;
+  /** Legacy Vite-only fallback, ignored when hostAccess is supplied. */
   allowedHosts?: string[] | true;
+  /** Shared gateway/Vite Host policy; omission leaves the decision unset. */
+  hostAccess?: PiWebHostAccess;
   shortcuts?: PiWebShortcutConfig;
   plugins?: PiWebPluginConfigMap;
   /** Deployment base roots; combined with independently configurable path additions. */
@@ -263,20 +274,16 @@ export interface PiWebConfigValues {
   attachments?: PiWebAttachmentsConfig;
   /** Maximum accepted HTTP request body size in bytes (uploads/attachments). */
   maxUploadBytes?: number;
+  /** Machine default parent folder for new Git worktrees. */
+  defaultWorktreeFolder?: string;
   /** Destination for newly archived transcripts; the index remains in the PI WEB data directory. */
-  sessionArchive?: { directory?: string };
-  /** Machine-wide naming overrides; defaults are the session model, 24 tokens, and minimal thinking. */
-  sessionNaming?: {
-    model?: string;
-    maxTokens?: number;
-    thinkingLevel?: ThinkingLevel;
-    /** Total wall time in milliseconds; defaults to 10000 when omitted. */
-    timeoutMs?: number;
-  };
+  sessionArchive?: { directory?: string; root?: string };
   /** When true, LLMs can start new sessions via the spawn_session tool. */
   spawnSessions?: boolean;
   /** When true, LLMs can send messages to other sessions. On by default; independent of spawning. */
   sessionMessages?: boolean;
+  /** Allow messaging across all projects on this machine. Off by default; requires sessionMessages. */
+  crossProjectSessionMessages?: boolean;
   /**
    * When true, LLMs can start, inspect, stop, resume, and archive tracked
    * child sessions through the subsession tools.
@@ -450,11 +457,15 @@ export interface PiWebConfigEnvOverrides {
   askUser: boolean;
 }
 
+export type PiWebHostAccess = { mode: "restricted"; hosts: string[] } | { mode: "any" };
+
 export interface PiWebConfigResponse {
   path: string;
   exists: boolean;
   config: PiWebConfigValues;
   effectiveConfig: PiWebConfigValues;
+  /** Gateway startup snapshot: null is undecided; omitted by older servers and selected-machine views. */
+  activeHostAccess?: PiWebHostAccess | null;
   envOverrides: PiWebConfigEnvOverrides;
   /** JSON-pointer setting identifiers mapped to controlling environment variable names. */
   enforcedSettings?: Record<string, string>;
@@ -470,6 +481,22 @@ export interface Project {
   name: string;
   path: string;
   createdAt: string;
+  /** Machine-local override for the parent folder of new worktrees. */
+  worktreeFolder?: string;
+}
+
+export interface ProjectSettingsUpdate {
+  set?: { name?: string; worktreeFolder?: string };
+  unset?: "/worktreeFolder"[];
+}
+
+export interface ProjectSettings {
+  project: Project;
+  worktreeFolder: {
+    path: string;
+    source: "project" | "machine" | "deployment" | "environment" | "suggested";
+    enforcedBy?: string;
+  };
 }
 
 export interface WorkspaceEffectiveConfig {
@@ -545,6 +572,17 @@ export type WorkspaceProviderAuthorityResolution = Omit<WorkspaceProviderResolut
 export interface SessionRef {
   id: string;
   cwd: string;
+}
+
+/**
+ * The project and workspace that list a session, answered from its id alone so
+ * links that carry only `?session=<id>` can redirect to the full route. A
+ * session no open project lists is a 404 rather than a location.
+ */
+export interface SessionLocation {
+  sessionId: string;
+  projectId: string;
+  workspaceId: string;
 }
 
 export type ServerNoticeSeverity = "info" | "warning" | "error";
@@ -791,6 +829,8 @@ export interface SessionNotificationSummaryEvent {
 
 export interface SessionInfo extends SessionRef {
   path: string;
+  /** Session yielded for human input; any new agent run clears this state. */
+  interventionRequired?: boolean;
   /** Only true for positively verified tracked agent subsessions; absent otherwise. */
   agentSubsession?: boolean;
   /** True when the server has verified a backing session file exists; false when known transient. */
@@ -942,6 +982,8 @@ export const ASK_USER_OPTION_LIMIT = 12;
 export const ASK_USER_ID_MAX_LENGTH = 128;
 /** Length bound for model-authored prose: questions, details, and option labels. */
 export const ASK_USER_TEXT_MAX_LENGTH = 1_000;
+/** Review Markdown limit in Unicode code points; fits a scheduled task's 48 KiB prompt and definition metadata. */
+export const ASK_USER_CONTEXT_MAX_LENGTH = 64 * 1024;
 /** Length bound for the free text a user types as a custom answer. */
 export const ASK_USER_OTHER_TEXT_MAX_LENGTH = 4_000;
 /** Length bound for the free text a user types alongside a question's selection. */
@@ -983,6 +1025,8 @@ export interface AskUserQuestion {
 export interface AskUserRequest {
   askId: string;
   askedAt: string;
+  /** Optional Markdown the user reviews before answering, rendered above the questions. */
+  context?: string;
   questions: AskUserQuestion[];
 }
 
@@ -1244,10 +1288,12 @@ export interface SessionModelCatalogEntry {
  */
 export interface SessionModelCatalogResponse {
   models: SessionModelCatalogEntry[];
+  /** Canonical selection mode, independent of row membership. Optional for compatibility with older servers. */
+  scope?: "all" | "manual";
 }
 
-/** Canonical model-scope presets exposed by the model picker's bulk toggle. */
-export type SessionModelScopeMode = "all" | "current";
+/** All removes the selection; manual snapshots available models; current selects only the current model. */
+export type SessionModelScopeMode = "all" | "manual" | "current";
 
 // Domain type is owned by pi and re-exported from the shared thinking-levels
 // module. Wire/data fields below intentionally use `string` so an unknown level
@@ -1361,6 +1407,8 @@ export interface SessionWarning {
 
 export interface SessionStatus {
   sessionId: string;
+  /** Live value, including false; absent on older daemons. */
+  interventionRequired?: boolean;
   /** True when the server has verified a backing session file exists; false when known transient. */
   persisted?: boolean;
   /**

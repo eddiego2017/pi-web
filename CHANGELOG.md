@@ -1,5 +1,199 @@
 # @jmfederico/pi-web
 
+## 1.202612.3
+
+### Patch Changes
+
+- 8dbf825: Register built-in Pi extensions in Pi's order (`codemode`, `tool-search`, `mcp`) so connected MCP servers are not listed twice in the system prompt when running with Pi 1.9+.
+- b7488bb: Show question context as a separate Markdown block above the questions and keep it visible after you answer. Align the Questions and Answers cards, and keep the original options available to reopen.
+- 5a50b62: On macOS, the session daemon can recognize a reused PID after reboot when both the recorded and current process start times are available and differ. If either start time is unavailable, it still checks whether the PID is alive.
+- e9bfa8a: Update compatible releases of locked runtime libraries for WebSockets, content negotiation, JSON responses, directory matching, and source-map generation.
+- 1523e45: Reload the browser to pick up plugin UI rebuilds without restarting the session daemon. Locally installed plugin UIs can use the running backend while a backend update is pending. Distributed packages keep the last matching UI if it is still cached.
+- 8b82f8c: Sort workspace sessions by recorded activity instead of file modification time when possible, so copying files or appending usage records no longer bumps sessions to the top.
+
+## 1.202612.2
+
+### Patch Changes
+
+- 0435447: Show proposals in agent question forms. `ask_user` accepts optional Markdown context that the form renders above its questions, and the scheduled-tasks skill puts the proposed task there. Claude models often drafted proposals only in hidden thinking before asking for approval, so the user never saw what they were approving.
+- 84af9d8: Keep a code block's height while a Mermaid diagram replaces highlighted source, so the chat transcript does not jump. Asynchronous content renderers can hold that height until their settled size is ready.
+- 5a0fc21: Update the supported Pi line to 1.8. If you have Claude Sonnet 4.5 selected as a default or enabled model, choose a model available in Pi 1.8; Pi no longer includes that model in its built-in Anthropic catalog.
+- 74aada8: Fix workspace tool tabs so a trackpad can scroll them horizontally in Chrome. Reaching the last tab no longer leaves the row stuck, bouncing in place.
+
+## 1.202612.1
+
+### Patch Changes
+
+- 40d273d: Let the session daemon finish cleaning up when it receives a shutdown signal, even when a Pi dependency also handles that signal.
+
+## 1.202612.0
+
+### Patch Changes
+
+- 018141e: Open bare `file://` references from chat in Files, including workspace-relative references like `file://./reports/report.pdf`. The default session prompt now explains which file references users can open and download.
+- b387437: Open message details and actions with one click on the three dots. Model and time appear beside the actions when space allows, without moving the trigger.
+- 272a1f3: Install PI WEB with the runtime dependencies tested for the release, using your existing Pi. Locked updates keep the previous release available for rollback and leave service restarts up to you. Global npm installs remain supported.
+- 658771d: Verify the locked install's runtime dependency versions against a five-day npm publication cooldown, with documented exceptions for urgent security fixes. Standard global npm installs keep normal npm dependency resolution.
+- 3a60251: Enable Private input by default. PI WEB installs the package once per agent profile at session-daemon startup. Explicit plugin disables and removals after provisioning are respected. Users still review the destination and choose whether to save each secret.
+- 2e83664: Update Markdown rendering to Marked 18.4 and image dimension detection to image-size 2.3. Update the workspace-provider plugin example to build with TypeScript 7.
+- 67afabc: Allow separate PI WEB instances on the same host to share a session archive without sharing the rest of their data directories.
+- ae62d90: Let browser plugins move or rename workspace directories without copying the tree. An existing empty destination directory may be replaced.
+- 548ec4f: Keep plugin file writes and moves inside the workspace. Writing through a missing or outside symlink is now refused, folders are no longer created outside the workspace before a path is rejected, and moving a symlink renames the link instead of its target.
+- 73e77b8: Allow workspace entries with names such as `..cache` without allowing parent-directory traversal.
+
+## 1.202611.7
+
+### Patch Changes
+
+- Create a Git worktree from **Workspaces +** without starting an agent, or ask an agent to create it in a new conversation without leaving the current one. The manual form suggests a branch and folder from the worktree name. Set the default folder for the machine or override it in **Project settings**, where you can also change the project's display name without moving it. Remote projects need the updated session daemon.
+
+  Removing a workspace now keeps your current tab open. Choose **View output** from the workspace menu to follow the removal or see why it failed.
+- Rename sessions from the session menu or with `/name`, without changing their transcripts or links. Remote sessions need the updated session daemon.
+
+  The composer reuses recent slash-command results and makes fewer file-suggestion requests while you type `@` references. On iPhone and iPad, long-press anywhere in the empty composer to open the native edit menu.
+
+  Transcript pages now respect the requested message limit, even when a single turn is longer than the page. Requests without a limit use the default page size.
+- See each scheduled task's project, workspace, latest outcome, and next run in one place. Filter to the current project or workspace, expand report previews, or open the run's conversation directly. Filter run history by project, workspace, date, or outcome. The dashboard keeps your selected task, history filters, and page when you reload or use Back and Forward.
+- The Files explorer lists large directories faster by skipping file size and modification time, which it does not display. The Git panel stops polling in hidden tabs and refreshes when visible again. Collapsed sidebars stay closed when you click or drag their edge; use the chevron to reopen them.
+- Update the supported Pi line to 1.7. On global npm and Pi-package installs, the Updates panel can run `pi update` in the maintenance terminal when the loaded Pi is too old. Restart PI WEB separately afterward. `pi-web doctor` also recommends the command.
+
+  Fix browser terminals failing to connect on Bun 1.4.5. Update the bundled Mermaid renderer to 12.4, along with editor and web server dependencies.
+- Browser plugins can delete empty workspace directories or explicitly request recursive deletion. They can also request `WorkspaceFileRequestOptions.metadata: "none"` for faster directory listings without size or modification time; the default is unchanged. Plugins can dismiss their own completed workspace terminal runs, removing the run from Terminal history and closing its associated terminal. The bundled workspace-provider example now uses the same Node.js type definitions as PI WEB.
+
+  `PiWebStatusResponse.commands.updatePi` exposes the Pi self-update command when available. Use `PiWebStatusResponse.commands` for maintenance actions; the deprecated `PiWebStatusMessage.command` field is no longer populated.
+
+## 1.202611.6
+
+### Patch Changes
+
+- 92021bd: Make session archival safer. Archival never deletes an original that changed after it was copied, and reports when an original is kept. Retrying an archive whose original was left behind finishes cleanup or reports a conflict instead of reporting success, and restoring it keeps the newer original. Session IDs must be unique: archival stops and names the files when it finds more than one transcript for an ID. Archival also includes running tracked subsessions even when their spawn link was not saved, and declines a tree selection made stale by detaching a child.
+- 0eecff3: Ship the licenses of third-party packages bundled into the web client and browser plugins, including the source location and copyright notices for the ELK layout engine in Mermaid diagrams.
+- fffd071: Load the main web client's Markdown, stylesheet, and localization libraries from installed packages instead of shipping another copy in the client bundle. Production installs no longer need a separate copy of the bundled CodeMirror editor.
+- f8fc130: Update the CodeMirror editor view used by the message box and Files viewer to 6.44.
+- dbea5c5: Keep relay names aligned in the Relays tab by using the same dropdown for one or more relays.
+- 72c897a: Update runtime dependencies and verify the Pi integration against SDK 1.6.1. With Pi 1.6.1, the sign-in dialog no longer labels a saved key that cannot be used as configured.
+- 71de860: Focus the message box of a newly started session reliably, including in the installed app.
+- 8fb7b9a: Stop iPadOS and iOS 26 from blurring the top of PI WEB just below the status bar or Safari toolbar. An invisible full-width strip at the top edge gives Safari the app background colour to use, so the system blur stays off. The strip does not draw anything or block taps.
+- dfd1a4a: Keep the iPad keyboard Shortcuts bar from covering the composer and status bar or moving the page. The first time the bar appears, PI WEB reserves its height at the bottom of the app and keeps that space on that iPad, including after reloads. The strip says what it is for and has a Remove button that frees the space until the bar appears again. While the bar is up, trackpad scrolling and touch drags that no panel can scroll no longer slide the whole page. Detection uses a small, stable viewport reduction while a text field is focused; other devices and the full software keyboard keep their existing behavior.
+- 41e70a3: Serve Material file icons from the locally installed theme package instead of shipping a second copy of the artwork. No CDN connection is needed.
+- b333874: Update the bundled Mermaid diagram renderer to 12.3.
+- 1169567: Disable routine HTTP access logs by default in web and sessiond while keeping application diagnostics. Set `httpAccessLog` to enable structured completion records, and use `logLevel` to set the minimum severity. The gateway returns an `x-request-id` that also identifies requests to its local daemon.
+- 52964f9: Warn when Pi is older than the version this PI WEB release supports. The Updates panel and `pi-web doctor` recommend updating Pi and restarting PI WEB; older Pi versions still run.
+- 93a880d: Keep PI WEB responsive while a large session daemon runs Git and other plugin commands. Commands now start from a small helper process, so selecting a project no longer pauses every other request for one to three seconds when the daemon holds many long sessions.
+- dca6646: Avoid installing extra copies of the terminal emulator and syntax highlighter. Their portable plugins still include the browser code they need.
+- 5995d89: Keep the portable Relays viewer’s Markdown parser in sync with the version used by PI WEB.
+- c2eb396: Show how many tasks need attention on the Scheduled tasks tab, without opening the dashboard.
+- dafb3ba: Reduce the Scheduled Tasks package size by using the installed cron parser and Pi's TypeBox instead of bundling extra copies.
+- 65fb1de: Scroll the desktop workspace navigation menu button with the tool tabs, keeping only the panel toggle fixed at the edge.
+- e7327ec: Attribute server plugin logs to the plugin that emitted them, even when its log details include a different plugin ID.
+- deaa7eb: Fix automatic session naming with OpenCode Go models. Naming requests now send the session id that OpenCode requires, instead of failing with `400 MissingSessionID` and falling back to the first request text.
+- a3af7c1: Render Mermaid diagrams through one shared engine and show them as static images, instead of loading a separate copy of the engine for every diagram. Many diagrams now render faster and use much less memory.
+- c887984: Keep the chat send shortcut unchanged when resizing the window. Enter now sends by default even in a narrow desktop window; touch devices with a coarse primary pointer still use Enter for a new line.
+- 3f8bff8: Keep rendered previews, such as Mermaid diagrams, in place when they scroll out of view. Previously they reverted to source offscreen and re-rendered on return, changing their height and making the chat jump.
+- 056ed27: Emit a single `web.ready` info log with the bound address and port when web/API stdout is not a terminal. Interactive terminals keep the startup banner and URLs.
+- 7d26a86: Use themed buttons in the Create worktree dialog and highlight the primary action.
+- a06b30d: Keep apostrophes, quotes and trailing backslashes intact in Create Worktree requests. The shortcut now requires Pi 1.5.1 or later.
+
+## 1.202611.5
+
+### Patch Changes
+
+- db971e5: Allow agents to message sessions across all projects on the same machine with the global `crossProjectSessionMessages` setting or `PI_WEB_CROSS_PROJECT_SESSION_MESSAGES` environment override. It defaults to off, still requires session messaging to be enabled, and takes effect after restarting the session daemon.
+
+  Keep archived transcripts read-only when archival races with session-message delivery.
+- 97dfd40: Fix MCP sign-in when an iPad copies the loopback callback URL without its `http://` prefix. Restore the current callback's scheme before submitting the pasted URL, while preserving OAuth validation.
+- 6a733bf: Reorder tabs from the Navigation menu using drag handles or arrow controls. Remember the order in this browser, including when tabs are hidden and shown again. Use Reset order to restore the default arrangement without changing tab visibility. Show a notice if browser storage cannot save the preferences.
+
+## 1.202611.4
+
+### Patch Changes
+
+- d9f8ee0: Reduce slowdowns from long running chats by reusing usage statistics instead of recalculating them on every streamed update. Running state, queues, and questions still update promptly; token totals, cost, and context usage refresh on the next two-second heartbeat when their inputs change.
+- 7a8610d: Strip terminal colour and formatting codes from tool results and errors in the conversation view.
+- 6f219d1: Require clear archival wording in the agent's self-archival instructions. Archive tracked subsessions together with their parent, preserving transcripts and reporting busy descendants instead of stopping their work. Keep independent sessions and forks unchanged, and preserve new transcript content when retrying a failed archive batch. Reject conflicting archive destinations without overwriting transcripts or deleting active files.
+- 8716565: Refresh the bundled PI WEB preview banner with the current logo, colors, and uppercase name.
+- b97c0fa: Fix large photo attachments failing with “Maximum call stack size exceeded” during image validation.
+- 3dfdbb6: Make Restart target the selected machine and share restart handling across the action menu, Updates, and Settings. Updates and Settings now offer direct, service-specific restart buttons with machine and interruption warnings; the generic Restart action keeps its confirmation dialog. Wait for the target machine's Terminal plugin before launching, and keep the gateway web restart shortcut available across Settings visits because active host and port settings cannot be confirmed. Show pending feedback in Updates only while preparing and launching the terminal command, not while services restart. Add a machine-scoped restart capability for browser v5 plugins with explicit cancelled or launched outcomes.
+- 168f8be: Let plugins interrupt current session work or close its runtime to discard an unused, memory-only session. Closing preserves any saved conversation. Server plugins can require session-lifecycle v2; browser plugins can use the optional sessions.abort and sessions.close helpers. Existing lifecycle and catalog APIs remain supported. Neither operation persistently pauses sessions or stops descendants.
+- 1e4427f: Add an optional Private input package for saving a user-entered secret to a new file without including the value in the conversation. Include its installation, recovery, and privacy guide in the published package. Confirm outcome notifications from session history so a failed delivery can be retried without saving the secret again.
+- 58be8e7: Keep private-input forms outside collapsed activity with a reusable standalone placement option for plugin tool renderers. Add native password and multiline entry modes with Show/Hide controls, warn before visible multiline entry on browsers without masking, and prevent format switches from discarding line breaks. Simplify capture to the request, destination, secret field and Save/Cancel actions, with optional multiline entry and recovery controls only when needed. Saving confirms the displayed destination without a separate checkbox; existing files are never replaced. Keep secret fields at least 16px to avoid mobile focus zoom.
+- a37be0e: Reject dangling destination symlinks when saving private input on Windows instead of creating their targets. Windows capture now requires a filesystem that supports hard links; existing files and symlinks remain untouched.
+- b1c46c0: Automatically dismiss settled extension dialog cards after a ten-second countdown. Choosing Keep visible or revealing an answer cancels dismissal so the card stays available while reading.
+- 3149747: Let transcript renderers use their own paired plugin backend on the conversation's machine, with requests and channels cancelled when the rendered view is retired.
+- 7b3b571: Keep working indicators visible inside intervention circles on machines, projects, and workspaces, including when unread activity is also present.
+
+## 1.202611.3
+
+### Patch Changes
+
+- c93273e: Simplify MCP setup with one copyable agent instruction containing available configuration paths, a documentation link, and a clear placeholder for the server to configure.
+- 0c6e7f2: Apply environment-enforced MCP enablement to trusted project-defined servers as well as global definitions, while preserving project trust checks and enforced server definitions.
+- adb0e09: Add a removable MCP manager package. Its thin Pi extension loads configured servers in both the TUI and PI WEB; its web plugin provides Global, Project, and Session controls, setup guidance, and clear save feedback. Session choices survive resume and are copied to forks and agent-created sessions. Pi retains connection, authentication, and native `mcp.json` ownership.
+
+  Add capability-based APIs for private, inheritable session state and read-only project trust, so plugins can integrate with sessions without feature-specific core routes.
+- fb35fe8: Drag projects, workspaces, and pinned session trees to reorder them in the sidebar. Insertion feedback, edge scrolling, and press-and-hold dragging on touch screens complement the existing Move up and Move down menus. All paths share the saved order across devices. Prevent text selection from competing with row dragging on Safari, and add a copyable project path to the project menu. Unify project, workspace, session, and machine menus into actions, options, and details groups. Keep Copy ID last in Details without displaying the ID value, keep menus open after copying, and label the project action Close project.
+- 9271b42: Provision shipped automatic Pi packages once per agent profile so removals through `pi remove` or manual package-settings edits persist across daemon restarts. Preserve existing Settings dismissals, retry failed initial installs, and keep configured copies aligned with the running PI WEB version without changing resource filters. Explicit reinstall remains available. Older CLI or manual removals without a provisioning record may receive one final automatic reinstall during rollout.
+- 51bd733: Clarify PI WEB's positioning as a remote-first runtime for AI coding agents, with a web interface for managing their work.
+- 1f2d1ca: Restore sessions into the existing newest-modified-first order instead of leaving them at the bottom of the session list.
+- 7cf9a20: Clarify the Swedish retry label when checking whether a project is trusted.
+
+## 1.202611.2
+
+### Patch Changes
+
+- 3660d97: Keep question actions visible at the bottom of the conversation instead of showing competing chat and answer send buttons. Switch to chat without discarding draft answers, and return to answering by editing an answer or choosing Answer questions.
+- 74c97de: Fix JSON file uploads failing by sending files as raw bytes instead of parsing them as API requests.
+- f0d5f9b: Allow changing trust from each project's menu, including projects without Git. Clearly scope the setting to the root folder; other worktrees keep their own trust settings.
+- 91a7a38: Allow dragging image previews in both directions after pinch zoom without switching gallery images. Preserve browser zoom and gallery swipes at normal zoom.
+
+## 1.202611.1
+
+### Patch Changes
+
+- 5a8181c: Add one `hostAccess` policy for production and development: restrict access to local addresses and listed hostnames, or explicitly allow any hostname. Configure it in General settings or with `PI_WEB_HOST_ACCESS`. A persistent notice prompts new and existing installations to choose; until then, production hostname restrictions remain off and development retains its legacy `allowedHosts` behavior. Allowing any hostname or leaving the decision unresolved lacks application-level DNS-rebinding protection.
+
+  Reject malformed Host headers and cross-origin browser mutations and WebSocket upgrades regardless of hostname policy. These checks do not replace authentication or restricted backend access.
+
+  **Upgrade guidance:** Reverse proxies must preserve public Host (including nonstandard ports) and browser Origin unchanged. Restart web/API and the development UI server, if running, after changing the policy; no session-daemon restart is needed for this change. See [browser request security](https://pi-web.dev/config#browser-request-security) for configuration, proxy requirements, and restart details.
+- 3806bbd: Keep a session's **Needs input** state and its open question form in step. Both now close when the conversation continues, including a message sent before the question that is delivered after it. Passive entries, such as extension notices or shell output, leave both open.
+- 569f070: Clarify agent guidance to separate user actions from questions and approvals, and keep intervention requests short with detailed instructions in chat.
+- 028ec93: Ask for confirmation before saving or resetting a hostname policy in Settings that would block the current browser hostname after restart. Cancel preserves the draft; Save anyway keeps the requested policy unchanged.
+- b1e4ca0: Make automatic model availability explicit in the model picker's All models view, keeping the Enabled view focused on choosing a model. Enabling all current and future models clears the saved manual selection and disables individual availability controls. Turning it off starts a new manual selection containing every currently available model; newly discovered models stay disabled. Catalog refreshes preserve the saved manual selection, even when it includes every current model, instead of silently enabling newly discovered models.
+- 5edf6bf: Style the Allowed hostnames select as a form field, consistent with the other settings inputs.
+- d6d1159: Keep a federated machine's language pack on that machine. Its translations no longer change the interface language while another machine is selected. Gateway language packs still apply on every machine.
+- 4460f0c: Support Pi installed with the managed installer (`pi.dev/install.sh`). PI WEB now finds that Pi's SDK from the `pi` command on `PATH`. Services installed with `/pi-web install` from a managed Pi keep working after `pi update`, because they follow the install's current version instead of one release. Installation preflight verifies any explicit Pi selection retained for services and reports specific failures before changing configuration or services. Services installed earlier from a managed Pi need `/pi-web install` again.
+- 52bc7ad: Give system messages a consistent, readable chat presentation. Show sender attribution once for new session messages using structured sender and body information, while preserving existing messages and agent-facing history.
+- Update HTTP, static-file, and URI parsing dependencies to address reported security vulnerabilities without changing the supported Node.js requirement.
+- Keep bundled Relay and scheduled task tools compatible with Pi 1.5 by using Pi-provided TypeBox schema imports.
+- a756302: Combine browser errors, server notices, and session notifications in one pinned notification area, including when no session is selected. Keep the header compact with severity icons and counts in both expanded and collapsed states, with full labels for screen readers. Show notification sources, preserve each item's dismissal and retry behavior, and reopen collapsed notifications for new errors without moving keyboard focus. Persistent session conditions remain in the Notices tab. Keep short notification messages visible on small screens instead of letting the transcript squeeze the list out of view.
+- 31539bd: Acknowledge question answers and skips without waiting for the agent to finish working, preventing misleading remote-machine timeout errors during long runs.
+- c95aef4: Add a Restart action that confirms the selected services and runs the existing restart command in the gateway's maintenance terminal. Show a simple activity warning for daemon restarts, and link hostname-policy notices to web restart confirmation. Only offer per-service restarts when a targeted command is available; never substitute a full restart.
+- 5f3c99e: Open a session from a link that contains only its ID, such as `?session=${PI_SESSION_ID}`. PI WEB finds the machine, project, and workspace that list the session and redirects to its full link.
+- 74e4d5a: Add `archive_self` so agents can end their run and request archival of their own session once idle, preserving its transcript. New conversation work cancels the request. Archival conditions stay in user instructions, including for scheduled tasks; the scheduler does not infer when to archive.
+- 5fb2259: Let plugins extend Markdown syntax across chat and Files previews, with host-owned sanitization and rendering that supports streaming. Add a shared Markdown rendering capability for plugin views.
+- fb81d25: Keep assistant message menus in the same corner layout inside event groups and ordinary replies, without an empty menu-only row. Show expanded message metadata below its content.
+- e42938f: Limit community plugin listings to packages with the project-specific `pi-web.dev-plugin` npm keyword. Plugin authors must include this keyword to appear in listings; the broader `pi-web-plugin` tag is no longer used for discovery.
+- 2d18142: Fix Sign in with ChatGPT from the web UI by supplying Pi's persistent installation device ID during OAuth login.
+- a21b7e6: Keep chat streaming when switching projects or workspaces, and let Refresh messages restore an abandoned session connection without reloading the page.
+- b000bbb: Let themes contribute loading-screen colours that appear before JavaScript runs, following the gateway's delivered default theme rather than a browser-local theme preference. Replace the pulsing logo glow with a small sweeping activity line, respecting reduced-motion preferences. Keep the development logo and activity line purple when themes contribute colours.
+- 7b4cff9: Allow subsession lifecycle notices to wake an idle parent after Stop or an earlier error. Retry notices missing from the conversation up to three times with backoff, without replaying notices already inserted or retrying agent failures. Show delivery errors when retries are exhausted and retain unread notices for later recovery.
+- 3aa6cdb: Keep the session activity indicator on "running tool" while a tool streams output, rather than showing an internal event name. Preserve the current activity when entries are added during a turn.
+
+## 1.202611.0
+
+### Patch Changes
+
+- 8646931: Include request-correlated transport errors in session daemon logs so oversized channel rejections can be distinguished from unrelated disconnects.
+- 84a3287: Add actions to copy session, workspace, project, and machine IDs from their menus without displaying the IDs.
+- 0ec82b5: Add plugin renderers for transcript tools and displayed custom messages, with tool resolver chaining for delegation, replacement, and wrapping. Custom messages use the first matching renderer. Keep the existing view as fallback and provide a default-view control.
+- 5b0f00b: Show a static “Needs input” indicator when a session needs the user's attention to a request, including plain-text questions, structured forms, and extension dialogs. Clear agent-requested intervention when any new run starts, and retain it across restarts. Show the agent's request in the transcript as an “Input requested” card instead of inside collapsed tool activity.
+- d982b52: Automatically restore missing macOS terminal helper execute permissions during terminal checks and creation, preventing failures after reinstalling or updating.
+- ad06af3: Move automatic session naming into a removable bundled Pi package, usable in both PI WEB and the TUI. Remove the package to use another naming extension. Migrate naming tuning into package-owned configuration and remove the old writable core key. Core configuration APIs reject the retired setting. Migration failures log errors, retain source data, and allow startup to continue. Update the web UI when extensions rename sessions.
+- 6e82a8d: Keep plain-text code blocks and files in raw view without unnecessary Highlighted/Raw controls.
+- f91fcb4: Keep routine workspace plugin requests, including terminal badge updates, from repeatedly launching Git discovery and stalling the session daemon. Refresh workspace records through discovery and change notifications while retaining fresh validation before workspace deletion.
+- 7ebaf86: Keep the reading position steady when scrolling upward into long code blocks that finish rendering as they enter view.
+- 4ac2158: Coordinate chat scrolling through one viewport owner so consecutive history prepends preserve the original reading position and queued scrolling respects user navigation. Keep saved positions and disclosure choices separate between machines, while preserving existing local state.
+
 ## 1.202610.9
 
 ### Patch Changes

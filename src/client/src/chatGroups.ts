@@ -1,4 +1,5 @@
 import type { ChatLine, ChatPart } from "./chatTypes";
+import { interventionRequestText } from "./chatInterventions";
 
 export type ChatGroup =
   | { kind: "message"; message: ChatLine; index: number }
@@ -22,7 +23,12 @@ export function groupConsecutiveImageOutputs(groups: readonly ChatGroup[]): Chat
   return result;
 }
 
-export function groupChatMessages(messages: ChatLine[], indexOffset = 0): ChatGroup[] {
+export function groupChatMessages(
+  messages: ChatLine[],
+  indexOffset = 0,
+  preserveCustomMessage: (customType: string) => boolean = () => false,
+  standaloneTool: (part: Extract<ChatPart, { type: "toolExecution" }>) => boolean = () => false,
+): ChatGroup[] {
   const groups: ChatGroup[] = [];
   let eventMessages: Extract<ChatGroup, { kind: "group" }>["messages"] = [];
 
@@ -38,11 +44,16 @@ export function groupChatMessages(messages: ChatLine[], indexOffset = 0): ChatGr
   };
 
   messages.forEach((message, index) => {
-    const visibleParts = message.parts.filter((part) => part.type !== "toolResultBoundary" && part.type !== "empty");
+    const parts = message.parts.flatMap((part) => part.type === "customMessage" && !preserveCustomMessage(part.customType)
+      ? part.parts : [part]);
+    const visibleParts = parts.filter((part) => part.type !== "toolResultBoundary" && part.type !== "empty");
     // Ordering markers affect the conversation tail, not visual grouping.
     if (visibleParts.length === 0) return;
-    const readableParts = visibleParts.filter((part) => isReadablePart(message, part));
-    const technicalParts = visibleParts.filter((part) => !isReadablePart(message, part));
+    const readableParts: ChatPart[] = [];
+    const technicalParts: ChatPart[] = [];
+    for (const part of visibleParts) {
+      (isReadablePart(message, part) || (part.type === "toolExecution" && standaloneTool(part)) ? readableParts : technicalParts).push(part);
+    }
 
     const absoluteIndex = indexOffset + index;
     const metadata = { ...(message.editText === undefined ? {} : { editText: message.editText }), ...(message.entryId === undefined ? {} : { entryId: message.entryId }), ...(message.source === undefined ? {} : { source: message.source }), ...(message.meta === undefined ? {} : { meta: message.meta }) };
@@ -131,6 +142,8 @@ function toolNameFromParts(parts: ChatPart[]): string | undefined {
 
 function isReadablePart(message: ChatLine, part: ChatPart): boolean {
   if (message.source === "compaction" || message.source === "branch_summary") return false;
-  if (part.type === "skillInvocation" || part.type === "image" || part.type === "media" || part.type === "askUserQuestion" || part.type === "askUserRecord") return true;
+  if (part.type === "skillInvocation" || part.type === "image" || part.type === "media" || part.type === "askUserQuestion" || part.type === "askUserRecord" || part.type === "customMessage") return true;
+  // A request addressed to the user must not be folded into collapsed activity.
+  if (interventionRequestText(part) !== undefined) return true;
   return part.type === "text" && (message.role === "user" || message.role === "assistant" || message.role === "system" || message.role === "bash");
 }

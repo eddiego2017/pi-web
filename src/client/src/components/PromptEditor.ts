@@ -3,13 +3,13 @@ import { promptEditorMessages as messages } from "../promptEditorMessages";
 import { defaultKeymap, history, historyKeymap, indentWithTab, insertNewlineAndIndent } from "@codemirror/commands";
 import { markdown, deleteMarkupBackward, insertNewlineContinueMarkup } from "@codemirror/lang-markdown";
 import { EditorSelection, EditorState, Compartment } from "@codemirror/state";
-import { drawSelection, EditorView, keymap, placeholder } from "@codemirror/view";
+import { drawSelection, EditorView, keymap } from "@codemirror/view";
 import { defaultHighlightStyle, indentOnInput, indentUnit, syntaxHighlighting } from "@codemirror/language";
 import { stylesheetIntegrationCapability } from "../plugins/styles";
 import { LitElement, html, nothing, type PropertyValues, type TemplateResult } from "lit";
 import { customElement, property, query, state } from "lit/decorators.js";
 import { api, DEFAULT_WORKSPACE_ATTACHMENTS_FOLDER, type FileSuggestion, type PromptAttachment, type SessionModel, type SessionStatus, type SlashCommand } from "../api";
-import type { PromptAttachmentDelivery } from "../../../shared/apiTypes";
+import type { PromptAttachmentDelivery, SessionRef } from "../../../shared/apiTypes";
 import { capturePromptAttachments, effectivePromptAttachmentDelivery, isInlinePromptAttachment, promptAttachmentsCanUseInlineDelivery } from "../promptAttachmentCapture";
 import { inputModeForDraft, inputModesEqual, type InputMode } from "../inputModes";
 import { machineSessionKey } from "../machineKeys";
@@ -28,6 +28,17 @@ import { AnchoredPopupController } from "./anchoredPopup";
 import { thinkingGauge, thinkingLevelLabel } from "../../../shared/thinkingLevels";
 import "./AutocompleteMenu";
 
+const COMMAND_COMPLETION_CACHE_MS = 60_000;
+const FILE_COMPLETION_DEBOUNCE_MS = 150;
+const FILE_COMPLETION_CACHE_MS = 5_000;
+const MAX_FILE_COMPLETION_CACHE_ENTRIES = 32;
+
+type FileCompletionTrigger = Extract<PromptCompletionTrigger, { kind: "file" }>;
+
+interface CommandCompletionLookup {
+  result?: { commands: SlashCommand[]; expiresAt: number };
+}
+
 function shouldShowAttachSourceMenu(): boolean {
   // Android needs an image-only input to offer photo-library sources. Other
   // platforms use their native chooser directly, including unknown devices;
@@ -35,13 +46,13 @@ function shouldShowAttachSourceMenu(): boolean {
   return typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
 }
 
-// Text nodes inside contenteditable can become iOS keyboard context, even in
-// non-editable placeholder widgets. Render the hint with CSS-generated content.
-function createPromptPlaceholder(): HTMLElement {
-  const hint = document.createElement("span");
-  hint.className = "prompt-placeholder";
-  hint.dataset["placeholder"] = messages.t("placeholder");
-  return hint;
+// The empty-prompt hint is CSS-generated content on the editable element, not a
+// CodeMirror placeholder widget. Text nodes inside contenteditable can become
+// iOS keyboard context, and a widget inside the empty line makes iOS place the
+// caret after it; CodeMirror then moves the selection before it, which
+// dismisses the native long-press edit menu.
+function emptyDocumentContentAttributes(state: EditorState): Record<string, string> {
+  return state.doc.length === 0 ? { "data-empty": "" } : {};
 }
 
 type PromptSendArgs = [text: string, streamingBehavior?: "steer" | "followUp", attachments?: PromptAttachment[], delivery?: PromptAttachmentDelivery, folder?: string, chips?: readonly StagedPromptChip[]];
@@ -118,6 +129,11 @@ export class PromptEditor extends LitElement {
   });
   private attachmentSeq = 0;
   private requestVersion = 0;
+  private fileCompletionTimer: ReturnType<typeof setTimeout> | undefined;
+  private fileCompletionRequest: AbortController | undefined;
+  private readonly fileCompletionCache = new Map<string, { files: FileSuggestion[]; expiresAt: number }>();
+  private commandCompletionLookup: CommandCompletionLookup | undefined;
+  private commandCompletionActive = false;
   private editor: EditorView | undefined;
   private editorLabelsDirty = true;
   private readonly editorLabelsCompartment = new Compartment();
@@ -127,10 +143,19 @@ export class PromptEditor extends LitElement {
     ? window.matchMedia(MOBILE_PROMPT_ENTER_MEDIA_QUERY) : undefined;
   private readonly handleShortcutMediaChange = (): void => { this.requestUpdate(); };
   private explicitShiftKeyActive = false;
+  private focusWhenReady = false;
 
   protected override willUpdate(changed: PropertyValues<this>) {
-    if (this.busy || changed.has("sessionId") || changed.has("machineId") || changed.has("draftKey")) this.attachSourceOpen = false;
-    if (!changed.has("sessionId") && !changed.has("machineId") && !changed.has("draftKey")) return;
+    const conversationChanged = changed.has("sessionId") || changed.has("machineId") || changed.has("draftKey");
+    if (this.busy || conversationChanged) this.attachSourceOpen = false;
+    const cwdChanged = changed.has("cwd");
+    const workspaceChanged = changed.has("machineId") || changed.has("projectId") || changed.has("workspaceId") || cwdChanged;
+    if (conversationChanged || cwdChanged) this.commandCompletionLookup = undefined;
+    if (workspaceChanged) this.fileCompletionCache.clear();
+    if (conversationChanged
+      || (this.commandCompletionActive && (cwdChanged || this.disabled))
+      || (this.hasFileCompletions() && (workspaceChanged || this.disabled))) this.closeCompletions();
+    if (!conversationChanged) return;
     const previousSessionId = changed.has("sessionId") ? changed.get("sessionId") : this.sessionId;
     const previousMachineId = changed.has("machineId") ? changed.get("machineId") : this.machineId;
     const previousDraftKey = changed.has("draftKey") ? changed.get("draftKey") : this.draftKey;
@@ -151,11 +176,11 @@ export class PromptEditor extends LitElement {
     this.attachmentError = undefined;
     this.chipError = undefined;
     this.currentInputMode = inputModeForDraft(this.draft);
-    this.completions = [];
-    this.selectedIndex = 0;
   }
 
   protected override shouldUpdate(changed: PropertyValues<this>): boolean {
+    // A skipped update never reaches updated(), which applies deferred focus.
+    if (this.focusWhenReady) return true;
     // Status updates churn once per token during streaming and hand us a fresh
     // object reference each time. When nothing else changed, only re-render if a
     // status field the template actually displays differs, so streaming does not
@@ -191,11 +216,19 @@ export class PromptEditor extends LitElement {
     }
     if (changed.has("disabled")) this.updateEditorDisabledState();
     if (changed.has("sessionId") || changed.has("machineId") || changed.has("draftKey")) this.syncEditorDoc();
+    if (this.focusWhenReady && this.editor !== undefined) {
+      this.focusWhenReady = false;
+      if (!this.disabled) this.editor.focus();
+    }
   }
 
   override disconnectedCallback(): void {
     this.mobilePromptEnterMedia?.removeEventListener("change", this.handleShortcutMediaChange);
     this.attachSourceOpen = false;
+    this.focusWhenReady = false;
+    this.closeCompletions();
+    this.commandCompletionLookup = undefined;
+    this.fileCompletionCache.clear();
     this.editor?.destroy();
     this.editor = undefined;
     super.disconnectedCallback();
@@ -246,8 +279,13 @@ export class PromptEditor extends LitElement {
     `;
   }
 
+  /**
+   * Focus the input now, or after the editor mounts and any pending update
+   * applies its editable state. Browsers cannot focus non-editable content.
+   */
   focusInput() {
-    this.editor?.focus();
+    if (this.editor === undefined || this.isUpdatePending) this.focusWhenReady = true;
+    else this.editor.focus();
   }
 
   saveDraftState(): void {
@@ -273,10 +311,8 @@ export class PromptEditor extends LitElement {
 
     // Invalidate completion requests started for either the previous document or
     // the replacement dispatch, then return the editor to a clean completion state.
-    this.requestVersion += 1;
+    this.closeCompletions();
     this.currentInputMode = inputModeForDraft(text);
-    this.completions = [];
-    this.selectedIndex = 0;
   }
 
   /** Get the underlying CM6 EditorView, or undefined if not yet mounted. */
@@ -438,9 +474,13 @@ export class PromptEditor extends LitElement {
           EditorView.lineWrapping,
           drawSelection(),
           EditorView.contentAttributes.of((view) => inputAssistanceContentAttributes(view.state.sliceDoc(0, view.state.selection.main.head))),
+          EditorView.contentAttributes.of((view) => emptyDocumentContentAttributes(view.state)),
           EditorView.domEventHandlers({
             keyup: (event) => this.handleEditorKeyUp(event),
-            blur: () => this.resetEditorModifierState(),
+            blur: () => {
+              if (this.commandCompletionActive || this.hasFileCompletions()) this.closeCompletions();
+              return this.resetEditorModifierState();
+            },
           }),
           this.editorLabelsCompartment.of(this.editorLabels()),
           promptArgumentHintExtension,
@@ -448,6 +488,7 @@ export class PromptEditor extends LitElement {
           this.readOnlyCompartment.of(EditorState.readOnly.of(this.disabled)),
           EditorView.updateListener.of((update) => {
             if (update.docChanged) this.updateDraft(update.state.doc.toString());
+            else if (!update.startState.selection.eq(update.state.selection) && this.hasFileCompletions()) this.closeCompletions();
           }),
           keymap.of([
             { any: (view, event) => this.handleEditorKeyDown(event, view) },
@@ -466,10 +507,8 @@ export class PromptEditor extends LitElement {
   }
 
   private editorLabels() {
-    return [
-      placeholder(createPromptPlaceholder),
-      EditorView.contentAttributes.of({ "aria-placeholder": messages.t("placeholder"), "aria-label": messages.t("message") }),
-    ];
+    const hint = messages.t("placeholder");
+    return EditorView.contentAttributes.of({ "aria-placeholder": hint, "data-placeholder": hint, "aria-label": messages.t("message") });
   }
 
   private syncEditorDoc() {
@@ -501,44 +540,29 @@ export class PromptEditor extends LitElement {
     void this.refreshCompletions();
   }
 
-  private async refreshCompletions() {
+  private async refreshCompletions(immediateFileLookup = false) {
+    this.cancelFileCompletionLookup();
     const trigger = this.currentTrigger();
     const version = ++this.requestVersion;
     this.selectedIndex = 0;
-    if (trigger === undefined) {
-      if (this.completions.length > 0) this.completions = [];
+    if (trigger?.kind === "command" && !this.disabled && this.sessionId !== undefined && this.sessionId !== "" && this.cwd !== undefined && this.cwd !== "") {
+      await this.refreshCommandCompletions(trigger, { id: this.sessionId, cwd: this.cwd }, this.machineId);
       return;
     }
-    if (trigger.kind === "command" && this.sessionId !== undefined && this.sessionId !== "" && this.cwd !== undefined && this.cwd !== "") {
-      const commands = await api.commands({ id: this.sessionId, cwd: this.cwd }, this.machineId).catch(emptySlashCommands);
-      if (version !== this.requestVersion) return;
-      this.completions = commands
-        .filter((command) => command.name.toLowerCase().includes(trigger.query.toLowerCase()))
-        .map((command) => ({
-          kind: "command",
-          replaceFrom: trigger.from,
-          replaceTo: trigger.to,
-          insertText: `/${command.name}`,
-          detail: command.source,
-          ...(command.description === undefined ? {} : { description: command.description }),
-          ...(command.argumentHint === undefined ? {} : { argumentHint: command.argumentHint }),
-        }));
-    } else if (trigger.kind === "file" && this.projectId !== undefined && this.workspaceId !== undefined) {
-      const files = await api.files(trigger.query, { scope: trigger.fileScope, machineId: this.machineId, projectId: this.projectId, workspaceId: this.workspaceId }).catch(emptyFileSuggestions);
-      if (version !== this.requestVersion) return;
-      this.completions = files
-        .slice(0, 12)
-        .map((file) => {
-          const insertText = fileCompletionInsertText(file.path, trigger.quoted === true, file.path.endsWith("/") ? trigger.allPrefix : undefined);
-          return {
-            kind: "file",
-            replaceFrom: trigger.from,
-            replaceTo: trigger.to,
-            insertText,
-            detail: file.kind,
-            ...(file.path.endsWith("/") && insertText.endsWith("\"") ? { cursorOffset: insertText.length - 1 } : {}),
-          };
-        });
+    this.commandCompletionActive = false;
+    if (this.completions.length > 0 && (trigger?.kind !== "model" || this.completions[0]?.kind !== "model")) this.completions = [];
+    if (trigger === undefined) return;
+    if (trigger.kind === "file" && !this.disabled && this.projectId !== undefined && this.workspaceId !== undefined) {
+      const options = { scope: trigger.fileScope, machineId: this.machineId, projectId: this.projectId, workspaceId: this.workspaceId };
+      const cacheKey = JSON.stringify([options.machineId, options.projectId, options.workspaceId, this.cwd, options.scope, trigger.query]);
+      const cached = this.fileCompletionCache.get(cacheKey);
+      if (cached !== undefined && Date.now() < cached.expiresAt) {
+        this.showFileCompletions(trigger, cached.files);
+        return;
+      }
+      const lookup = () => this.loadFileCompletions(trigger, options, cacheKey);
+      if (immediateFileLookup) await lookup();
+      else this.fileCompletionTimer = setTimeout(() => { void lookup(); }, FILE_COMPLETION_DEBOUNCE_MS);
     } else if (trigger.kind === "model" && this.sessionId !== undefined && this.sessionId !== "" && this.cwd !== undefined && this.cwd !== "") {
       const models = await api.models({ id: this.sessionId, cwd: this.cwd }, this.machineId).then((response) => response.models).catch(emptySessionModels);
       if (version !== this.requestVersion) return;
@@ -549,6 +573,98 @@ export class PromptEditor extends LitElement {
         ...choice,
       }));
     }
+  }
+
+  private async loadFileCompletions(trigger: FileCompletionTrigger, options: Parameters<typeof api.files>[1], cacheKey: string) {
+    this.fileCompletionTimer = undefined;
+    const controller = new AbortController();
+    this.fileCompletionRequest = controller;
+    const files = await api.files(trigger.query, options, { signal: controller.signal }).catch(() => undefined);
+    if (controller.signal.aborted) return;
+    this.fileCompletionRequest = undefined;
+    if (files === undefined) return;
+
+    const visibleFiles = files.slice(0, 12);
+    this.fileCompletionCache.delete(cacheKey);
+    this.fileCompletionCache.set(cacheKey, { files: visibleFiles, expiresAt: Date.now() + FILE_COMPLETION_CACHE_MS });
+    if (this.fileCompletionCache.size > MAX_FILE_COMPLETION_CACHE_ENTRIES) {
+      const oldest = this.fileCompletionCache.keys().next();
+      if (oldest.done !== true) this.fileCompletionCache.delete(oldest.value);
+    }
+    this.showFileCompletions(trigger, visibleFiles);
+  }
+
+  private showFileCompletions(trigger: FileCompletionTrigger, files: FileSuggestion[]) {
+    this.completions = files.map((file) => {
+      const insertText = fileCompletionInsertText(file.path, trigger.quoted === true, file.path.endsWith("/") ? trigger.allPrefix : undefined);
+      return {
+        kind: "file",
+        replaceFrom: trigger.from,
+        replaceTo: trigger.to,
+        insertText,
+        detail: file.kind,
+        ...(file.path.endsWith("/") && insertText.endsWith("\"") ? { cursorOffset: insertText.length - 1 } : {}),
+      };
+    });
+  }
+
+  private hasFileCompletions(): boolean {
+    return this.fileCompletionTimer !== undefined || this.fileCompletionRequest !== undefined || this.completions[0]?.kind === "file";
+  }
+
+  private cancelFileCompletionLookup(): void {
+    clearTimeout(this.fileCompletionTimer);
+    this.fileCompletionTimer = undefined;
+    this.fileCompletionRequest?.abort();
+    this.fileCompletionRequest = undefined;
+  }
+
+  private async refreshCommandCompletions(trigger: Extract<PromptCompletionTrigger, { kind: "command" }>, session: SessionRef, machineId: string) {
+    const cached = this.commandCompletionLookup?.result;
+    // Check freshness when a search starts, not while the user is typing.
+    if (!this.commandCompletionActive && cached !== undefined && Date.now() >= cached.expiresAt) {
+      this.commandCompletionLookup = undefined;
+    }
+    this.commandCompletionActive = true;
+    const existing = this.commandCompletionLookup;
+    if (existing?.result !== undefined) {
+      this.showCommandCompletions(trigger, existing.result.commands);
+      return;
+    }
+    if (this.completions.length > 0) this.completions = [];
+    if (existing !== undefined) return; // Share the in-flight list request.
+
+    const lookup: CommandCompletionLookup = {};
+    this.commandCompletionLookup = lookup;
+    await this.loadCommandCompletions(lookup, session, machineId);
+  }
+
+  private async loadCommandCompletions(lookup: CommandCompletionLookup, session: SessionRef, machineId: string) {
+    const commands = await api.commands(session, machineId).catch(() => undefined);
+    if (lookup !== this.commandCompletionLookup) return;
+    lookup.result = {
+      commands: commands ?? [],
+      // A failure retries on the next search; a successful empty list is cached.
+      expiresAt: Date.now() + (commands === undefined ? 0 : COMMAND_COMPLETION_CACHE_MS),
+    };
+    if (!this.commandCompletionActive) return;
+    const latest = this.currentTrigger();
+    if (latest?.kind === "command") this.showCommandCompletions(latest, lookup.result.commands);
+  }
+
+  private showCommandCompletions(trigger: Extract<PromptCompletionTrigger, { kind: "command" }>, commands: SlashCommand[]) {
+    const query = trigger.query.toLowerCase();
+    this.completions = commands
+      .filter((command) => command.name.toLowerCase().includes(query))
+      .map((command) => ({
+        kind: "command",
+        replaceFrom: trigger.from,
+        replaceTo: trigger.to,
+        insertText: `/${command.name}`,
+        detail: command.source,
+        ...(command.description === undefined ? {} : { description: command.description }),
+        ...(command.argumentHint === undefined ? {} : { argumentHint: command.argumentHint }),
+      }));
   }
 
   private currentTrigger(): PromptCompletionTrigger | undefined {
@@ -562,12 +678,13 @@ export class PromptEditor extends LitElement {
   }
 
   private closeCompletions(): boolean {
-    // Dismissal also invalidates loads started while the previous menu was
-    // visible, so a late response cannot reopen it after focus moved away.
+    const handled = this.hasFileCompletions() || this.completions.length > 0 || (this.commandCompletionActive && this.commandCompletionLookup?.result === undefined);
+    this.cancelFileCompletionLookup();
+    this.commandCompletionActive = false;
     this.requestVersion += 1;
-    if (!this.completions.length) return false;
-    this.completions = [];
-    return true;
+    if (this.completions.length > 0) this.completions = [];
+    this.selectedIndex = 0;
+    return handled;
   }
 
   /** The capture-phase app dispatcher must leave composer-owned keys to CodeMirror. */
@@ -628,8 +745,8 @@ export class PromptEditor extends LitElement {
       return true;
     }
     const trigger = this.currentTrigger();
-    if (trigger?.kind === "file") {
-      void this.refreshCompletions();
+    if (trigger?.kind === "file" && !this.disabled) {
+      if (this.fileCompletionRequest === undefined) void this.refreshCompletions(true);
       return true;
     }
     return indentWithTab.run?.(view) ?? false;
@@ -641,13 +758,14 @@ export class PromptEditor extends LitElement {
     const suffix = item.kind === "file" && (item.insertText.endsWith("/") || item.cursorOffset !== undefined) ? "" : " ";
     const cursor = item.replaceFrom + (item.cursorOffset ?? item.insertText.length) + suffix.length;
     const replaceTo = item.insertText.endsWith("\"") && this.draft.slice(item.replaceTo).startsWith("\"") ? item.replaceTo + 1 : item.replaceTo;
+    // Dispatch can synchronously show cached suggestions for a picked directory.
+    this.completions = [];
     editor.dispatch({
       changes: { from: item.replaceFrom, to: replaceTo, insert: `${item.insertText}${suffix}` },
       selection: EditorSelection.cursor(cursor),
       scrollIntoView: true,
       ...(item.argumentHint === undefined || item.argumentHint === "" ? {} : { effects: setPromptArgumentHint.of({ pos: cursor, text: item.argumentHint }) }),
     });
-    this.completions = [];
   }
 
   private defaultSendBehavior(): "steer" | "followUp" | undefined {
@@ -714,7 +832,7 @@ export class PromptEditor extends LitElement {
       clearDraft(key);
       clearStagedAttachments(key);
     }
-    this.completions = [];
+    this.closeCompletions();
     this.attachments = [];
     this.attachmentError = undefined;
     // `draft` is not reactive, so the cleared text will not flow to CodeMirror
@@ -743,14 +861,6 @@ function draftStorageKey(machineId: unknown, sessionId: unknown, tabId?: unknown
   if (typeof sessionId !== "string" || sessionId === "") return undefined;
   if (typeof tabId === "string" && tabId !== "") return tabId;
   return machineSessionKey(machineId, sessionId);
-}
-
-function emptySlashCommands(): SlashCommand[] {
-  return [];
-}
-
-function emptyFileSuggestions(): FileSuggestion[] {
-  return [];
 }
 
 function emptySessionModels(): SessionModel[] {

@@ -1,8 +1,9 @@
 import type { TemplateResult } from "lit";
-import type { FileIconThemeContribution, PluginBackend, PluginCatalog, PluginNavigate, PluginProjects, PluginPromptEditor, PluginSelectedSession, PluginSelectionService } from "../../../plugin-api";
+import type { FileIconThemeContribution, MachineLifecycle, PluginBackend, PluginCatalog, PluginNavigate, PluginProjects, PluginPromptEditor, PluginSelectedSession, PluginSelectionService, WorkspaceFileRequestOptions as PublicWorkspaceFileRequestOptions } from "../../../plugin-api";
 import type { AppAction } from "../actions";
+import type { DeleteWorkspaceDirectoryOptions, MoveWorkspaceDirectoryResponse } from "../../../shared/apiTypes";
 import type { DeleteWorkspaceFileResponse, FileContentResponse, FileTreeResponse, JsonValue, Machine, MoveWorkspaceFileOptions, MoveWorkspaceFileResponse, MaintenanceTerminalCommandRun, TerminalCommandRunHandle, WriteWorkspaceFileOptions, WriteWorkspaceFileResponse, Workspace } from "../api";
-import type { PluginCapability, PluginCapabilityProvision } from "../../../shared/pluginApiTypes";
+import type { PluginCapability, PluginCapabilityProvision, WorkspaceTerminalCommandRunHandle } from "../../../shared/pluginApiTypes";
 import type { AppState } from "../appState";
 import type { SettingsSection } from "../settingsRoute";
 import type { LocalContributionId, PluginId, QualifiedContributionId } from "./ids";
@@ -92,7 +93,9 @@ export interface QualifiedStylesheetContribution extends StylesheetContribution 
 export interface PluginContributions {
   stylesheets?: StylesheetContribution[];
   contentRenderers?: import("../../../plugin-api").ContentRendererContributionV5[];
+  transcriptRenderers?: import("../../../plugin-api").TranscriptRendererContribution[];
   syntaxHighlighters?: import("../../../plugin-api").SyntaxHighlighterContribution[];
+  markdownExtensions?: import("../../../plugin-api").MarkdownExtensionContribution[];
   filePreviewers?: import("../../../plugin-api").FilePreviewerContribution[];
   messageActions?: import("../../../plugin-api").MessageActionContribution[];
   actions?: PluginAction[];
@@ -111,9 +114,8 @@ export interface PluginMachine {
   kind: Machine["kind"];
 }
 
-export interface WorkspaceFileRequestOptions {
-  readonly signal?: AbortSignal;
-}
+/** The host serves workspace files through the published plugin contract. */
+export type WorkspaceFileRequestOptions = PublicWorkspaceFileRequestOptions;
 
 export interface WorkspaceFileReferenceOptions {
   readonly version?: string;
@@ -157,6 +159,8 @@ export interface WorkspaceFilesCapabilityV1 extends WorkspaceFiles {
   readonly maxInlinePreviewBytes: number;
   readFile(path: string, options?: WorkspaceFileRequestOptions): Promise<FileContentResponse>;
   listFiles(path: string, options?: WorkspaceFileRequestOptions): Promise<FileTreeResponse>;
+  deleteDirectory?(path: string, options?: DeleteWorkspaceDirectoryOptions): Promise<DeleteWorkspaceFileResponse>;
+  moveDirectory?(fromPath: string, toPath: string): Promise<MoveWorkspaceDirectoryResponse>;
   previewUrl(path: string, options?: WorkspaceFileReferenceOptions): string;
   downloadUrl(path: string, options?: WorkspaceFileReferenceOptions): string;
   uploadFile(file: File, options?: WorkspaceFileUploadOptions): WorkspaceFileUploadTask;
@@ -228,7 +232,7 @@ export interface WorkspaceTerminalCommandInput {
 
 export interface WorkspacePanelTerminal {
   open(options?: { terminalId?: string | undefined }): void;
-  runCommand(input: WorkspaceTerminalCommandInput): Promise<TerminalCommandRunHandle>;
+  runCommand(input: WorkspaceTerminalCommandInput): Promise<WorkspaceTerminalCommandRunHandle>;
 }
 
 export interface MaintenanceTerminal {
@@ -246,6 +250,7 @@ export type { PluginPromptEditor } from "../../../plugin-api";
 export type { PluginNavigate, PluginNavigationPatchDestination, PluginNavigationOptions } from "../../../plugin-api";
 
 export interface PluginRuntimeContext {
+  lifecycle?: MachineLifecycle;
   catalog?: PluginCatalog;
   backend?: PluginBackend;
   navigate: PluginNavigate;
@@ -273,6 +278,7 @@ export interface PluginRuntimeContext {
   /** Invalidate plugin workspace-panel data for the selected workspace. */
   refreshWorkspacePanels: (panelId?: QualifiedContributionId) => void | Promise<void>;
   refreshAppData: () => void | Promise<void>;
+  refreshProjectWorkspaces?: () => void | Promise<void>;
   checkForPiWebUpdates?: () => void | Promise<void>;
   reloadPage: () => void;
   deleteWorkspace: (workspace?: Workspace) => void | Promise<void>;
@@ -291,6 +297,7 @@ export interface PluginAction {
   /** Former qualified action ids whose saved shortcut preference should still apply. */
   shortcutAliases?: QualifiedContributionId[];
   group?: string;
+  placement?: "workspace-create";
   enabled?: (context: PluginRuntimeContext) => boolean;
   /** Explain why a disabled action is visible but unavailable. */
   disabledReason?: (context: PluginRuntimeContext) => string | undefined;
@@ -310,6 +317,7 @@ export interface WorkspacePanelNavigationV1 {
   readonly contributionId: QualifiedContributionId;
   readonly query: Readonly<Record<string, string | readonly string[]>>;
   set(key: string, value: ContributionQueryValue | undefined | null, options?: { replace?: boolean | undefined }): void;
+  patch?(values: Readonly<Record<string, ContributionQueryValue | undefined | null>>, options?: { replace?: boolean | undefined }): void;
 }
 
 export interface WorkspacePanelContext extends WorkspaceContext {
@@ -321,6 +329,7 @@ export interface WorkspacePanelContext extends WorkspaceContext {
 }
 
 export interface ApplicationPanelContext {
+  lifecycle?: MachineLifecycle;
   catalog?: PluginCatalog;
   backend?: PluginBackend;
   machine: PluginMachine;
@@ -330,7 +339,7 @@ export interface ApplicationPanelContext {
   terminal?: WorkspacePanelTerminal;
   /** Runs on this machine in PI WEB's maintenance directory, independent of workspace selection. */
   maintenanceTerminal?: MaintenanceTerminal;
-  /** Contribution-scoped workspace queries; present only when a workspace is selected. */
+  /** Contribution-scoped query state for the application panel. */
   navigation?: WorkspacePanelNavigationV1;
   navigate: PluginNavigate;
   prompt: PluginPromptEditor;

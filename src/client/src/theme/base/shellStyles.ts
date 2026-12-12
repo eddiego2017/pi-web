@@ -2,6 +2,7 @@ import { css } from "lit";
 import { uiButtonStyles, uiMenuStyles, uiToolbarStyles, uiTabStyles } from "./controlStyles";
 import { chatNavigationStyles } from "./chatNavigationStyles";
 import { promptEditorIntegrationStyles } from "./promptEditorIntegrationStyles";
+import { activityIndicatorStyles } from "./activityIndicatorStyles";
 
 // The base theme owns default shell layout and presentation; components retain behaviour.
 
@@ -11,7 +12,10 @@ export const scrollBoundaryShadow = css`0 8px 18px -8px var(--pi-shadow-soft)`;
 export const appStyles = css`
   @layer pi-web-base {
   /* Mobile browsers already subtract browser controls from 100dvh; reserve bottom safe area only in standalone PWA modes. */
-  :host { --pi-app-safe-area-bottom: 0px; position: fixed; top: 0; right: 0; left: 0; display: block; height: 100dvh; box-sizing: border-box; overflow: hidden; padding: env(safe-area-inset-top) env(safe-area-inset-right) var(--pi-app-safe-area-bottom) env(safe-area-inset-left); color: var(--pi-text); background: var(--pi-bg); font: 14px var(--pi-font, system-ui, sans-serif); }
+  :host { --pi-app-safe-area-bottom: 0px; position: fixed; top: 0; right: 0; left: 0; display: block; height: 100dvh; box-sizing: border-box; overflow: hidden; padding: env(safe-area-inset-top) env(safe-area-inset-right) var(--pi-app-bottom-inset) env(safe-area-inset-left); color: var(--pi-text); background: var(--pi-bg); font: 14px var(--pi-font, system-ui, sans-serif); }
+  /* A learned iPad Shortcuts-bar height stays reserved so the bar never covers or moves the shell. */
+  :host { --pi-app-bottom-inset: max(var(--pi-app-safe-area-bottom), var(--pi-app-shortcuts-bar-reserve, 0px)); }
+  .shortcuts-bar-reserve { position: absolute; right: 0; bottom: 0; left: 0; height: var(--pi-app-bottom-inset); }
   :host([pwa-display-mode]) { --pi-app-safe-area-bottom: env(safe-area-inset-bottom); }
   @media (display-mode: standalone), (display-mode: fullscreen), (display-mode: minimal-ui) {
     :host { --pi-app-safe-area-bottom: env(safe-area-inset-bottom); }
@@ -84,6 +88,10 @@ export const appStyles = css`
   }
   status-bar { flex: 0 0 auto; }
   conversation-layout { flex: 1 1 auto; min-width: 0; min-height: 0; }
+  /* Keep the capped area's content height: transcript intrinsic height must not squeeze short notices away. */
+  notification-area { flex: 0 0 auto; min-block-size: 0; max-block-size: min(40%, 40dvh); overflow: hidden; }
+  /* Workspace mode gives main an auto-sized grid row; a viewport cap still bounds the pinned area. */
+  .shell.two-column-layout.workspace-view notification-area { max-block-size: 40dvh; }
   .composer-area { display: grid; min-width: 0; background: var(--pi-bg); }
   /* Share a grid cell instead of adding banner height; allow long notices to grow the area rather than clip their controls. */
   .composer-area > prompt-editor, .composer-activity-notice { grid-area: 1 / 1; min-width: 0; }
@@ -120,6 +128,8 @@ export const workspacePanelStyles = css`
   .workspace-header-scroll-frame::after { right: 0; background: linear-gradient(270deg, color-mix(in srgb, var(--pi-shadow-strong) 55%, transparent) 0%, transparent 100%); }
   .workspace-header-scroll-frame.can-scroll-left::before, .workspace-header-scroll-frame.can-scroll-right::after { opacity: 1; }
   .workspace-header-strip { flex: 1 1 auto; display: flex; justify-content: space-between; align-items: stretch; gap: 0; min-width: 0; padding: 0; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: thin; }
+  /* .ui-tabs is content-sized here, so it does not overflow, but it is still a scroll container. Chrome treats that overscroll-behavior boundary as the end of the gesture and the trackpad bounces instead of scrolling this strip. Safari still chains the gesture. */
+  .workspace-header-strip > .ui-tabs { overflow: visible; overscroll-behavior: auto; }
   .tabs button.icon-tab { min-width: 44px; }
   .tab-icon { flex: 0 0 auto; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
   .tab-custom-icon { flex: 0 0 auto; width: 16px; height: 16px; display: inline-grid; place-items: center; color: currentColor; pointer-events: none; }
@@ -144,6 +154,7 @@ export const workspacePanelStyles = css`
 `;
 
 export const listStyles = css`
+  ${activityIndicatorStyles}
   ${uiButtonStyles}
   ${uiToolbarStyles}
   ${uiMenuStyles}
@@ -170,30 +181,18 @@ export const listStyles = css`
   .action-name { display: -webkit-box; max-height: 2.5em; overflow: hidden; overflow-wrap: anywhere; line-height: 1.25; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
   .action-row:not(.selected):hover .action-main { background: var(--pi-surface-hover); }
   .workspace-row .action-main { border-radius: 8px 0 0 8px; }
-  .workspace-primary { min-width: 0; display: flex; align-items: baseline; gap: 6px; }
+  .workspace-primary { min-width: 0; display: flex; align-items: baseline; }
   .workspace-primary-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .workspace-status { flex: 0 0 auto; color: var(--pi-warning); font-size: 12px; }
+  .workspace-status:not(:empty) { margin-inline-start: 6px; }
+  .workspace-status--failed { color: var(--pi-danger); }
   .workspace-secondary { margin-top: 3px; }
-  .workspace-menu-actions { margin: 0 0 8px; padding-bottom: 8px; border-bottom: 1px solid var(--pi-border-muted); }
-  .workspace-menu-details { display: grid; gap: 6px; margin: 0; padding: 0 9px 5px; }
-  .workspace-detail-row { display: grid; grid-template-columns: minmax(58px, max-content) minmax(0, 1fr); gap: 8px; align-items: baseline; }
-  .workspace-detail-row dt { color: var(--pi-muted); font-size: 12px; white-space: normal; }
-  .workspace-detail-row dd { min-width: 0; margin: 0; overflow-wrap: anywhere; white-space: normal; }
-  .detail-copy { margin-left: 6px; vertical-align: middle; }
   .tree-marker { color: var(--pi-dim); margin-right: 5px; }
   .badge { display: inline-block; margin-left: 5px; border: 1px solid var(--pi-border); border-radius: 999px; color: var(--pi-muted); padding: 0 5px; font-size: 11px; font-weight: 400; }
   .action-activity { position: absolute; top: 50%; inset-inline-start: calc(6px + var(--depth, 0) * 16px + var(--agent-offset, 0px)); transform: translateY(-50%); z-index: 1; display: grid; place-items: center; width: 10px; height: 10px; }
   .action-activity .activity-indicator { margin: 0; vertical-align: 0; }
-  .activity-indicator { flex: 0 0 auto; display: inline-block; width: 7px; height: 7px; margin-right: 6px; background: var(--pi-success); animation: pulse 1s ease-in-out infinite; vertical-align: 1px; }
-  .activity-indicator.session { border-radius: 50%; background: var(--pi-success); }
-  .activity-indicator.terminal { border-radius: 2px; background: var(--pi-accent); }
-  /* Client-side sending (upload in flight); distinct from server activity, which propagates to workspace/machine rows. */
-  .activity-indicator.sending { border-radius: 50%; background: var(--pi-warning); }
-  /* Unread is a stable state, not ongoing work: keep it static and accent-colored. */
-  .activity-indicator.unread { border-radius: 50%; background: var(--pi-accent); animation: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--pi-accent) 20%, transparent); }
-  /* Unread + ongoing work: a static accent ring wraps the still-pulsing work dot. */
-  .unread-ring { flex: 0 0 auto; box-sizing: border-box; display: inline-grid; place-items: center; width: 9px; height: 9px; margin-right: 6px; border: 1.5px solid var(--pi-accent); border-radius: 50%; vertical-align: 1px; }
-  .unread-ring .activity-indicator { width: 5px; height: 5px; margin: 0; vertical-align: 0; }
+  .activity-indicator, .unread-ring { margin-right: 6px; vertical-align: 1px; }
+  .unread-ring .activity-indicator { margin: 0; vertical-align: 0; }
   .action-activity .unread-ring { margin: 0; vertical-align: 0; }
   .action-menu { position: relative; align-self: stretch; }
   .action-menu-toggle { height: 100%; }
@@ -210,15 +209,15 @@ export const listStyles = css`
   .workspace-label-link:hover, .workspace-label-link:focus { text-decoration: underline; }
   .workspace-detail-row .workspace-label { overflow: visible; white-space: normal; flex-wrap: wrap; }
   .workspace-detail-row .workspace-label-base, .workspace-detail-row .workspace-label-item, .workspace-detail-row .workspace-label-render { overflow: visible; text-overflow: clip; overflow-wrap: anywhere; white-space: normal; }
-  @keyframes pulse { 0%, 100% { transform: scale(.75); opacity: .55; } 50% { transform: scale(1.2); opacity: 1; } }
   }
 `;
 
 export const statusBarStyles = css`
   @layer pi-web-base {
   /* Only this non-interactive footer consumes the shell's reserved bottom inset. */
-  :host { display: block; margin-block-end: calc(0px - var(--pi-app-safe-area-bottom, 0px)); color: var(--pi-muted); font: 12px var(--pi-font, system-ui, sans-serif); }
-  .bar { box-sizing: border-box; display: flex; justify-content: flex-end; gap: 12px; align-items: center; min-width: 0; min-height: max(32px, var(--pi-app-safe-area-bottom, 0px)); padding: 7px 12px; border-top: 1px solid var(--pi-border); background: var(--pi-bg); white-space: nowrap; overflow: hidden; }
+  /* Its text stays above a reserved Shortcuts-bar strip; only its background fills that strip. */
+  :host { display: block; margin-block-end: calc(0px - var(--pi-app-bottom-inset, var(--pi-app-safe-area-bottom, 0px))); color: var(--pi-muted); font: 12px var(--pi-font, system-ui, sans-serif); }
+  .bar { box-sizing: border-box; display: flex; justify-content: flex-end; gap: 12px; align-items: center; min-width: 0; min-height: max(32px, var(--pi-app-safe-area-bottom, 0px)); padding: 7px 12px calc(7px + var(--pi-app-shortcuts-bar-reserve, 0px)); border-top: 1px solid var(--pi-border); background: var(--pi-bg); white-space: nowrap; overflow: hidden; }
   span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .activity { display: inline-flex; align-items: center; gap: 6px; color: var(--pi-muted); }
   .activity.active { color: var(--pi-success); }

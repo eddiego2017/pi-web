@@ -22,6 +22,20 @@ describe("AppTabStore", () => {
     expect(store.state().activeTabId).toBe("tab-one");
   });
 
+  it("restores only this window's remembered selection after reload without a shared write", async () => {
+    const api = controlledApi({ epoch: "daemon-a", revision: 3, tabs: [appTab("first", location("one")), appTab("second", location("two"))] });
+    const activeTabMemory = new Map<string, string>();
+    const store = new AppTabStore({ api, activeTabMemory });
+    await store.refresh();
+    store.activate("second");
+
+    const reloaded = new AppTabStore({ api, activeTabMemory });
+    const otherWindow = new AppTabStore({ api, activeTabMemory: new Map() });
+    expect((await reloaded.refresh()).activeTabId).toBe("second");
+    expect((await otherWindow.refresh()).activeTabId).toBe("first");
+    expect(api.requests).toEqual([]);
+  });
+
   it("loads an authoritative server snapshot without browser persistence", async () => {
     const api = controlledApi({ epoch: "daemon-a", revision: 3, tabs: [appTab("server-tab", location("one"))] });
     const store = new AppTabStore({ api });
@@ -193,6 +207,24 @@ describe("AppTabStore", () => {
       tabs: [{ id: "remote-two" }, { id: "local-tab" }],
     });
     expect(store.state().tabs.map((tab) => tab.id)).toEqual(["remote-two", "local-tab"]);
+  });
+
+  it("does not replay a stale location capture over a remote retarget on CAS conflict", async () => {
+    const initial = appTab("shared", location("one"));
+    const remote = appTab("shared", location("two"));
+    const requests: AppTabsReplaceRequest[] = [];
+    const store = new AppTabStore({ api: {
+      snapshot: () => Promise.resolve({ epoch: "daemon-a", revision: 1, tabs: [initial] }),
+      replace: (request) => {
+        requests.push(request);
+        return Promise.resolve({ accepted: requests.length > 1, epoch: "daemon-a", revision: 2, tabs: [remote] });
+      },
+    } });
+    await store.refresh();
+    store.replaceActive({ ...location("one"), sessionName: "Local metadata refresh" });
+    await vi.waitFor(() => { expect(store.state().tabs[0]?.sessionId).toBe("two"); });
+    expect(requests.slice(1).every(({ tabs }) => tabs[0]?.sessionId === "two")).toBe(true);
+    expect(store.state().activeTabId).toBe("shared");
   });
 
   it("retains mutations made before the first server snapshot", async () => {

@@ -4,13 +4,19 @@ import { customElement, property, state } from "lit/decorators.js";
 import { cache } from "lit/directives/cache.js";
 import { live } from "lit/directives/live.js";
 import type { AppAction } from "../actions";
+import type { RestartServices } from "../../../plugin-api";
+import "./settings/SettingsRestartAction";
 import { loadThemeCatalog, type BrowserThemeCatalog } from "../themeCatalog";
-import { configApi, piPackagesApi, pluginsApi, type Machine, type MachineHealth, type MachineRuntime, type SessionModel, type PiPackageMutationResponse, type PiPackageScope, type PiPackagesResponse, type PiWebConfigResponse, type PiWebConfigValues, type PiWebPluginsResponse } from "../api";
+import { configApi, piPackagesApi, pluginsApi, type Machine, type MachineHealth, type MachineRuntime, type PiPackageMutationResponse, type PiPackageScope, type PiPackagesResponse, type PiWebConfigResponse, type PiWebConfigValues, type PiWebPluginsResponse } from "../api";
 import type { McpAuthContext, McpAuthHandler } from "./settings/SettingsMcpPanel";
 import "./settings/SettingsMcpPanel";
 import type { SettingsSection } from "../settingsRoute";
+import { revealSettingsTarget } from "./settings/settingsTarget";
 import "./ModalSurface";
 import type { ModalSurface } from "./ModalSurface";
+import "./ConfirmationDialog";
+import type { ConfirmationDialog } from "./ConfirmationDialog";
+import { hostAccessChangeBlocksHostname } from "./settings/settingsHostAccess";
 import { uiDialogStyles, uiSelectionStyles } from "./ui/dialogStyles";
 import "./settings/SettingsGeneralPanel";
 import type { SettingsGeneralPanel } from "./settings/SettingsGeneralPanel";
@@ -46,6 +52,12 @@ export class SettingsDialog extends LitElement {
   }
 
   @property({ attribute: false }) section: SettingsSection = "general";
+  /** Browser authority for gateway lockout warnings; independent of selected machine. */
+  @property({ attribute: false }) currentHostname = typeof location === "undefined" ? "" : location.hostname;
+  /** Optional data-settings-target destination within the active section. */
+  @property({ attribute: false }) target: string | undefined;
+  private revealedTarget: string | undefined;
+  private targetRequest = 0;
   @property({ attribute: false }) actions: AppAction[] = [];
   @property({ attribute: false }) themes: readonly QualifiedThemeContribution[] = [];
   @property({ attribute: false }) onThemeCatalogLoaded: (catalog: BrowserThemeCatalog) => void = () => undefined;
@@ -73,7 +85,15 @@ export class SettingsDialog extends LitElement {
   private generalPanel: SettingsGeneralPanel | undefined;
   @property({ attribute: false }) onNavigate?: (section: SettingsSection) => void;
   @property({ attribute: false }) onClose?: () => void;
+  @property({ attribute: false }) onRestart?: (machineId: string, services: RestartServices) => Promise<void>;
+  @state() private restartRequest: { machineId: string; services: RestartServices } | undefined;
+  private get restarting(): boolean { return this.restartRequest !== undefined; }
+  @state() private restartFailure: { machineId: string; services: RestartServices; error: string } | undefined;
   @property({ attribute: false }) onMachineConfigSaved?: (machineId: string) => void;
+  @property({ attribute: false }) onGatewayConfigLoaded?: (response: PiWebConfigResponse) => void;
+  /** A completed write from a closed dialog requires an authoritative refresh. */
+  @property({ attribute: false }) onGatewayConfigInvalidated?: () => void;
+  private gatewayPublisherRetired = false;
   @property({ attribute: false }) onConfigSaved?: (config: PiWebConfigValues) => void;
   @property({ attribute: false }) onRefreshMachineRuntime?: (machineId: string) => void | Promise<void>;
   @state() private configResponse: PiWebConfigResponse | undefined;
@@ -86,14 +106,10 @@ export class SettingsDialog extends LitElement {
   @state() private loading = true;
   @state() private accessLoading = true;
   @state() private sessiondLoading = true;
-  @state() private namingModels: SessionModel[] = [];
-  @state() private namingModelsLoading = true;
-  @state() private namingModelsErrorPresentation: DisplayText = "";
-  private get namingModelsError(): string { return displayText(this.namingModelsErrorPresentation); }
-  private set namingModelsError(value: DisplayText) { this.namingModelsErrorPresentation = value; }
   @state() private pluginLoading = true;
   @state() private packageLoading = true;
   @state() private saving = false;
+  private gatewayConfirmationPending = false;
   @state() private packageOperation: PiPackageOperationState | undefined;
   @state() private errorPresentation: DisplayText = "";
   private get error(): string { return displayText(this.errorPresentation); }
@@ -121,12 +137,12 @@ export class SettingsDialog extends LitElement {
   private loadRequestSeq = 0;
   private accessLoadRequestSeq = 0;
   private sessiondLoadRequestSeq = 0;
-  private namingModelsLoadRequestSeq = 0;
   private pluginLoadRequestSeq = 0;
   private packageLoadRequestSeq = 0;
   private packageMutationSeq = 0;
 
   override connectedCallback(): void {
+    this.gatewayPublisherRetired = false;
     super.connectedCallback();
     this.loadThemeCatalogForGeneral();
     void this.loadConfig();
@@ -137,12 +153,17 @@ export class SettingsDialog extends LitElement {
   }
 
   override disconnectedCallback(): void {
+    this.gatewayPublisherRetired = true;
+    // A closed dialog must not publish an old read over a newer dialog's save.
+    this.loadRequestSeq += 1;
     if (this.savedMessageTimer !== undefined) window.clearTimeout(this.savedMessageTimer);
     this.savedMessageTimer = undefined;
     super.disconnectedCallback();
   }
 
   protected override updated(changed: PropertyValues<this>): void {
+    if (changed.has("target") || changed.has("section")) this.revealedTarget = undefined;
+    void this.revealTarget();
     if (changed.has("section")) {
       this.loadThemeCatalogForGeneral();
       // The surface must render its slot before the mobile tab row has layout.
@@ -177,6 +198,16 @@ export class SettingsDialog extends LitElement {
     if (!this.pluginLifecycleSupportNeedsReload(previousRuntime, currentTarget)) return;
     this.resetPluginStateForTargetChange();
     if (this.isConnected) void this.loadPluginsForTarget(currentTarget);
+  }
+
+  private async revealTarget(): Promise<void> {
+    const request = ++this.targetRequest;
+    const target = this.target;
+    if (target === undefined || target === this.revealedTarget || !this.isConnected) return;
+    const isCurrent = () => this.isConnected && request === this.targetRequest && this.target === target;
+    if (await revealSettingsTarget(this.renderRoot, target, isCurrent)) this.revealedTarget = target;
+    // Missing targets can appear after a configuration load. The next render
+    // retries; a successful reveal is one-shot so saves do not steal focus.
   }
 
   private loadThemeCatalogForGeneral(): void {
@@ -221,6 +252,7 @@ export class SettingsDialog extends LitElement {
           </main>
         </div>
       </modal-surface>
+      <confirmation-dialog></confirmation-dialog>
     `;
   }
 
@@ -237,7 +269,7 @@ export class SettingsDialog extends LitElement {
     return html`
       <div class="settings-machine">
         <label for="settings-machine">${settingsDialogMessages.t("configure")}</label>
-        <select class="ui-select" id="settings-machine" aria-describedby=${unavailable ? "settings-machine-help settings-machine-status settings-machine-error" : "settings-machine-help settings-machine-status"} .value=${live(target.id)} ?disabled=${this.saving} @change=${(event: Event) => {
+        <select class="ui-select" id="settings-machine" aria-describedby=${unavailable ? "settings-machine-help settings-machine-status settings-machine-error" : "settings-machine-help settings-machine-status"} .value=${live(target.id)} ?disabled=${this.saving || this.restarting} @change=${(event: Event) => {
           if (event.target instanceof HTMLSelectElement) this.requestMachineSwitch(event.target.value);
         }}>
           ${this.machines.map((candidate) => html`<option value=${candidate.id}>${settingsDialogMessages.t("machineOption", { name: candidate.name, kind: candidate.kind })}</option>`)}
@@ -253,7 +285,7 @@ export class SettingsDialog extends LitElement {
   }
 
   private requestMachineSwitch(machineId: string): void {
-    if (this.saving || !this.machines.some((machine) => machine.id === machineId)) return;
+    if (this.saving || this.restarting || !this.machines.some((machine) => machine.id === machineId)) return;
     if (machineId === this.settingsTarget().id) {
       this.pendingMachineId = undefined;
     } else if (this.generalPanel?.hasUnsavedMachineChanges === true) {
@@ -310,15 +342,12 @@ export class SettingsDialog extends LitElement {
       return html`
         <settings-sessiond-panel
           .configResponse=${this.sessiondConfigResponse}
-          .namingModels=${this.namingModels}
-          .namingModelsLoading=${this.namingModelsLoading}
-          .namingModelsError=${this.namingModelsError}
           .loading=${this.sessiondLoading}
           .saving=${this.saving}
           .error=${this.sessiondError}
           .savedMessage=${this.savedSection === "sessiond" ? this.savedMessage : ""}
+          .restartAction=${this.renderRestartAction(this.settingsTarget(), "sessiond", this.sessiondLoading)}
           .targetLabel=${settingsFeedbackTargetLabel(this.settingsTarget())}
-          .targetId=${this.settingsTarget().id}
           .onReload=${() => this.reloadSessiondState()}
           .onSave=${(config: PiWebConfigValues, unset?: string[]) => this.saveSessiondConfig(config, unset)}
           .onReset=${(paths: string[]) => this.saveSessiondConfig({}, paths)}
@@ -366,6 +395,7 @@ export class SettingsDialog extends LitElement {
           .recoveryCommandsSupported=${this.pluginLifecycleSupport().state === "supported"}
           .error=${this.pluginError}
           .savedMessage=${this.savedSection === "plugins" ? this.savedMessage : ""}
+          .restartAction=${this.renderRestartAction(this.settingsTarget(), "sessiond", this.pluginLoading)}
           .targetLabel=${settingsFeedbackTargetLabel(this.settingsTarget())}
           .onReload=${() => this.loadPluginsForTarget()}
           .onTogglePlugin=${(pluginId: string, enabled: boolean) => this.togglePlugin(pluginId, enabled)}
@@ -383,6 +413,7 @@ export class SettingsDialog extends LitElement {
         .error=${this.error}
         .machineError=${this.accessError}
         .savedMessage=${this.savedSection === "general" ? this.savedMessage : ""}
+        .restartAction=${this.gatewayRestartAvailable() ? this.renderRestartAction(settingsMachineTarget(this.machines.find((machine) => machine.kind === "local")), "web", this.loading) : undefined}
         .targetLabel=${settingsFeedbackTargetLabel(this.settingsTarget())}
         .targetId=${this.settingsTarget().id}
         .onReload=${() => this.loadConfig()}
@@ -422,6 +453,43 @@ export class SettingsDialog extends LitElement {
     `;
   }
 
+  private gatewayRestartAvailable(): boolean {
+    // The API reports active hostname policy, but not the running host/port.
+    // Matching policy cannot prove network settings are active, and tracking
+    // saves in this dialog would lose that evidence when Settings is recreated.
+    // Keep an explicit restart available without claiming one is required.
+    return this.configResponse !== undefined;
+  }
+
+  private renderRestartAction(target: SettingsMachineTarget, services: "web" | "sessiond", loading: boolean): TemplateResult | undefined {
+    if (this.onRestart === undefined) return undefined;
+    const failure = this.restartFailure;
+    return html`<settings-restart-action
+      .targetLabel=${settingsFeedbackTargetLabel(target)}
+      .services=${services}
+      .disabled=${loading || this.saving || this.restarting}
+      .pending=${this.restartRequest?.machineId === target.id && this.restartRequest.services === services}
+      .error=${failure?.machineId === target.id && failure.services === services ? failure.error : ""}
+      .onRestart=${() => this.restart(target.id, services)}
+    ></settings-restart-action>`;
+  }
+
+  private async restart(machineId: string, services: RestartServices): Promise<void> {
+    const onRestart = this.onRestart;
+    if (this.restarting || this.saving || onRestart === undefined) return;
+    this.restartRequest = { machineId, services };
+    this.restartFailure = undefined;
+    try {
+      // The parent owns terminal navigation and may close Settings after launch.
+      // Resolving the callback does not prove that services have restarted.
+      await onRestart(machineId, services);
+    } catch (error) {
+      this.restartFailure = { machineId, services, error: errorMessage(error) };
+    } finally {
+      this.restartRequest = undefined;
+    }
+  }
+
   private renderNavButton(section: SettingsSection, label: string, detail: string): TemplateResult {
     const selected = this.section === section;
     return html`
@@ -437,11 +505,25 @@ export class SettingsDialog extends LitElement {
   }
 
   private publishGatewayConfig(response: PiWebConfigResponse): void {
+    if (this.gatewayPublisherRetired) {
+      // The write still happened, but this dialog no longer owns the snapshot.
+      // In particular, a selected-machine save may have merged into old config.
+      this.onGatewayConfigInvalidated?.();
+      return;
+    }
+    // An accepted write also supersedes reads started while it was in flight.
+    this.loadRequestSeq += 1;
+    this.loading = false;
     configureThemePolicy(response);
     void configureLocalizationPolicy(response).catch((error: unknown) => {
       console.warn("Failed to apply gateway localization policy", error);
     });
+    this.onGatewayConfigLoaded?.(response);
     this.onConfigSaved?.(response.effectiveConfig);
+  }
+
+  reloadGatewayConfig(): Promise<void> {
+    return this.loadConfig();
   }
 
   private async loadConfig(): Promise<void> {
@@ -493,27 +575,8 @@ export class SettingsDialog extends LitElement {
   private async reloadSessiondState(target = this.settingsTarget()): Promise<void> {
     await Promise.all([
       this.loadSessiondConfigForTarget(target),
-      this.loadNamingModelsForTarget(target),
       this.onRefreshMachineRuntime?.(target.id),
     ]);
-  }
-
-  private async loadNamingModelsForTarget(target = this.settingsTarget()): Promise<void> {
-    const requestSeq = ++this.namingModelsLoadRequestSeq;
-    this.namingModelsLoading = true;
-    this.namingModelsError = "";
-    try {
-      const response = await configApi.namingModels(target.id);
-      if (!this.isCurrentNamingModelsLoad(requestSeq, target)) return;
-      this.namingModels = response.models;
-    } catch (error) {
-      if (this.isCurrentNamingModelsLoad(requestSeq, target)) {
-        const diagnostic = errorMessage(error);
-        this.namingModelsError = () => settingsDialogMessages.t("loadModels", { target: settingsFeedbackTargetLabel(target), error: settingsFeedbackSelectedError(diagnostic, target) });
-      }
-    } finally {
-      if (this.isCurrentNamingModelsLoad(requestSeq, target)) this.namingModelsLoading = false;
-    }
   }
 
   private async loadSessiondConfigForTarget(target = this.settingsTarget()): Promise<void> {
@@ -636,15 +699,34 @@ export class SettingsDialog extends LitElement {
   }
 
   private async saveConfig(config: PiWebConfigValues, unset: string[] = []): Promise<void> {
-    if (this.saving) return;
+    if (this.saving || this.gatewayConfirmationPending) return;
     const section = this.section === "shortcuts" ? "shortcuts" : "general";
     this.loadRequestSeq += 1;
     this.loading = false;
-    this.saving = true;
     this.error = "";
     this.savedMessage = "";
     try {
-      const response = await configApi.updateConfig({ ...explicitConfigUpdate(this.configResponse, config), ...resetConfigUpdate(this.configResponse, unset) });
+      const snapshot = this.configResponse;
+      const update = { ...explicitConfigUpdate(snapshot, config), ...resetConfigUpdate(snapshot, unset) };
+      if (hostAccessChangeBlocksHostname(update, snapshot?.defaultsConfig, this.currentHostname)) {
+        const confirmation = this.renderRoot.querySelector<ConfirmationDialog>("confirmation-dialog");
+        if (confirmation === null) throw new Error("Settings confirmation is unavailable");
+        const hostname = this.currentHostname;
+        // Keep the opener enabled until approval so Cancel can restore focus.
+        // This guard still rejects duplicate submissions while the modal is open.
+        this.gatewayConfirmationPending = true;
+        const accepted = await confirmation.request({
+          title: () => settingsDialogMessages.t("hostAccessConfirmTitle"),
+          message: () => settingsDialogMessages.t("hostAccessConfirmMessage", { hostname }),
+          confirmLabel: () => settingsDialogMessages.t("saveAnyway"),
+          cancelLabel: () => settingsDialogMessages.t("cancelSave"),
+        });
+        // Approval belongs to this write and snapshot, never a refreshed policy
+        // or a settings dialog that has since closed.
+        if (!accepted || !this.isConnected || this.configResponse !== snapshot) return;
+      }
+      this.saving = true;
+      const response = await configApi.updateConfig(update);
       this.configResponse = response;
       this.publishGatewayConfig(response);
       this.showSavedMessage(() => section === "shortcuts" ? settingsDialogMessages.t("shortcutsSaved")
@@ -655,6 +737,7 @@ export class SettingsDialog extends LitElement {
       const diagnostic = errorMessage(error);
       this.error = () => settingsDialogMessages.t("settingsFailure", { error: diagnostic });
     } finally {
+      this.gatewayConfirmationPending = false;
       this.saving = false;
     }
   }
@@ -743,12 +826,7 @@ export class SettingsDialog extends LitElement {
       if (!this.isCurrentSettingsTarget(target)) return;
       this.sessiondConfigResponse = response;
       if (target.kind === "local" && this.configResponse !== undefined) this.configResponse = mergeSelectedMachineSessiondConfig(this.configResponse, response);
-      const changedPaths = [...Object.keys(config).map((key) => `/${key}`), ...unset];
-      const namingOnly = changedPaths.length > 0 && changedPaths.every((path) => path === "/sessionNaming" || path.startsWith("/sessionNaming/"));
-      const message = () => namingOnly
-        ? settingsDialogMessages.t("namingSaved", { name: target.name })
-        : settingsDialogMessages.t("sessiondSaved", { name: target.name, naming: String(config.sessionNaming !== undefined) });
-      this.showSavedMessage(message, "sessiond");
+      this.showSavedMessage(() => settingsDialogMessages.t("sessiondSaved", { name: target.name }), "sessiond");
     } catch (error) {
       if (this.isCurrentSettingsTarget(target)) {
         const diagnostic = errorMessage(error);
@@ -864,10 +942,6 @@ export class SettingsDialog extends LitElement {
     return requestSeq === this.accessLoadRequestSeq && this.isCurrentSettingsTarget(target);
   }
 
-  private isCurrentNamingModelsLoad(requestSeq: number, target: SettingsMachineTarget): boolean {
-    return requestSeq === this.namingModelsLoadRequestSeq && this.isCurrentSettingsTarget(target);
-  }
-
   private isCurrentSessiondLoad(requestSeq: number, target: SettingsMachineTarget): boolean {
     return requestSeq === this.sessiondLoadRequestSeq && this.isCurrentSettingsTarget(target);
   }
@@ -901,10 +975,6 @@ export class SettingsDialog extends LitElement {
   }
 
   private resetSessiondStateForTargetChange(): void {
-    this.namingModelsLoadRequestSeq += 1;
-    this.namingModels = [];
-    this.namingModelsLoading = false;
-    this.namingModelsError = "";
     this.sessiondLoadRequestSeq += 1;
     this.sessiondLoading = false;
     this.sessiondError = "";

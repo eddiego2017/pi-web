@@ -9,9 +9,11 @@ import type { ChatLine } from "./shared";
 import { controlledChatViewport, manualChatFrames } from "./chatScroll.testSupport";
 import { AskUserCard } from "./AskUserCard";
 import { ChatView } from "./ChatView";
+import type { FormattedText } from "./FormattedText";
 
 const ask: AskUserRequest = {
   askId: "ask-open", askedAt: "2026-07-20T10:00:00.000Z",
+  context: "### Proposal context\n\nReview the **current approach**.",
   questions: [
     { id: "editor", question: "Which editor?", detail: "Used in examples.", options: [
       { value: "vim", label: "Vim", detail: "Modal editor" }, { value: "code", label: "VS Code", detail: "Graphical editor" },
@@ -43,7 +45,7 @@ describe("ChatView conversation-first questions", () => {
     expect(card.open).toBe(true);
     expect(card.draftSessionId).toBe("remote-a:session-1");
     expect(card.closest(".event-group")).toBeNull();
-    expect(card.parentElement?.getAttribute("data-scroll-anchor-id")).toBe('m:["ask-entry","tool","message"]');
+    expect(card.closest("article")?.getAttribute("data-scroll-anchor-id")).toBe('m:["ask-entry","tool","message"]');
     expect(card.shadowRoot?.querySelector("form")).not.toBeNull();
     expect(view.shadowRoot?.querySelectorAll("ask-user-card")).toHaveLength(1);
   });
@@ -51,11 +53,11 @@ describe("ChatView conversation-first questions", () => {
   it("omits scroll anchors for question cards without durable entry identity", async () => {
     const view = await mountView(normalizeMessages(questionHistory).map((message) => ({ ...message, entryId: "" })));
     const card = await questionCard(view);
-    expect(card.parentElement?.hasAttribute("data-scroll-anchor-id")).toBe(false);
+    expect(card.closest("article")?.hasAttribute("data-scroll-anchor-id")).toBe(false);
     expect(view.renderRoot.querySelector("[data-scroll-anchor-id]")).toBeNull();
   });
 
-  it("scrolls a newly discovered question form to its start", async () => {
+  it("scrolls a newly discovered question request to the start of its context", async () => {
     const flush = manualChatFrames();
     const view = await mountView([]);
     const { metrics, write } = controlledChatViewport(view);
@@ -63,7 +65,8 @@ describe("ChatView conversation-first questions", () => {
     view.messages = normalizeMessages(questionHistory);
     await view.updateComplete;
     const form = await questionCard(view);
-    vi.spyOn(form, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 400, 600, 800));
+    const request = requiredElement(form.closest(".ask-user-request"), "question request");
+    vi.spyOn(request, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 400, 600, 800));
     flush();
     expect(write).toHaveBeenCalledExactlyOnceWith(2000);
     expect(form.classList.contains("open-question-card")).toBe(true);
@@ -93,7 +96,6 @@ describe("ChatView conversation-first questions", () => {
   it.each<ChatLine>([
     textMessage("user", "Continue without answering"),
     textMessage("assistant", "A streamed continuation"),
-    textMessage("system", "Child session completed"),
   ])("closes in place on later $role text and retains full historical options and draft", async (later) => {
     const view = await mountView(normalizeMessages(questionHistory));
     const original = await questionCard(view);
@@ -132,6 +134,10 @@ describe("ChatView conversation-first questions", () => {
   it("reconciles a partial response without duplicating it or recreating a question form at the reply position", async () => {
     const view = await mountView(normalizeMessages(questionHistory));
     const original = await questionCard(view);
+    const request = requiredElement(original.closest("article"), "question transcript entry");
+    const markdown = requiredElement(request.querySelector<FormattedText>("formatted-text"), "question context");
+    expect(markdown.text).toBe(ask.context);
+    expect(markdown.compareDocumentPosition(original) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     const rawReply = { role: "custom", customType: ASK_USER_ANSWERS_CUSTOM_TYPE, content: "Answers sent", details: outcome, entryId: "answer-1" };
     view.messages = applyTranscriptEvent(view.messages, { type: "message.append", message: rawReply }) ?? view.messages;
     view.messages = applyTranscriptEvent(view.messages, { type: "message.end", message: rawReply }) ?? view.messages;
@@ -141,6 +147,7 @@ describe("ChatView conversation-first questions", () => {
     expect(cards).toHaveLength(2);
     expect(cards[0]).toBe(original);
     expect(original.open).toBe(false);
+    expect(request.querySelector("formatted-text")).toBe(markdown);
     expect(original.outcomes).toEqual([outcome]);
     expect(original.shadowRoot?.textContent).toContain("Vim");
     expect(original.shadowRoot?.textContent).toContain("VS Code");
@@ -162,6 +169,19 @@ it("keeps standalone historical response records readable when the original requ
   expect(card.shadowRoot?.textContent).toContain("VS Code");
   expect(card.shadowRoot?.textContent).toContain("Which region?");
   expect(card.shadowRoot?.querySelector("input, textarea, button, select")).toBeNull();
+});
+
+describe("ChatView intervention requests", () => {
+  it("shows a reloaded intervention request at the top level instead of collapsed activity", async () => {
+    const view = await mountView(normalizeMessages([
+      { role: "assistant", content: [{ type: "toolCall", id: "help-call", name: "request_human_intervention", arguments: { reason: "Approve the migration" } }] },
+      { role: "toolResult", toolName: "request_human_intervention", toolCallId: "help-call", isError: false,
+        content: [{ type: "text", text: "Needs human input: Approve the migration" }], details: { interventionRequired: true, reason: "Approve the migration" }, entryId: "help-entry" },
+    ]));
+    const request = requiredElement(view.shadowRoot?.querySelector(".intervention-request"), "intervention request");
+    expect(request.closest(".event-group")).toBeNull();
+    expect(request.textContent).toContain("Approve the migration");
+  });
 });
 
 async function mountView(messages: ChatLine[]): Promise<ChatView> {

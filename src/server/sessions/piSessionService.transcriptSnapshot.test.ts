@@ -83,6 +83,20 @@ describe("PiSessionService.transcriptSnapshot", () => {
     } finally { await service.dispose(); }
   });
 
+  it("does not return a live watermark after the runtime closes during a disk read", async () => {
+    const disk = deferred<unknown[]>();
+    const reading = deferred<undefined>();
+    const { service } = fixture(() => { reading.resolve(undefined); return disk.promise; });
+    try {
+      const snapshot = service.transcriptSnapshot(ref);
+      const rejected = expect(snapshot).rejects.toThrow("The session changed");
+      await reading.promise;
+      await service.stop(ref);
+      disk.resolve([{ type: "message", message: user }]);
+      await rejected;
+    } finally { disk.resolve([]); await service.dispose(); }
+  });
+
   it("uses the active runtime branch and projects the current partial with a paged shape", async () => {
     const { service, fake, branch, events, state } = fixture(() => { throw new Error("must not read active disk"); });
     fake.session.isStreaming = true;

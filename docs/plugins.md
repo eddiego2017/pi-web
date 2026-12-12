@@ -17,6 +17,8 @@ This is the documentation entry point for agents and developers building PI WEB 
 - [Remote machines](#remote-machines)
 - [Contracts, examples, and design boundaries](#agent-development)
 - [Shared UI styles](#host-provided-ui-styles), [CSS integration](#css-files-and-shadow-roots), and [themes](#css-first-themes)
+- [Transcript renderers](#transcript-renderers)
+- [Shared Markdown and syntax extensions](#shared-markdown-and-syntax-extensions)
 - [Read-only catalogs and scoped backends](#read-only-catalogs-and-scoped-backends-v5)
 - [Binary resources and media delivery](#binary-resources-and-media-delivery)
 - [Trust and recovery](#trust-and-recovery)
@@ -33,6 +35,8 @@ This is the documentation entry point for agents and developers building PI WEB 
 | Run builds, tests, or development servers | Workspace terminal commands |
 | Customize the appearance | Themes and light/dark theme pairs |
 | Preview diagrams or other text formats in chat and Files | Browser content renderers |
+| Add Markdown syntax shared by chat and document previews | Browser v5 Markdown extensions |
+| Customize tool results and displayed custom messages in chat | Browser v5 transcript renderers, including built-in tool overrides |
 | Add file-type previews to Files, including binary files | Browser v5 file previewers |
 | Highlight additional programming languages in Files and chat | Syntax highlighters |
 | Read or change workspace files | File listing, reading, writing, moving, deleting, and uploads |
@@ -62,7 +66,7 @@ Use a Pi extension for agent behavior and a PI WEB plugin for web UI. When a fea
 
 A plugin package declares a browser entry, a server entry, or both:
 
-- **Browser entries** add palette and message actions, panels, labels, themes, and content renderers. They use host helpers for workspace files, terminals, and prompt editing.
+- **Browser entries** add palette and message actions, panels, labels, themes, content renderers, and transcript renderers. They use host helpers for workspace files, terminals, and prompt editing.
 - **Server entries** run in the session daemon. They can serve their browser entry, store plugin data, use host capabilities, or provide workspaces.
 - **Package peers** connect a plugin's browser and server entries. The host handles the selected machine and workspace; a plugin does not need to own that workspace to serve it.
 - **Capabilities** let a plugin declare the host or plugin functionality it requires. Dependencies must be available at the requested version before the plugin starts.
@@ -77,6 +81,24 @@ Application-panel command helpers keep their execution scope explicit. `context.
 
 Older hosts may omit application tabs or maintenance commands; update PI WEB to use them.
 
+### Dismiss a completed workspace command
+
+Workspace terminal commands are kept in Terminal history by default, even with `open: false`. To discard a run your plugin no longer needs, call `dismiss()` on the handle returned by that `context.terminal.runCommand()` call. For example, keep failed probes available for diagnosis:
+
+```ts
+const handle = await context.terminal.runCommand({ title: "Check Git status", command: "git status --short", open: false });
+const result = await handle.completed;
+if (result.status === "succeeded") await handle.dismiss?.();
+```
+
+`dismiss()` waits for the run to finish, removes it from history, and closes its terminal if it still belongs to the run. It leaves a terminal alone if the user continued it as an interactive shell. The method acts only on its own run; a run ID from history is not enough to dismiss a run. Maintenance commands do not offer dismissal. Older Terminal peers omit `dismiss()` and retain the run.
+
+### Restart services on a machine
+
+Browser v5 action and application-panel contexts optionally expose `context.lifecycle`. Its `requestRestart()` opens the host's restart dialog on the context's captured machine. Pass `{ services: "web" | "sessiond" | "both" }` to preselect services. For a direct user-facing button, pass an explicit service choice and `confirm: false`; identify the machine and services and show the interruption warning beside that control.
+
+The host resolves commands from that machine's status API and launches its maintenance terminal. Missing targeted commands never fall back to restarting both services or to another machine. Retained contexts reject requests after machine selection changes. The promise returns `"cancelled"` when confirmation is dismissed or `"launched"` when the terminal accepts the command. Neither reports restart completion or service health. Direct-launch failures are displayed by the host and reject; confirmation errors remain in the dialog for retry or cancellation. Removing a dialog during launch does not cancel that launch: its promise still reports acceptance or rejects. Feature-detect the capability on older hosts rather than bypassing it with a raw restart command. Update installation planning and confirmation remain with the update CLI.
+
 ### Follow selection while a tab is closed
 
 Plugins can follow the selected machine, project, workspace, and session even while their tab is closed. This provides basic selection information, not the transcript or private session-file path. Older hosts may lack selection observation; update PI WEB when a plugin needs it.
@@ -86,6 +108,20 @@ Plugins can follow the selected machine, project, workspace, and session even wh
 Plugins can publish namespaced session metadata to identify workflows and link to saved context. It is browser-public data saved with the conversation, available after reopening without a live Pi connection. Missing metadata is not inferred from titles or conversation text.
 
 Only deliberately published session metadata is exposed, not arbitrary Pi custom entries. Keep secrets and private extension state out of it. Namespaces organize data rather than enforce ownership or authorization, and plugins must validate their own schema and render values as untrusted input. Browser API v4 remains unchanged; older hosts omit the field.
+
+### MCP manager
+
+The bundled `@jmfederico/pi-mcp-manager` package (`pi-packages/mcp-manager`) provides the **MCP** tab through plugin ID `mcp-manager`. It is enabled by default and follows the selected machine. Its thin Pi extension loads configured servers in standalone Pi TUI sessions and PI WEB without a web runtime dependency. Management controls exist only in the web plugin; the package adds no TUI management commands.
+
+The package follows [one-time provisioning](#one-time-package-provisioning). Remove it through **Settings → Pi packages** and reload idle sessions to stop loading its servers; reinstall from **Available packages** to restore it. Disabling only the PI WEB plugin hides management while the installed extension continues loading servers. Native Pi MCP configuration and authentication remain Pi-owned.
+
+See [managed MCP configuration](config.md#managed-mcp) for package-owned global/project files, environment enforcement, trust, and manual migration.
+
+### Automatic session naming
+
+The bundled **Session naming** Pi extension (`@jmfederico/pi-session-naming`) names each new conversation from its first prompt in PI WEB and the TUI. Remove it through **Settings → Pi packages** to use another naming extension; reinstall it from **Available packages** to restore naming.
+
+See [Session naming configuration](config.md#session-naming) for model, token-budget, thinking-level, and timeout settings, plus migration from the old core settings.
 
 ### Dispatch a session from a Pi extension
 
@@ -101,7 +137,7 @@ They appear only in the session list, not the top Session pill or transcript bub
 
 ### Discover projects on the context's machine
 
-Plugins can list registered projects and suggest directories using the same search as **Add Project**, even before a project is selected. Discovery is read-only and stays on the initiating machine; remote failures do not substitute gateway projects. Older hosts may lack project discovery; update PI WEB when a plugin needs it.
+Plugins can list registered projects and suggest directories using the same search as **Add Project**, even before a project is selected. Discovery is read-only and stays on the initiating machine; remote failures do not substitute gateway projects. Where available, `projects.getWorktreeFolder(projectId)` returns the resolved parent path on that machine, with `configured: false` for the suggested fallback rather than a saved convention. Older hosts may lack the discovery or worktree-folder method.
 
 ### Attach text context to a message
 
@@ -109,9 +145,37 @@ Plugins can stage labeled, removable text chips in a ready, non-archived convers
 
 Chips clear when the server accepts the prompt, not when the agent finishes. Failed sends retain them for retry. Staging is browser-memory-only and clears on reload unless the plugin restores its own saved data. Older hosts may lack chip support; update PI WEB to use it.
 
+### Write, move, and delete workspace files
+
+`context.files.writeFile`, `moveFile`, and `deleteFile` take workspace-relative paths. The host refuses paths that escape the workspace, including through symlinked folders, and checks this before creating missing parent folders. These checks don't lock the workspace against concurrent changes.
+
+- **Write:** `writeFile(path, content)` replaces existing content by default and creates missing parent folders unless `createDirs: false`. With `{ overwrite: false }`, the filesystem refuses any existing entry. Writing to a symlink updates the existing file it points to inside the workspace; links to missing or outside targets are refused.
+- **Move:** `moveFile(fromPath, toPath)` renames a file or symlink entry. A symlink is moved, not its target. By default, the host refuses a destination that exists when checked, but it can't reserve the destination; an entry created concurrently can still be replaced. With `{ overwrite: true }`, an existing file or symlink is replaced; directories aren't. Moves across filesystems fail; there is no copy fallback. The result's `size` and `modifiedAt` describe the moved entry, which for a symlink is the link itself.
+- **Delete:** `deleteFile(path)` removes a file or symlink, never a symlink's target.
+
+### Delete workspace directories
+
+Browser plugins can remove an empty directory with `context.files.deleteDirectory(path)` without running a terminal command or installing a server plugin. Pass a workspace-relative path. To remove a non-empty directory and all its contents, explicitly pass `{ recursive: true }`. The operation deletes directly, not to trash; the plugin decides when to ask for confirmation.
+
+The host refuses the workspace root and paths that escape the workspace. Deleting a symlink removes the link, not its target, and recursive deletion does not follow symlinks in the tree. Use `deleteFile` for regular files. Directory deletion returns `{ path, existed }`, with a normalized path and `existed: false` if the entry was already missing.
+
+Check `files.capabilityVersion === 1` and `typeof files.deleteDirectory === "function"` before offering the action. For a remote workspace, both the gateway and the selected machine must support directory deletion; an older remote rejects the request. Handle that error without falling back to another deletion method.
+
+### Move or rename workspace directories
+
+Call `context.files.moveDirectory(fromPath, toPath)` with two workspace-relative paths. The source must be a directory, not a file or symlink, and the destination parent must already exist. The host renames the directory in one operation, preserving its contents, including empty subdirectories and symlinks. The result is `{ fromPath, toPath }` with normalized workspace-relative paths.
+
+**An existing empty destination directory may be replaced**, depending on the host filesystem. Before renaming, the host checks that the paths stay inside the workspace, refuses moves of or to the workspace root, and rejects a file or symlink at the destination. These checks do not protect against concurrent changes to the paths. Moves into a descendant or across filesystems fail; there is no copy-and-delete fallback.
+
+Check `files.capabilityVersion === 1` and `typeof files.moveDirectory === "function"` before offering the action. An older gateway or remote machine can still reject the request. If a remote request times out, refresh the workspace listing before retrying: the remote machine may still complete the move.
+
 ### Opening workspace files from chat
 
-Chat Markdown links to relative files (including `./file`) or absolute paths inside the session workspace open in the bundled Files panel. The link retains a download URL for modifier/new-tab clicks and when no panel accepts it. File access still uses server-side workspace containment checks.
+Chat links such as `[Report](./reports/report.pdf)` open in the bundled Files panel, where you can preview supported formats or download the file. Relative paths resolve from the session’s workspace root; absolute paths must be inside that workspace.
+
+Bare file URLs also become links in chat prose: `file://./reports/report.pdf` is relative to the workspace root, and `file:///absolute/path/to/report.pdf` works for absolute paths inside the workspace. Paths in code and bare paths without `file://` stay as text. Use percent encoding for spaces (`%20`) and reserved filename characters such as `#` (`%23`) and `?` (`%3F`).
+
+Links retain a download URL for modifier/new-tab clicks and when no panel accepts them. PI WEB never sends a `file://` link to the browser’s local filesystem. The server still checks that the file is inside the workspace.
 
 Other workspace panels can handle these links too, letting a plugin open a file in its own viewer.
 
@@ -125,7 +189,15 @@ Plugin navigation can open a complete destination or patch the current URL, sele
 
 **Session IDs.** Browser URLs, plugin navigation, and PI WEB session APIs use exact, case-sensitive IDs. Pass the full `session.id` returned by the session catalog or creation response. Abbreviated IDs produce a missing-session destination instead of matching or expanding a prefix; update old shortened links and integrations to use full IDs. Short IDs shown in labels are display-only.
 
+For navigation within a panel, read `context.navigation?.query` and use `context.navigation?.patch?.({ page: "details", item: id })` to update several keys in one history entry. A `null` value removes a key. This works in the selected or default application panel even without a workspace. Changing query state in a default standalone panel puts its ID in the URL in the same history entry. When a workspace is selected, the URL must match that workspace to read or write its panel state. Unlike this panel-local API, the `query` field of `context.navigate()` still requires a project and workspace.
+
 Older hosts ignore the options argument and still treat the destination as a complete replacement; upgrade PI WEB before relying on patch behavior or history replacement. Hosts without destination-query support also ignore `query`; upgrade before relying on exact item selection.
+
+### Workspace creation action
+
+An action contribution can set `placement: "workspace-create"`. The first enabled action with that placement also appears as **+** in the visible Workspaces heading for the selected project. Use it to open a creation flow, not to run an operation immediately. The action remains in the action palette on hosts that do not support the placement.
+
+After a successful mutation, `context.refreshProjectWorkspaces?.()` re-lists the project captured by the action on its machine without changing the selected workspace or conversation. Check for the optional method on older hosts.
 
 ### Message actions
 
@@ -134,6 +206,59 @@ Plugins can add buttons beside transcript messages, for example to quote text in
 **Plugin actions do not automatically ask for confirmation.** Plugins must provide any needed safeguards. Built-in **Fork** and **Go back** retain their confirmations. On a non-user message, they retain its checkpoint and intervening history before the next checkpoint; on a user message, they act before that entry and restore its text to the editor. Neither action reruns commands or reverses filesystem changes.
 
 Older hosts may ignore message actions or lack newer display-action features; update PI WEB before relying on them.
+
+### Transcript renderers
+
+Browser v5 plugins can contribute `transcriptRenderers` to customize tool entries, including built-in tools, and displayed custom messages. The host retains the transcript frame and its controls; the plugin supplies the entry body. Rendering changes presentation, not tool execution or session history. Hidden custom messages remain hidden; this API does not expose `appendEntry`.
+
+Each contribution has a unique local `id`. Declare the host capability `pi-web/transcript-rendering@1` (`pluginId: "pi-web"`, `id: "transcript-rendering"`, `version: 1`) in `requires` when the plugin needs this feature on older hosts. The capability is a feature marker; rendering uses contributions, not capability methods.
+
+**Tools** contribute `{ id, target: "tool", resolve(toolName, next) }`. There is no declarative `toolName` field: the resolver chooses which names to handle. Resolvers run synchronously in plugin discovery order, so the first resolver gets first refusal. Asynchronous import completion does not change that order. A resolver returns a `TranscriptToolRenderer`—an object with `render(input): TemplateResult | undefined`—or `undefined`.
+
+- **Delegate:** return `next()` for a name you do not handle.
+- **Replace:** return your own renderer without calling `next()`.
+- **Wrap:** call `next()` to obtain the downstream renderer, then return a renderer that calls `downstream.render(input)` and decorates its result.
+
+`next()` returns renderer callbacks, not HTML. Treat the returned renderer as read-only; return a new renderer object to replace or wrap it. The web transcript supplies its core default renderer at the end of the chain, so wrappers can decorate the normal tool card as well as another plugin's renderer. Delegating unchanged all the way to that default keeps the normal view without a custom-view toggle. The resolver type still permits `undefined` for contexts without a supplied default. Returning `undefined` from a resolver ends selection; the host does not automatically try later resolvers and instead shows the core fallback. Returning `undefined` from a selected renderer's `render` also shows that fallback without restarting selection.
+
+A resolved tool renderer may set `placement: "activity" | "standalone"`. Omission means `"activity"`, retaining normal grouping. `"standalone"` keeps the tool entry outside collapsed activity, including quiet mode, its default view, and fallback after a declined or failed render. Placement belongs to the returned renderer, not the contribution: unchanged delegation preserves downstream placement; a wrapper chooses its own placement or copies the downstream renderer's property. Older hosts ignore placement, so update PI WEB before relying on standalone visibility; `transcript-rendering@1` alone does not detect this addition.
+
+The host resolves tools before grouping, including entries in collapsed activity, and reuses that selection when rendering the same entry snapshot. Keep resolvers side-effect-free and repeatable; do not rely on a resolver running on every render or view toggle. Selection can repeat when entry snapshots, eligible contributions, or transcript scope change. A resolver failure uses normal grouping and the core fallback; a render failure retains the selected placement.
+
+**Custom messages** contribute `{ id, target: "custom-message", customType, render }`. The first eligible contribution in discovery order with an exact, case-sensitive `customType` wins, like TUI custom-message rendering. Messages have no `next` callback. Declining or failing does not try a later matching message renderer.
+
+The [standalone example](https://github.com/jmfederico/pi-web/tree/main/examples/transcript-renderer-plugin) demonstrates actual tool chaining: a wrapper resolver precedes the checks renderer in the same contribution array. Its core pattern is:
+
+```ts
+{
+  id: "checks-wrapper",
+  target: "tool",
+  resolve(toolName, next) {
+    if (toolName !== "example_checks") return next();
+    const downstream = next();
+    if (!downstream) return undefined;
+    return {
+      ...downstream, // Preserve placement when wrapping.
+      render(input) {
+        const body = downstream.render(input);
+        return body === undefined ? undefined : html`
+          <div><p>Rendered by the example plugin</p>${body}</div>
+        `;
+      },
+    };
+  },
+}
+```
+
+`scope` contains `machineId` and `sessionId`, with optional `projectId` and `workspaceId`. A tool `entry` contains `toolName`, `status` (`pending`, `running`, `success`, or `error`), and optional `toolCallId`, `args`, `content`, `details`, and `resultText`. A custom-message `entry` contains `customType`, `content`, and optional `entryId` and `details`. Treat opaque `args`, `content`, and `details` as untrusted data: validate your own schema before using them.
+
+Both tool and message `render` callbacks receive `{ scope, entry, signal, fail }` and, when available, their own paired `backend`. The backend uses the [scoped backend interface](#read-only-catalogs-and-scoped-backends-v5) on `scope.machineId`, not the currently selected machine. Each renderer in a tool wrapper chain receives its own package's backend, even when a wrapper forwards its input downstream. Browser-only plugins have no backend; older hosts may also omit it, so check availability before offering backend-dependent actions. Requests and channels are cancelled with the render's `signal`, and retained backend handles cannot start new work after cancellation.
+
+Rendering is synchronous and returns a Lit `TemplateResult` or `undefined`; returning a Promise is unsupported. Unlike resolver delegation through `next()`, returning `undefined` from `render` declines the current body and retains the existing view without restarting selection. An empty template deliberately renders an empty body. A thrown error or `fail(error)` restores the existing view. The host's default-view control also lets the user bypass the custom body.
+
+Rendering may repeat as inputs change. Keep it repeatable and do not execute tools or session operations as a side effect of rendering. Honor `signal` for asynchronous work and release resources: it aborts when inputs change, the entry unmounts, the plugin is disabled, or the user selects the default view. Report asynchronous failures through `fail`; obsolete calls are ignored.
+
+Use the existing [stylesheet integration](#integrating-plugin-components) for plugin-owned shadow roots and [theme tokens and cascade layers](theme-architecture.md) for appearance. The host's frame remains core-owned; renderer bodies do not replace it or introduce a separate styling contract.
 
 ### Content previews in chat and Files
 
@@ -144,6 +269,94 @@ The last matching automatic renderer in plugin discovery order is the default. B
 **Raw** shows source; **Copy** copies source even while a rendered view is visible. Files puts the view buttons beside **Download** and remembers your Raw/rendered preference; rendered Markdown also permits manual renderers in its code blocks. Chat choices are temporary and clear on reload.
 
 Incomplete, truncated, or oversized input is not rendered. Files also limits the size of inline previews. Failed previews fall back to source. Renderers must treat text as untrusted, sanitize output, and avoid executing source. For implementation, see the [Files consumer](https://github.com/jmfederico/pi-web/blob/main/pi-web-plugins/files/pi-web-plugin.ts) and [Mermaid contribution](https://github.com/jmfederico/pi-web/tree/main/pi-web-plugins/mermaid).
+
+Switching views keeps the block's current height until the replacement settles, so a short loading state does not move the transcript. From the preview element, dispatch bubbling, composed `content-layout-pending` while its settled size is not yet in the document, then `content-layout-settled` once that size is committed. Send pending before the next animation frame after the preview mounts; otherwise the host releases the hold on that frame. Leaving the view or calling `fail` also releases it on the next frame, without waiting for settlement. An aborted render that stays selected and has already reported pending keeps the hold until it settles, fails, or the reader leaves. `ContentRendererContributionV5.render` states the same contract.
+
+### Shared Markdown and syntax extensions
+
+Browser v5 plugins can add Markdown syntax shared by chat and host-rendered documents, including Files previews. Plugins that display Markdown can use the host's `pi-web/markdown-rendering@1` capability instead of maintaining a parser. Code fences still use the existing [content-preview pipeline](#content-previews-in-chat-and-files).
+
+Public types `MarkdownExtensionContribution`, `MarkdownExtensionToken`, `MarkdownRenderRequest`, and `MarkdownRenderingCapability` are exported from `@jmfederico/pi-web/plugin-api`; their source is [`src/shared/markdownTypes.ts`](https://github.com/jmfederico/pi-web/blob/main/src/shared/markdownTypes.ts). Use declarations matching your host version. Require `{ pluginId: "pi-web", id: "markdown-rendering", version: 1 }` when the plugin depends on this feature, so an older host reports the missing capability rather than silently ignoring its syntax.
+
+#### Add syntax
+
+Return `markdownExtensions` in `activate().contributions`, using the public `MarkdownExtensionContribution` type. Choose `level: "inline"` for syntax within text or `level: "block"` for standalone blocks.
+
+- `id` is a unique local contribution ID. The first matching extension at each level wins in plugin discovery order, then declaration order; asynchronous module loading does not change precedence.
+- `start` returns the earliest possible match as a UTF-16 offset into `source`, or `undefined` when absent. Return an offset inside the string, not `-1`.
+- `tokenize` recognizes syntax only at the beginning of its input. Return `undefined` for an incomplete or nonmatching token. `raw` must be the nonempty, exact prefix consumed from `source`; `text` holds its text and optional `data` is opaque plugin-owned data.
+- `render` returns presentation HTML as a string, not a Lit template, DOM node, or Promise. Escape untrusted text before interpolating it. Treat tokens and their data as immutable.
+
+All callbacks must be synchronous, deterministic, and free of side effects. Return only complete tokens: streaming input can end before a closing delimiter, and later updates may parse it again. The host may cache sanitized output by extension and exact `raw` text; identical `raw` must produce identical output, including any derived `text` or `data`. Do not depend on machine/workspace context, selection, mutable configuration, time, or network data. Cache reuse does not guarantee that callbacks run once, or on every render.
+
+Native inline code, fenced code, and indented code are protected from syntax extensions. Use `contentRenderers` for code-fence presentations. Doubled backslashes remain escaped; an extension may explicitly recognize other backslash-prefixed syntax, such as `\(...\)`. Version 1 adds new syntax only: it does not expose an arbitrary parser, global parser mutation, or overrides for standard Markdown node renderers. A syntax extension must not claim ordinary Markdown just to replace its rendering.
+
+A thrown error or invalid callback result is logged with the extension ID and callback phase. The host skips that extension for the rest of the current parse, allowing later extensions or ordinary Markdown to handle the source. Synchronous callbacks cannot be interrupted; keep matching and rendering bounded.
+
+Extensions follow [plugin machine eligibility](#remote-machines). When the enabled extensions change, the host refreshes affected rendered content and parser caches. Pass the content's actual `machineId` when using the host renderer.
+
+Browser-only syntax plugins need a browser reload after installation or rebuilding, not a session-daemon restart. Follow the [plugin installation guidance](#install-and-manage) for local development and package installation.
+
+#### Render Markdown in a plugin
+
+Declare the capability in `requires`, resolve it in `start`, and return its template from your view:
+
+```ts
+import type {
+  MarkdownRenderingCapability, PiWebPluginV5, PluginCapability,
+} from "@jmfederico/pi-web/plugin-api";
+
+const markdownCapability: PluginCapability<MarkdownRenderingCapability> = {
+  pluginId: "pi-web", id: "markdown-rendering", version: 1,
+  parse(value) {
+    if (typeof value !== "object" || value === null
+        || !("render" in value) || typeof value.render !== "function") {
+      throw new Error("Markdown rendering v1 is unavailable");
+    }
+    return value as MarkdownRenderingCapability;
+  },
+};
+
+export default {
+  apiVersion: 5,
+  name: "Markdown notes",
+  requires: [markdownCapability],
+  activate() {
+    let markdown: MarkdownRenderingCapability;
+    return {
+      start({ capabilities }) {
+        markdown = capabilities.resolve(markdownCapability);
+      },
+      contributions: {
+        workspacePanels: [{
+          id: "notes", title: "Notes",
+          render(context) {
+            return markdown.render({
+              machineId: context.machine.id,
+              text: "# Notes\n\nContent from your plugin goes here.",
+              allowManualPreview: true,
+            });
+          },
+        }],
+      },
+    };
+  },
+} satisfies PiWebPluginV5;
+```
+
+`render({ machineId, text, truncated?, allowManualPreview?, labels? })` synchronously returns a Lit `TemplateResult`. Parsing is deferred until the mounted content is visible; calling `render` alone does not parse. The host applies eligible syntax extensions and code-fence previews, with readable source as fallback on failure. Set `truncated` when the source was cut short, and `allowManualPreview` to offer manual fence renderers. Optional `labels` supplies both `imageOmitted(alt): string` and `table: string` for localized annotations; values are rendered as text.
+
+This capability uses the host's **document policy**: raw source HTML is escaped, images are omitted, and links allow safe external destinations (`http:`, `https:`, and `mailto:`), not workspace-relative navigation. Chat uses the same syntax engine with its own link and image policy, including [workspace file links](#opening-workspace-files-from-chat). Sharing syntax does not make those presentation policies interchangeable.
+
+The existing `pi-web/content-rendering@1.renderMarkdown` API with a caller-supplied `toSafeHtml` remains compatible. It still owns code-preview integration for that caller, but a caller-owned parser does not automatically gain Markdown syntax extensions. Use `markdown-rendering@1.render` for the shared host parser and document policy.
+
+#### Presentation HTML and styles
+
+The host sanitizes extension HTML separately from raw Markdown source. It accepts presentation HTML such as `span`, `div`, and `mark`, plus selected MathML elements and inert SVG geometry. Inline styles accept selected numeric dimensions and literal colours. Scripts, event handlers, custom elements, resource-loading elements, links, SVG references, and animation are removed.
+
+The [presentation sanitizer](https://github.com/jmfederico/pi-web/blob/main/src/client/src/formatting/markdownExtensionHtml.ts) defines the exact element, attribute, class, and style rules; inspect the version matching your host when integrating a renderer. Unsupported markup is removed, so verify the resulting formulas or other output in the browser rather than assuming full library compatibility.
+
+Ship CSS, fonts, and other plugin assets through the existing [stylesheet contribution mechanism](#css-files-and-shadow-roots). Host rendering roots already participate; register any plugin-owned containing shadow root through [stylesheet integration](#integrating-plugin-components). Do not inject stylesheet or resource elements through extension HTML. Sanitization constrains returned markup, not the plugin's JavaScript: install only trusted plugins.
 
 ### Contribute file previewers
 
@@ -273,6 +486,23 @@ The host PI sessions capability's `run()` accepts optional `model` (an exact `pr
 
 A messaging connection targets a session already hosted on that machine; it does not open saved sessions automatically. Sending a message is not proof that a companion is installed or that its work succeeded. Integrations must report their own progress and results. Connections have no startup-message replay, and closing a connection does not stop agent work.
 
+### Private session state
+
+Server plugins can keep namespaced JSON state with a conversation through `PI_WEB_HOST_SESSION_STATE_CAPABILITY` (`pi-web.host/session-state`, version 1), exported by `@jmfederico/pi-web/server-plugin-api`. Declare it in `requires` and resolve it in `start({ capabilities })`. Normal capability authority checks and revocation apply; namespaces organize data, not permissions. These private custom entries are separate from browser-public session metadata.
+
+- `read({ projectId, workspaceId, sessionId }, namespace, { signal? })` returns `{ value?: JsonValue, revision: string }`. An absent namespace has no value and revision `""`. Reading hosts a saved session on the owning daemon, making `events.connect` available afterward.
+- `write(selection, namespace, { value, inherit, revision }, { signal? })` returns the new snapshot. Pass the revision from `read`; stale writes fail with code `SESSION_STATE_CONFLICT`. Archived sessions reject writes. State is bounded to **64 KiB UTF-8** and **64 levels** of JSON nesting.
+
+Set `inherit: true` to copy the latest state into forks and agent-spawned sessions before their first prompt. `inherit: false` excludes active state from that copy; it does **not** erase history or make inherited transcript content secret. Physical transcript history follows Pi's native fork semantics. Extensions reading entries directly should use the exported `readSessionState(entries, namespace)` helper with entries in native append order; it honors the fork reset marker rather than reviving historical state.
+
+Saved-session writes are durable through Pi's persistence APIs. A blank, unprompted session follows Pi's native persistence lifecycle; a successful state write does not independently guarantee a session file exists. Do not handcraft session JSONL to bypass that lifecycle.
+
+### Explicit project trust
+
+`PI_WEB_HOST_PROJECT_TRUST_CAPABILITY` (`pi-web.host/project-trust`, version 1), from the same server API export, provides `get({ projectId, workspaceId }): Promise<boolean>`. It reports explicit saved/default Pi trust, not the automatic trust Pi grants an empty workspace. Use it when loading plugin-owned project resources that Pi does not recognize itself. Declare and resolve it like other capabilities; normal authority checks and revocation apply.
+
+Both capabilities are generic, not MCP-specific. Older hosts may lack them. Reload the target session daemon to activate newly installed capability code; restarting interrupts active sessions and terminals.
+
 ### Companion tools calling a v5 backend
 
 Companion Pi extensions can call the same v5 `peer` handlers as a plugin's browser entry. Import `createCompanionBackend` from `@jmfederico/pi-web/server-plugin-api`; no additional server handler, HTTP listener, or browser panel is needed.
@@ -307,7 +537,7 @@ Outside a supporting PI WEB host, discovery throws rather than falling back to H
 
 ### Storage and background work
 
-Server plugins receive a persistent `dataDirectory`, separate from installed package code. The directory is shared across that plugin's projects on the machine. Plugins own their data format, migrations, and cleanup; there is no host storage API to learn.
+Server plugins receive a persistent `dataDirectory`, separate from installed package code. The directory is shared across that plugin's projects on the machine. Plugins own that directory's data format, migrations, and cleanup. Use [private session state](#private-session-state) instead for values that should follow a conversation.
 
 Requests and channels are bounded and can fail, time out, or disconnect. A successful send does not guarantee delivery, and the host does not automatically retry uncertain work. Long-running jobs should maintain their own state and let the UI reconnect without accidentally starting the job twice.
 
@@ -327,18 +557,32 @@ pi-web workspaces notify --project ID --plugin git
 
 ## Find community plugins
 
-[Find community plugins on the website](https://pi-web.dev/community-plugins). Browse public npm packages tagged with `pi-web.dev-plugin` or `pi-web-plugin`, then install packages you trust using the steps below. Listings are community-contributed, not reviewed or endorsed. Plugin authors can follow the website's publishing instructions to make their packages discoverable.
+[Find community plugins on the website](https://pi-web.dev/community-plugins). Browse public npm packages tagged with `pi-web.dev-plugin`, then install packages you trust using the steps below. Listings are community-contributed, not reviewed or endorsed. Plugin authors can follow the website's publishing instructions to make their packages discoverable.
 
 ## Install and manage
 
 Use **Settings → Pi packages** to install, update, or remove a package. Enter its npm, git/URL, or local package source. Use **Settings → PI WEB plugins** to enable or disable its web integration and see whether it is active or needs a restart.
 
-Relays and Workflows are managed bundled packages, not independently versioned installs. At session-daemon startup, PI WEB updates their configured sources in the active agent profile to the running installation while preserving resource filters. Removing them through **Settings → Pi packages** is remembered; absent packages stay removed.
+Relays, Workflows, Session naming, MCP manager, and Private input ship with PI WEB and are automatically provisioned once per agent profile. At session-daemon startup, configured copies follow the running PI WEB installation while preserving resource filters. Once provisioning is recorded, removing a package through **Settings → Pi packages**, `pi remove`, or manual removal from Pi's package settings keeps it absent across daemon restarts. Reinstall explicitly from **Available packages** if you change your mind; reinstalling does not reset the provisioning record.
+
+### One-time package provisioning
+
+PI WEB keeps a persistent ledger at `$PI_WEB_DATA_DIR/pi-package-provisioning.json`, with `profileDir`, `packageId`, and `provisionedAt` for each record. The timestamp means automatic provisioning was considered complete, not necessarily that the package was installed on that date. At session-daemon startup, for each automatically provisioned package without a record:
+
+- An existing dismissal is migrated, using its original `dismissedAt` timestamp as `provisionedAt`.
+- Otherwise, an already configured package is recorded with the current timestamp.
+- Otherwise, PI WEB installs the package and records successful provisioning. Failed installs remain unrecorded and retry on a later startup.
+
+After a record exists, PI WEB never automatically recreates an absent package for that profile. Configured copies still receive the source updates described above. The existing `$PI_WEB_DATA_DIR/pi-package-dismissals.json` file remains honored.
+
+**Upgrade caveat:** a package removed only with `pi remove` or manual settings edits before provisioning was recorded can be installed one last time during rollout. Remove it again after that successful install; the new record then prevents future automatic reinstalls. Existing Settings dismissals migrate without reinstalling.
+
+### Activate package changes
 
 | Change | What to do next |
 | --- | --- |
-| Install or edit a browser-only plugin or declarative theme-only package | Reload the browser page |
-| Install, update, configure, enable, or disable a server-backed plugin | Restart the target session daemon, then reload the browser |
+| Install a browser-only plugin or theme-only package, or rebuild assets that PI WEB can identify as browser-only | Reload the browser page. For a server-backed plugin with `browserRoot: "."`, only its declared browser module is recognized as browser-only. |
+| Install a server-backed plugin, or change its backend, settings, or enablement | Restart the target session daemon to apply the server change, then reload the browser |
 | Change ordinary Pi resources such as extensions, skills, or prompts | Run `/reload` in each idle session |
 | Change an extension that registers model providers | Follow the separate [provider restart guidance](https://pi-web.dev/config#pi-extension-provider-baseline) |
 
@@ -348,7 +592,7 @@ Relays and Workflows are managed bundled packages, not independently versioned i
 systemctl --user restart pi-web-sessiond
 ```
 
-A browser reload, web/API restart, or Pi's `/reload` does not activate server-plugin changes. Until the daemon restarts, Settings can show different desired and active states. By default, a paired browser entry is withheld when it no longer matches the active server entry, rather than running incompatible code. The supported development launcher has an explicit [local-development exception](#local-development).
+A browser reload, web/API restart, or Pi's `/reload` does not activate server-plugin changes. Until the daemon restarts, Settings can show different desired and active states. If a distributed package's backend changed, PI WEB serves its last matching UI when it is still cached; otherwise it withholds the UI until the restart. [Local directory installs](#local-development) can use newly built UI with the running backend.
 
 Most plugins are enabled by default. Packages can opt out, and Settings can override the default. Plugin settings live in the normal [PI WEB configuration](https://pi-web.dev/config), not inside the package's installed files. Enablement stays global; server plugins supporting project settings, including Git, can use `plugins.<id>.settings` overrides in the registered project's `.pi-web/config.json`. See [Project plugin settings](https://pi-web.dev/config#project-plugin-settings) for override and restart rules.
 
@@ -362,15 +606,11 @@ Generic plugin settings are visible through the authenticated configuration API;
 
 ### Local development
 
-The supported `npm run dev:web` launcher defaults `PI_WEB_DEV_PLUGIN_PAIRING` to `1` in its child processes. This relaxes browser/server plugin pairing so refreshed plugin UI can use the still-running old backend after a rebuild. It does not reload server plugins or apply backend changes, and requires no plugin changes. Production and other startup paths remain strict by default. The flag accepts `1`/`true` and `0`/`false` (case-insensitive); invalid values fail web/API startup.
+Rebuild and reload the tab to try browser changes. Use a dedicated `browserRoot` for browser output, including chunks and stylesheets, and keep backend code outside it. With a package-wide browser root (`.`), PI WEB can recognize the declared browser module as browser-only, but treats other package files as potential backend inputs.
 
-To exercise strict pairing during development:
+For packages installed from a local directory, including linked checkouts and local-path Pi packages, a browser reload picks up the new UI even if the backend build on disk changed. The previous backend keeps running. If the UI needs a new request or response format, it may fail until you restart the target session daemon. **Settings → PI WEB plugins** shows when a backend update needs a restart. Restart from outside the daemon’s hosted sessions: this interrupts active sessions and terminals.
 
-```sh
-PI_WEB_DEV_PLUGIN_PAIRING=0 npm run dev:web
-```
-
-Package/settings mismatches remain visible through the existing restart-required diagnostics in **Settings → PI WEB plugins**, even when the refreshed UI is allowed to load. Development pairing does not prove that changed request/response formats are compatible; mismatches can cause runtime errors. If the new UI needs backend changes, restart the target session daemon, then reload the browser. **Restarting the backend interrupts active sessions and terminals**; finish important work first and restart from outside its hosted sessions. A browser refresh or web/API autoreload leaves the old backend running.
+The `npm run dev:web` launcher also allows mixed builds for distributed packages by default. Set `PI_WEB_DEV_PLUGIN_PAIRING=0` when launching it to test the normal distributed-package behavior. This does not disable automatic pairing for local directories.
 
 An agent can develop a package anywhere and symlink it into the local plugin directory:
 
@@ -395,12 +635,13 @@ Keep gateways and targets compatible. During this plugin API transition, upgrade
 - **Files** supplies file browsing, uploads, and the common previewer chooser. Its image, SVG, PDF, HTML, and Markdown views are ordinary previewer contributions; text-renderer contributions use the same file-preview pipeline. Disabling its panel does not remove other plugins' file helpers.
 - **Audio** adds an automatic Files preview for common audio extensions. Its paired backend streams workspace audio and supports single byte ranges for seeking; decoding depends on the browser's codecs. Download remains available when playback fails. This plugin exercises both file-preview contributions and generic backend resources; other previewers can use ordinary file downloads instead. Server-backed plugin changes require a session-daemon restart.
 - **Git** discovers Git workspaces and provides status/diff, including [automatic discovery of new worktrees](#automatic-git-worktree-discovery) on supported Git builds. Disabling it leaves the project-folder workspace available unless another provider takes over.
-- **Mermaid** uses the default manual mode: choose **Render** to preview `mermaid` fences and `.mmd`/`.mermaid` text files. Its bundled engine runs locally in an opaque-origin sandbox with network access blocked; no diagram service receives your source. Interactive links and external resources are intentionally unavailable. Disable Mermaid in plugin Settings to keep plain code rendering. Only a browser reload is needed after changing this browser-only plugin.
+- **Mermaid** uses the default manual mode: choose **Render** to preview `mermaid` fences and `.mmd`/`.mermaid` text files. Its bundled engine runs locally in an opaque-origin sandbox with network access blocked; no diagram service receives your source. One shared engine renders diagrams one at a time and is unloaded after a minute without use; rendered diagrams are shown as static images. Interactive links and external resources are intentionally unavailable. Disable Mermaid in plugin Settings to keep plain code rendering. Only a browser reload is needed after changing this browser-only plugin.
 - **Code highlighting** colours completed chat code fences in common languages automatically, including JavaScript/TypeScript, Python, shell, HTML/CSS, JSON, Go, Rust, SQL, and diff. Choose **Raw** to view plain source or **Preview** to restore colours; Copy always copies the source. Unsupported, unlabelled, incomplete, and oversized blocks stay plain. Highlighting runs locally without executing code. Disable Code highlighting in plugin Settings to keep plain code rendering; reload the browser after changing this browser-only plugin.
 - **Info** displays machine and PI WEB status without requiring a workspace, adds workspace details when selected, and provides copyable diagnostics.
-- **Updates** shows update/restart guidance when relevant and offers a manual update check. Run uses the selected machine's maintenance terminal in `$PI_WEB_DATA_DIR/maintenance` (default `~/.pi-web/maintenance`), whether or not a workspace is selected. It requires an available Terminal provider on that machine; guidance and Copy remain available without one.
+- **Updates** shows update/restart guidance when relevant and offers a manual update check. Run uses the selected machine's maintenance terminal in `$PI_WEB_DATA_DIR/maintenance` (default `~/.pi-web/maintenance`), whether or not a workspace is selected. Restart buttons use the core machine-lifecycle capability and launch directly, without another dialog; the panel shows their machine, services, and interruption warnings. While preparing the command and opening its terminal, restart buttons on that machine are disabled. Pending feedback ends at terminal acceptance, without tracking the restart itself. Update commands retain the update CLI's confirmation. Execution requires an available Terminal provider on that machine; guidance and Copy remain available without one. See [restarting from PI WEB](config.md#restarting-from-pi-web).
 - **Workspace Tasks** turns project commands into runnable buttons.
 - **Scheduled agent tasks (beta)** is an optional, disabled-by-default package for agent-managed schedules and a read-only **Scheduled tasks** dashboard. See [installation, timezone settings, and execution behavior](scheduled-tasks.md).
+- **Private input** is enabled by default. It lets an agent request a secret through an inline form so you can save it to a new file without including its value in the conversation. See [settings, use, recovery, and privacy boundaries](private-input.md).
 - **Spanish / Español** and **Swedish / Svenska** are optional interface language packs, included but disabled by default. See [Language packs](#language-packs) to enable them.
 
 ### Language packs
@@ -439,9 +680,12 @@ Open the **Tasks** tab to run a command in a workspace terminal. These command b
 
 ### Workflows
 
-Workflows is a shipped Pi package for PI WEB's opinionated prompts and shortcuts. **Create Worktree** opens a dialog for the base branch and purpose or description. The base defaults to the main workspace's current branch, or `HEAD` when detached; local and remote branches are suggested. Submitting starts a fresh conversation in the selected project's main workspace and submits `/worktree` with the details. The action is a shortcut for the same prompt template used by the command, not a separate agent workflow. You can invoke it from another worktree or without a selected conversation; your current conversation and draft remain untouched.
+Select **+** next to **Workspaces** to open **New worktree** in **Create manually** mode. Both modes are also available in the action palette and share a **Starting point** field. It defaults to `HEAD` (the main workspace's current commit).
 
-The action requires the Workflows server plugin and API v5. It uses public project/workspace discovery and session capabilities, including on remote machines. If dispatch cannot be confirmed, inspect Sessions before trying again; the dialog does not resend automatically. The agent creates the worktree, so opening its conversation is not confirmation that creation has finished.
+- **Create manually:** Enter a worktree name. PI WEB suggests a new branch and shows the path under the project's default worktree folder. You can edit the branch or use **Change location** to browse folders or enter a full path on the project's machine. PI WEB creates the worktree and refreshes the list without starting an agent. Choose **Go to worktree** to open it or **Close** to stay where you are. The project must be registered at a Git checkout root. An existing branch name is rejected, not reused.
+- **Ask an agent:** Describe the task. The agent uses your description to name the worktree and its new branch. PI WEB sends `/worktree` in a new conversation in the main workspace. Choose **Go to conversation** to open it or **Close** to stay with your current conversation and draft. If you've set a worktree parent folder, the panel shows it and passes it to the agent. Otherwise the agent follows the project's conventions. If dispatch cannot be confirmed, check Sessions in the main workspace before trying again. A started conversation does not mean the worktree is ready.
+
+Manage the parent folder in **Project settings…** or in the machine's [Default worktree folder](config.md#default-worktree-folder) setting. Changing the location in **New worktree** does not change either setting. Both modes use the Workflows server plugin on the selected machine.
 
 You can also use `/worktree` directly in a conversation with the free-form hint **Purpose and/or base branch**:
 
@@ -452,7 +696,7 @@ You can also use `/worktree` directly in a conversation with the free-form hint 
 
 The prompt asks the agent to create a worktree named for your purpose, using the requested base or the current worktree's HEAD. If you give no purpose or description, the agent asks for one.
 
-PI WEB installs Workflows automatically for the active agent profile at session-daemon startup. Its web plugin is enabled by default. After installing or updating its server-backed web plugin, restart the target session daemon when safe and reload the browser. Disable **Workflows** in **Settings → PI WEB plugins** and restart the target daemon when safe to hide the shortcut while keeping `/worktree`. To remove its prompts as well, remove the package in **Settings → Pi packages** and run `/reload` in each idle conversation. Removal is remembered across daemon restarts; reinstall from **Available packages** if you change your mind, then reload idle conversations and the browser.
+Workflows follows the [one-time package provisioning](#one-time-package-provisioning) rules for the active agent profile. Its web plugin is enabled by default. After installing or updating its server-backed web plugin, restart the target session daemon when safe and reload the browser. Disable **Workflows** in **Settings → PI WEB plugins** and restart the target daemon when safe to hide the shortcut while keeping `/worktree`. To remove its prompts as well, remove the package in **Settings → Pi packages** and run `/reload` in each idle conversation. Removal is remembered across daemon restarts; reinstall from **Available packages** if you change your mind, then reload idle conversations and the browser.
 
 ### Relays
 
@@ -460,7 +704,7 @@ The shipped Relay package adds `/relay` for the current checkout and `/relay-wor
 
 The read-only **Relays** tab lists saved packets under `.pi-web/relays/` and shows their goal, current baton, history, and any recorded decisions. It does not start or edit a relay. A session-list indicator opens the associated packet on that conversation's machine and workspace, including custom packet locations inside the workspace. Older sessions without public Relay metadata have no indicator.
 
-PI WEB installs Relay automatically for the active agent profile if it is not configured. Removing it through **Settings → Pi packages** is remembered; it will not be silently reinstalled. Reinstall from **Available packages** if you change your mind. Disabling just the Relays plugin hides its tab and row indicators but leaves its agent resources available.
+Relay follows the [one-time package provisioning](#one-time-package-provisioning) rules for the active agent profile. Once recorded, removal through **Settings → Pi packages**, `pi remove`, or manual package-settings edits persists across daemon restarts. Reinstall from **Available packages** if you change your mind. Disabling just the Relays plugin hides its tab and row indicators but leaves its agent resources available.
 
 ## Pi extension dialogs
 
@@ -780,6 +1024,24 @@ Theme and pair declarations require `id` and `name`, and accept optional `descri
 
 Keep paths inside the browser-public root, without leading slashes, backslashes, empty segments, `.` or `..` segments. Everything in `browserRoot` is public; ship only intended assets. The gateway supplies qualified theme IDs such as `ocean-themes:ocean-dark` and default/enforced policy. Initial delivery contains only the default selection, or Classic while a legacy runtime default awaits browser activation. `GET api/theme?themeId=…&auto=…` supplies another selection on demand, and General settings use `GET api/themes` for the complete enabled picker inventory. Metadata responses support private HTTP caching with ETag revalidation. It supplies revision-path stylesheet URLs so relative CSS fonts and images use the same immutable asset revision. Keep those assets under the same root, and bundle CSS imports before shipping. Theme-only changes need a browser reload, not a session-daemon restart.
 
+#### Loading-screen colours
+
+Add an optional `loadingScreen` object to each declarative theme:
+
+```json
+"loadingScreen": {
+  "background": "#071923",
+  "foreground": "#e4f5ff",
+  "logo": "#60d7ee"
+}
+```
+
+All three values are required when the object is present. Use opaque `#RGB` or `#RRGGBB` colours; other CSS values are rejected. Choose readable foreground/background contrast for startup errors and a clearly visible logo colour. The activity line uses the logo colour too.
+
+These colours appear in the initial HTML before JavaScript runs, without another browser request. The loader follows the gateway's delivered default (Classic when a legacy runtime default is unavailable), not a browser-local theme choice. Auto follows the device scheme using each pair member's contribution. A theme without a contribution keeps system background/text colours and the default teal mark, or purple on development deployments. Stable deployments use the contributed logo colour. Development deployments keep the logo and activity line purple regardless of the theme; contributed background and foreground colours still apply. Forced-colour modes retain system colours.
+
+PI WEB owns the logo, layout, and sweeping activity-line animation; reduced-motion preferences keep the line static. Loading-screen contributions support colours only, not CSS rules, assets, or scripts.
+
 #### Migrating runtime themes
 
 Browser `activate().contributions.themes` and `themePairs` are deprecated but remain supported, with a browser-console deprecation warning. V5 runtime themes still use CSS stylesheet URLs; v4 themes retain their required `tokens: ThemeTokens` contract and cannot declare stylesheet contributions. Existing token palettes continue to work through semantic-property fallbacks, and switching away clears their overrides. Runtime themes require browser activation and cannot benefit from early static discovery.
@@ -860,6 +1122,10 @@ Paired plugins also receive `backend` in these browser contexts. `backend.forSco
 
 Server v5 peer callbacks receive `scope` instead of always requiring `project` and `workspace`. Machine scope carries no project; project scope contains host-resolved `project`; workspace scope contains host-resolved `project` and `workspace`. Browser/server package revisions, cancellation, and host authority checks still apply. Server v3 retains its workspace-only callback shape and cannot accept machine/project-scoped calls.
 
+Workspace-scoped requests, resources, and channel opens read the daemon's last discovered workspace record. These lookups never start or wait for provider discovery. Startup and explicit workspace-list refreshes establish the record; workspace-change notifications request a background refresh. The previous record remains usable while refresh runs, then the replacement is published atomically. If no matching project record has been established, the lookup reports that discovery is not ready; refresh the project's workspace list. Unknown workspace IDs are rejected without triggering discovery.
+
+Changes made outside PI WEB can remain unseen until the next discovery refresh; see [automatic Git worktree discovery](#automatic-git-worktree-discovery). Scope lookup establishes trusted identity, not a guarantee that a directory still exists. Plugin operations must validate the current facts they need; core workspace deletion retains fresh provider and safety checks and requests discovery again when its command settles.
+
 Backend plugins declare `PI_WEB_HOST_CATALOG_CAPABILITY` in `requires`, then resolve it in `start({ capabilities })`. This provides the same read-only discovery locally to that daemon. Workspace providers must not depend on the catalog: it becomes available only after provider topology settles. The catalog remains read-only; use the separate [session lifecycle service](#session-lifecycle) for session mutations.
 
 Machine-specific contributions are visible only on their owning machine; portable browser contributions follow selection. Switching machines does not stop backend work. Plugins must discard obsolete asynchronous UI results and clean up component-owned connections when their context changes.
@@ -877,7 +1143,7 @@ A few design boundaries matter before implementation:
 
 Plugins can manage a saved session by its full `{ projectId, workspaceId, sessionId }` identity, without selecting it in the browser or opening its runtime. The host resolves the workspace; plugins do not supply session file paths.
 
-Browser v5 invocation contexts expose optional `context.sessions`, bound to that context's machine. Check for its presence on older hosts. Server plugins declare `PI_WEB_HOST_SESSION_LIFECYCLE_CAPABILITY` from `@jmfederico/pi-web/server-plugin-api` in `requires`, then resolve it in `start({ capabilities })`. The capability is local to that daemon and becomes available after workspace providers have settled; workspace providers must not depend on it.
+Browser v5 invocation contexts expose optional `context.sessions`, bound to that context's machine. Check for its presence on older hosts. Server plugins declare `PI_WEB_HOST_SESSION_LIFECYCLE_CAPABILITY` from `@jmfederico/pi-web/server-plugin-api` in `requires`, then resolve it in `start({ capabilities })`. Plugins that need runtime control instead declare and resolve `PI_WEB_HOST_SESSION_LIFECYCLE_V2_CAPABILITY`: v2 includes all v1 methods plus `abort` and `close`. Both exact versions remain available. The capability is local to that daemon and becomes available after workspace providers have settled; workspace providers must not depend on it.
 
 | Method | Effect |
 | --- | --- |
@@ -887,6 +1153,8 @@ Browser v5 invocation contexts expose optional `context.sessions`, bound to that
 | `archive(target)` | Archive that session, without implicitly archiving descendants. |
 | `restore(target)` | Restore an archived session without starting its runtime. |
 | `delete(target)` | Permanently delete an already-archived session. |
+| `abort(target)` | Interrupt current work and clear queued prompts, leaving the runtime open. Server capability v2; optional on the browser helper. |
+| `close(target)` | Stop work and unload the runtime, preserving any saved conversation. Server capability v2; optional on the browser helper. |
 
 ```ts
 // In a browser plugin's event handler, using IDs returned by context.catalog:
@@ -900,6 +1168,34 @@ const state = await sessions.get(target);
 **Pins protect cleanup, not explicit plugin commands.** A plugin can explicitly archive a pinned session or delete it once archived; it does not need to unpin first. Native busy-session and archived-only deletion safeguards still apply. Plugins are trusted code and must decide when to request confirmation for destructive actions. Cleanup previews remain estimates: cleanup rechecks eligibility and pins when it runs, rather than freezing a session list.
 
 Calls accept an optional `{ signal }`. Cancellation or plugin disposal prevents new work; it does not undo a mutation already admitted by the host. Call mutations from event handlers or background work, not render or availability callbacks. Errors are reported to the caller; do not automatically retry a destructive operation after an ambiguous transport failure without checking the current state.
+
+### Interrupting current work
+
+Use the existing `catalog.sessions.list({ projectId, workspaceId })` to discover sessions and their `runtime` status (`not-hosted`, `idle`, or `busy`). Pass a selected session's full identity to `abort`; no separate listing or browser selection is needed.
+
+```ts
+// In a browser plugin's event handler:
+const sessions = context.sessions;
+if (sessions?.abort === undefined) throw new Error("This host does not support session interruption");
+await sessions.abort({ projectId, workspaceId, sessionId });
+```
+
+The browser helper keeps its v1 shape and exposes `abort` and `close` as optional methods for compatibility. Check each method before use. Method presence detects browser support, not the target daemon's version: an older remote daemon can reject the request. Report that error rather than falling back to another lifecycle operation.
+
+Aborting preserves the conversation and uses the same interruption behavior as the native Stop action. It targets current work only: it does not open a saved session, cancel pending startup, stop descendants, or persistently pause the session. Valid sessions without a hosted runtime are a no-op; missing or mismatched identities reject. Later messages and child lifecycle notices can start another run, including reopening a parent. A loop over sessions is therefore not a guaranteed bulk pause. Interrupted tools may have partial effects; abort does not roll those effects back.
+
+### Closing a runtime
+
+Use `close(target)` to discard a newly created, unused session that exists only in memory. It stops current work, clears queued prompts, and disposes the runtime; a hosted-only session then disappears from the catalog. If a transcript was already persisted, the saved conversation remains discoverable and can be reopened. Closing is therefore not a substitute for archiving or permanently deleting saved sessions.
+
+```ts
+// Discard a session created for a workflow that was cancelled before use:
+const sessions = context.sessions;
+if (sessions?.close === undefined) throw new Error("This host does not support closing session runtimes");
+await sessions.close({ projectId, workspaceId, sessionId });
+```
+
+Closing one session does not close its descendants or prevent later reopening. A child runtime's teardown suppresses its own new completion notice, but already-pending notices and other messages can still reopen a parent. Calls validate current catalog membership: after discarding a hosted-only session, another call with its now-missing identity rejects. Closing a saved session without a runtime does not open it.
 
 ### Pin-storage upgrade
 

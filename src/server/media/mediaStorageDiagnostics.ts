@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Dirent, Stats } from "node:fs";
 import { constants } from "node:fs";
 import { lstat, open, readdir, realpath, rm } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { MediaStorageCount, MediaStorageDiagnostics, MediaStorageError, MediaStorageGcResult } from "../../shared/apiTypes.js";
 import type { Project, WorkspaceListing } from "../types.js";
 import type { SessionDirResolver } from "../sessions/piSessionManagerGateway.js";
@@ -13,6 +13,8 @@ import { mediaKindForMimeType } from "./mediaMimeTypes.js";
 const SHA256_PATTERN = /^[a-f0-9]{64}$/u;
 const PREFIX_PATTERN = /^[a-f0-9]{2}$/u;
 const REFERENCE_PATTERN = /(?<![a-zA-Z0-9])(?:pi-web-media:)?sha256:([a-f0-9]{64})(?![a-zA-Z0-9])/gu;
+// Durable backup suffix written by rewriteSessionMessageText; temporary edits are not recovery sources.
+const EDIT_BACKUP_PATTERN = /^(.*\.jsonl)\.pi-web-edit-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.bak$/su;
 const MARKER_SUFFIX = ".orphan.json";
 const MIME_SUFFIX = ".mime";
 const DEFAULT_MAX_ERROR_DETAILS = 100;
@@ -64,7 +66,13 @@ export interface MediaStorageDiagnosticsOptions {
 }
 
 interface ArchiveDiscoveryRecord {
-  archivePath?: string;
+  archivePath: string | undefined;
+  originalPath: string | undefined;
+}
+
+interface SessionSources {
+  paths: Set<string>;
+  archiveBackupNamesByDir: Map<string, Set<string>>;
 }
 
 interface InventorySet {
@@ -340,8 +348,9 @@ export class MediaStorageDiagnosticsService {
     };
   }
 
-  private async discoverSessionSources(errors: ErrorCollector): Promise<Set<string>> {
+  private async discoverSessionSources(errors: ErrorCollector): Promise<SessionSources> {
     const paths = new Set<string>([this.resolver.defaultSessionsRoot(), join(this.dataDir, "archived-sessions"), this.archiveDir]);
+    const archiveBackupNamesByDir = new Map<string, Set<string>>();
     const envDir = this.resolver.globalEnvSessionDir();
     if (envDir !== undefined) paths.add(envDir);
 
@@ -377,6 +386,14 @@ export class MediaStorageDiagnosticsService {
       } else {
         const records = parseArchiveIndex(await this.fileSystem.readFile(this.archiveIndexPath), dirname(this.archiveIndexPath));
         for (const record of records) {
+          // Archiving moves the transcript, not the edit backups left at its original path.
+          for (const sessionPath of [record.originalPath, record.archivePath]) {
+            if (sessionPath?.endsWith(".jsonl") !== true) continue;
+            const directory = dirname(sessionPath);
+            const names = archiveBackupNamesByDir.get(directory) ?? new Set<string>();
+            names.add(basename(sessionPath));
+            archiveBackupNamesByDir.set(directory, names);
+          }
           if (record.archivePath === undefined) continue;
           paths.add(record.archivePath);
           try {
@@ -390,10 +407,10 @@ export class MediaStorageDiagnosticsService {
       if (!isNodeError(error, "ENOENT")) errors.add({ kind: "discovery", path: this.archiveIndexPath, message: `Archive index could not be read: ${errorMessage(error)}` });
     }
 
-    return paths;
+    return { paths, archiveBackupNamesByDir };
   }
 
-  private async discoverSessionFiles(paths: Set<string>, errors: ErrorCollector): Promise<Set<string>> {
+  private async discoverSessionFiles({ paths, archiveBackupNamesByDir }: SessionSources, errors: ErrorCollector): Promise<Set<string>> {
     const files = new Set<string>();
     const canonicalPaths = new Set<string>();
     for (const path of paths) {
@@ -421,12 +438,40 @@ export class MediaStorageDiagnosticsService {
         errors.add({ kind: "session", path, message: "Session source is neither a file nor directory" });
         continue;
       }
-      await this.walkSessionDirectory(path, files, canonicalPaths, errors);
+      await this.walkSessionDirectory(path, files, canonicalPaths, archiveBackupNamesByDir, errors);
+    }
+    for (const [directory, sessionNames] of archiveBackupNamesByDir) {
+      let entry: Stats;
+      try {
+        entry = await this.fileSystem.lstat(directory);
+      } catch (error) {
+        if (!isNodeError(error, "ENOENT")) errors.add({ kind: "session", path: directory, message: `Edit backup directory could not be inspected: ${errorMessage(error)}` });
+        continue;
+      }
+      if (!entry.isDirectory() || entry.isSymbolicLink()) {
+        errors.add({ kind: "session", path: directory, message: "Edit backup directory is not a regular directory" });
+        continue;
+      }
+      let entries: Dirent[];
+      try {
+        entries = await this.fileSystem.readdir(directory);
+      } catch (error) {
+        errors.add({ kind: "session", path: directory, message: `Edit backup directory could not be read: ${errorMessage(error)}` });
+        continue;
+      }
+      for (const { name } of entries) {
+        const sessionName = editBackupSessionName(name);
+        if (sessionName !== undefined && sessionNames.has(sessionName)) {
+          await this.addCanonicalFile(join(directory, name), files, canonicalPaths, errors);
+        }
+      }
     }
     return files;
   }
 
-  private async walkSessionDirectory(root: string, files: Set<string>, canonicalPaths: Set<string>, errors: ErrorCollector): Promise<void> {
+  private async walkSessionDirectory(root: string, files: Set<string>, canonicalPaths: Set<string>, archiveBackupNamesByDir: Map<string, Set<string>>, errors: ErrorCollector): Promise<void> {
+    // This recursive walk already includes all edit backups in the directory.
+    archiveBackupNamesByDir.delete(resolve(root));
     let entries: Dirent[];
     try {
       entries = await this.fileSystem.readdir(root);
@@ -438,10 +483,10 @@ export class MediaStorageDiagnosticsService {
       const path = join(root, entry.name);
       if (entry.isSymbolicLink()) {
         errors.add({ kind: "session", path, message: "Symbolic links are not followed while scanning sessions" });
-      } else if (entry.isDirectory()) {
-        await this.walkSessionDirectory(path, files, canonicalPaths, errors);
-      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+      } else if (editBackupSessionName(entry.name) !== undefined || (entry.isFile() && entry.name.endsWith(".jsonl"))) {
         await this.addCanonicalFile(path, files, canonicalPaths, errors);
+      } else if (entry.isDirectory()) {
+        await this.walkSessionDirectory(path, files, canonicalPaths, archiveBackupNamesByDir, errors);
       }
     }
   }
@@ -643,10 +688,22 @@ function parseArchiveIndex(bytes: Buffer, baseDir: string): ArchiveDiscoveryReco
   if (!isRecord(parsed) || !Array.isArray(parsed["sessions"])) throw new Error("Invalid archive index");
   return parsed["sessions"].map((record): ArchiveDiscoveryRecord => {
     if (!isRecord(record)) throw new Error("Invalid archive record");
-    const archivePath = record["archivePath"];
-    if (archivePath !== undefined && typeof archivePath !== "string") throw new Error("Invalid archive path");
-    return archivePath === undefined ? {} : { archivePath: resolve(baseDir, archivePath) };
+    return {
+      archivePath: readArchivePath(record, "archivePath", baseDir),
+      originalPath: readArchivePath(record, "originalPath", baseDir),
+    };
   });
+}
+
+function readArchivePath(record: Record<string, unknown>, key: keyof ArchiveDiscoveryRecord, baseDir: string): string | undefined {
+  const path = record[key];
+  if (path === undefined) return undefined;
+  if (typeof path !== "string") throw new Error(`Invalid archive record ${key}`);
+  return resolve(baseDir, path);
+}
+
+function editBackupSessionName(name: string): string | undefined {
+  return EDIT_BACKUP_PATTERN.exec(name)?.[1];
 }
 
 function parseOrphanMarker(bytes: Buffer, sha256: string): number {

@@ -3,7 +3,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { MAINTENANCE_TERMINAL_CAPABILITY } from "./terminals/maintenanceTerminalCapability.js";
 import { resolveMaintenanceExecutionContext } from "./terminals/maintenanceExecutionContext.js";
-import Fastify from "fastify";
+import { createHttpServer } from "./httpServer.js";
 import fastifyWebsocket from "@fastify/websocket";
 import { registerTerminalStatusRoutes } from "./terminals/terminalStatusRoutes.js";
 import { WorkspaceActivityService } from "./activity/workspaceActivityService.js";
@@ -23,18 +23,23 @@ import { PiSessionService } from "./sessions/piSessionService.js";
 import { createPiSessionManagerGateway, SessionDirResolver } from "./sessions/piSessionManagerGateway.js";
 import { registerSessionRoutes } from "./sessions/sessionRoutes.js";
 import { SessionNotificationStore } from "./sessions/sessionNotificationStore.js";
-import { SessionArchiveStore, defaultSessionArchiveFilePath } from "./sessions/sessionArchiveStore.js";
+import { createConfiguredSessionArchiveStore } from "./sessions/sessionArchiveStore.js";
 import { FileSessionUnreadPersistence, SessionUnreadStore, defaultSessionUnreadFilePath } from "./sessions/sessionUnreadStore.js";
 import { ProjectScopedSpawnTargetResolver } from "./sessions/spawnTargetResolver.js";
 import { ProjectService } from "./projects/projectService.js";
+import { DEFAULT_WORKTREE_FOLDER_SETTING } from "./projects/projectWorktreeFolder.js";
 import { ProjectLifecycleService } from "./projects/projectLifecycleService.js";
 import { registerProjectMutationRoutes } from "./sessiond/projectMutationRoutes.js";
 import { ProjectStore, projectStorePath } from "./storage/projectStore.js";
 import { SessionPinStore, sessionPinStorePath } from "./storage/sessionPinStore.js";
 import { navigationPreferenceStorePath } from "./storage/navigationPreferenceStore.js";
 import { registerSessionPinRoutes } from "./navigationPreferenceRoutes.js";
-import { PI_WEB_HOST_SESSION_LIFECYCLE_CAPABILITY } from "../shared/pluginSessionLifecycleTypes.js";
-import { createServerPluginSessionLifecycleCapabilityFactory } from "./plugins/serverPluginSessionLifecycleCapability.js";
+import { PI_WEB_HOST_SESSION_LIFECYCLE_CAPABILITY, PI_WEB_HOST_SESSION_LIFECYCLE_V2_CAPABILITY } from "../shared/pluginSessionLifecycleTypes.js";
+import { createServerPluginSessionLifecycleCapabilityFactory, createServerPluginSessionLifecycleV2CapabilityFactory } from "./plugins/serverPluginSessionLifecycleCapability.js";
+import { createServerPluginSessionStateCapabilityFactory } from "./plugins/serverPluginSessionStateCapability.js";
+import { createServerPluginProjectTrustCapabilityFactory } from "./plugins/serverPluginProjectTrustCapability.js";
+import { PI_WEB_HOST_SESSION_STATE_CAPABILITY } from "../shared/pluginSessionStateTypes.js";
+import { PI_WEB_HOST_PROJECT_TRUST_CAPABILITY } from "../shared/pluginProjectTrustTypes.js";
 import { registerPluginSessionLifecycleRoutes } from "./sessiond/pluginSessionLifecycleRoutes.js";
 import {
   eligibleWorkspaceProviderContributions,
@@ -50,13 +55,14 @@ import {
 } from "../server-plugin-api.js";
 import { getPiWebRuntimeComponent } from "./piWebStatus.js";
 import { SESSIOND_RUNTIME_CAPABILITIES } from "../shared/capabilities.js";
-import { agentSessionDirEnvOverride, effectivePiWebConfig, maxUploadBytes, offlineModeEnabled, piWebDataDir, sessionArchiveDirectory, PI_CODING_AGENT_DIR_ENV, PI_CODING_AGENT_SESSION_DIR_ENV } from "../config.js";
+import { agentSessionDirEnvOverride, effectivePiWebConfig, maxUploadBytes, offlineModeEnabled, piWebConfigEnforcedSettings, piWebDataDir, sessionArchiveDirectory, PI_CODING_AGENT_DIR_ENV, PI_CODING_AGENT_SESSION_DIR_ENV } from "../config.js";
 import { createFilePiWebConfigService } from "./configRoutes.js";
 import { createActiveAgentProfileDescriptor } from "../sessiond/activeAgentProfile.js";
 import { loadServerPluginRecoveryConfig } from "../serverPluginRecovery.js";
 import { PiWebPluginCatalog } from "./piWebPluginCatalog.js";
 import { createAutoInstallPiPackageProfile } from "./sessiond/autoInstallPiPackageSources.js";
 import { PiPackageDismissalStore, piPackageDismissalStorePath } from "./storage/piPackageDismissalStore.js";
+import { PiPackageProvisioningStore, piPackageProvisioningStorePath } from "./storage/piPackageProvisioningStore.js";
 import { reconcileAutoInstallablePiPackages } from "./sessiond/autoInstallPiPackages.js";
 import { applyAgentHttpIdleTimeout } from "./sessiond/agentHttpDispatcher.js";
 import { scrubNonAgentVisibleEnvKeys } from "./sessiond/agentProcessEnvironment.js";
@@ -88,6 +94,7 @@ import { sessionServiceDependencies } from "./sessiond/sessionServiceDependencie
 import { PiSessionEventConnections } from "./sessions/piSessionEventConnections.js";
 import { bindCompanionBackend } from "./sessions/companionBackend.js";
 import { registerWorkspaceCatalogRoutes } from "./sessiond/workspaceCatalogRoutes.js";
+import { registerSessionLocationRoutes } from "./sessiond/sessionLocationRoutes.js";
 import { registerPluginBackendChannelRoutes } from "./sessiond/pluginBackendChannelRoutes.js";
 import { installPluginBackendChannelWebSocketPayloadLimit } from "./webSocketBridge.js";
 import { registerPluginBackendResourceRoutes } from "./sessiond/pluginBackendResourceRoutes.js";
@@ -125,7 +132,7 @@ if (agentSessionDirOverride !== undefined) {
 // session can tell it runs inside this pi-web instance. The session
 // environment facts below explain the precautions that follow from it.
 process.env[PI_WEB_SESSION_ENV] = "1";
-const app = Fastify({ logger: true, bodyLimit: maxUploadBytes(daemonEnvironment, config) });
+const app = createHttpServer("sessiond", config, { bodyLimit: maxUploadBytes(daemonEnvironment, config) });
 if (deprecatedAgentInputs.length > 0) {
   app.log.warn({ deprecatedAgentInputs }, "deprecated agent configuration inputs detected; support will be removed in a future release");
 }
@@ -165,8 +172,14 @@ async function requestShutdown(signal: NodeJS.Signals): Promise<void> {
   app.log.info({ signal }, "shutting down session daemon");
   await runtimeShutdown();
 }
-process.once("SIGINT", (signal) => { void requestShutdown(signal); });
-process.once("SIGTERM", (signal) => { void requestShutdown(signal); });
+function handleShutdownSignal(signal: "SIGINT" | "SIGTERM"): void {
+  // Stay registered until dispatch finishes so a dependency's signal-exit hook
+  // does not re-send this signal. The next identical signal can still force exit.
+  queueMicrotask(() => { process.off(signal, handleShutdownSignal); });
+  void requestShutdown(signal);
+}
+process.on("SIGINT", handleShutdownSignal);
+process.on("SIGTERM", handleShutdownSignal);
 
 // Agent-executed processes (bash tool, terminals, subsessions) are spawned from
 // this process and inherit its environment. The scrub removes only the keys
@@ -218,7 +231,8 @@ async function createSessionDaemonRuntime() {
   await reconcileAutoInstallablePiPackages({
     profileDir: activeAgentProfile.dir,
     ...createAutoInstallPiPackageProfile(activeAgentProfile.dir),
-    dismissalChecker: new PiPackageDismissalStore(piPackageDismissalStorePath(daemonEnvironment)),
+    dismissalStore: new PiPackageDismissalStore(piPackageDismissalStorePath(daemonEnvironment)),
+    provisioningStore: new PiPackageProvisioningStore(piPackageProvisioningStorePath(daemonEnvironment)),
     logger: app.log,
   }).catch((error: unknown) => {
     app.log.warn({ err: error }, "Pi package auto-install reconciliation failed unexpectedly; continuing without it");
@@ -233,7 +247,8 @@ async function createSessionDaemonRuntime() {
     catalog: serverPluginCatalog,
     ...(serverPluginRecovery.safeStart === undefined ? {} : { safeStart: serverPluginRecovery.safeStart }),
     logger: app.log,
-    execFile: createServerPluginExecFile({ env: daemonEnvironment }),
+    // Fork the command helper now, while this process is still small.
+    execFile: createServerPluginExecFile({ env: daemonEnvironment, prestartHelper: true }),
     projectSettingsResolver: (pluginId, settings, project, signal) => projectSettings.resolve(pluginId, settings, project, signal),
     workspaceNotificationsFactory: createWorkspaceNotificationCommandFactory({
       env: daemonEnvironment,
@@ -248,7 +263,7 @@ async function createSessionDaemonRuntime() {
       capability: MAINTENANCE_TERMINAL_CAPABILITY,
       value: resolveMaintenanceExecutionContext(childProcessEnvironment, daemonLaunchCwd),
     }],
-    lateHostCapabilities: [PI_WEB_HOST_WORKSPACES_CAPABILITY, PI_WEB_HOST_PI_SESSIONS_CAPABILITY, PI_WEB_HOST_PI_SESSION_EVENTS_CAPABILITY, PI_WEB_HOST_CATALOG_CAPABILITY, PI_WEB_HOST_SESSION_LIFECYCLE_CAPABILITY],
+    lateHostCapabilities: [PI_WEB_HOST_WORKSPACES_CAPABILITY, PI_WEB_HOST_PI_SESSIONS_CAPABILITY, PI_WEB_HOST_PI_SESSION_EVENTS_CAPABILITY, PI_WEB_HOST_CATALOG_CAPABILITY, PI_WEB_HOST_SESSION_LIFECYCLE_CAPABILITY, PI_WEB_HOST_SESSION_LIFECYCLE_V2_CAPABILITY, PI_WEB_HOST_SESSION_STATE_CAPABILITY, PI_WEB_HOST_PROJECT_TRUST_CAPABILITY],
   });
   let sessionsForFailedConstruction: PiSessionService | undefined;
   let projectLifecycleForFailedConstruction: ProjectLifecycleService | undefined;
@@ -298,6 +313,12 @@ async function createSessionDaemonRuntime() {
     const workspaceProviders = new WorkspaceProviderRegistry({
       contributions: eligibleWorkspaceProviderContributions(providerContributions, providerHealth),
       logger: app.log,
+      // Discovery starts only after composition. Publication invalidates status
+      // after the new record exists; status reads never request more discovery.
+      onPublished: () => {
+        statusAttribution.invalidate();
+        machineStatus.notifyChanged();
+      },
     });
     const statusAttribution = new CachedWorkspaceAttribution({
       projects,
@@ -315,6 +336,7 @@ async function createSessionDaemonRuntime() {
     // browser never has to reconcile a snapshot fetch against live frames.
     eventHub.setGlobalJoinFrame(() => ({ type: "machine.status", status: machineStatus.snapshot() }));
     const workspaceChanges = new WorkspaceChangeNotifier({
+      requestRefresh: (projectId) => { workspaceProviders.requestRefresh(projectId); },
       attribution: statusAttribution,
       status: machineStatus,
       publish: (event) => { eventHub.publishRealtime(event); },
@@ -365,13 +387,14 @@ async function createSessionDaemonRuntime() {
       modelRuntime: auth.runtime,
       sessionEvents,
       agentDir: activeAgentProfile.dir,
-      archiveStore: new SessionArchiveStore(defaultSessionArchiveFilePath(daemonEnvironment), sessionArchiveDirectory(daemonEnvironment, config)),
+      archiveStore: createConfiguredSessionArchiveStore(daemonEnvironment, config, app.log),
       sessionPins: pins,
       workspaceActivity,
       logger: app.log,
       ...(spawnTargets === undefined ? {} : { spawnTargets }),
       messageTargets,
       sessionMessagesEnabled: config.sessionMessages,
+      crossProjectSessionMessages: config.crossProjectSessionMessages,
       subsessionsEnabled: config.subsessions,
       askUserEnabled: config.askUser,
       config: configService,
@@ -402,15 +425,21 @@ async function createSessionDaemonRuntime() {
       catalogRefreshStatus: catalogRefresher,
       listSearchWorkspaceCwds: async (signal) => {
         const resolutions = await mapWithConcurrency(await projects.list(), 4, async (project) => {
-          const resolution = await workspaceProviders.resolve(project, signal);
+          // Search needs live authority, not a catalog refresh owned by the daemon.
+          const resolution = await workspaceProviders.checkCurrent(project, signal);
           if (resolution.status === "degraded") throw new Error(`Workspace discovery failed for ${project.name}`);
           return resolution;
         }, signal);
         return [...new Set(resolutions.flatMap((resolution) => resolution.workspaces.map((workspace) => workspace.path)))];
       },
+      onSessionArchived: async (cwd) => {
+        const owner = (await statusAttribution.attribute([cwd])).get(cwd);
+        if (owner !== undefined) workspaceChanges.notify(owner.projectId);
+      },
       sessionManager: createPiSessionManagerGateway(sessionManagerOptions, sessionDirResolver),
     }));
     sessionsForFailedConstruction = sessions;
+    await sessions.restoreInterventionState();
     auth.subscribe((change) => { sessions.applyAuthChange(change); });
     const appTabs = new AppTabsStore();
     // Current workspace authority and session ownership become available at
@@ -418,12 +447,14 @@ async function createSessionDaemonRuntime() {
     await serverPlugins.resumeWithHostCapabilityFactories([
       createServerPluginWorkspacesCapabilityFactory({ projects, workspaces: workspaceProviders }),
       createServerPluginCatalogCapabilityFactory({ projects, workspaces: workspaceProviders, sessions, pins }),
-      createServerPluginSessionLifecycleCapabilityFactory({
+      ...[createServerPluginSessionLifecycleCapabilityFactory, createServerPluginSessionLifecycleV2CapabilityFactory].map((createFactory) => createFactory({
         projects, workspaces: workspaceProviders, sessions, pins,
         onMutation: ({ projectId }) => { workspaceChanges.notify(projectId); },
-      }),
+      })),
       createServerPluginPiSessionsCapabilityFactory({ projects, workspaces: workspaceProviders, sessions }),
       createServerPluginPiSessionEventsCapabilityFactory({ projects, workspaces: workspaceProviders, sessions }),
+      createServerPluginSessionStateCapabilityFactory({ projects, workspaces: workspaceProviders, sessions }),
+      createServerPluginProjectTrustCapabilityFactory({ projects, workspaces: workspaceProviders, agentDir: activeAgentProfile.dir }),
     ]);
     const providerPluginIdSet = new Set(providerPluginIds);
     const remainingActivePluginIds = serverPlugins.healthRecords()
@@ -454,7 +485,10 @@ async function createSessionDaemonRuntime() {
       updateTerminal: (terminal) => { workspaceActivity.updateTerminal(terminal); },
       removeTerminal: (terminalId, cwd) => { workspaceActivity.removeTerminal(terminalId, cwd); },
     });
-    const workspaceRemovals = new WorkspaceRemovalService(workspaceProviders, terminals, { notices: serverNotices });
+    const workspaceRemovals = new WorkspaceRemovalService(workspaceProviders, terminals, {
+      notices: serverNotices,
+      onMutation: (projectId) => { workspaceChanges.notify(projectId); },
+    });
     const runtimeComponent = Object.freeze({
       // The deprecated-input report is fixed at startup: it was detected from
       // the captured pre-scrub daemon environment and the config snapshot this
@@ -510,7 +544,7 @@ async function createSessionDaemonRuntime() {
 }
 
 function registerSessionDaemonRoutes({ appTabs, eventHub, machineStatus, statusAttribution, workspaceChanges, projectLifecycle, auth, sessions, pins, serverNotices, mediaStorage, runtimeComponent, projects, workspaceProviders, pluginBackends, workspaceProviderRuntime, workspaceRemovals, serverPlugins }: SessionDaemonRuntime): void {
-  registerProjectMutationRoutes(app, projectLifecycle);
+  registerProjectMutationRoutes(app, projectLifecycle, piWebConfigEnforcedSettings(daemonEnvironment)[DEFAULT_WORKTREE_FOLDER_SETTING]);
   registerPluginCatalogRoutes(app, { projects, workspaces: workspaceProviders, sessions, pins });
   registerPluginSessionLifecycleRoutes(app, {
     projects, workspaces: workspaceProviders, sessions, pins,
@@ -524,6 +558,7 @@ function registerSessionDaemonRoutes({ appTabs, eventHub, machineStatus, statusA
   registerSessionRoutes(app, sessions, eventHub);
   registerMediaStorageRoutes(app, mediaStorage);
   registerAppTabsRoutes(app, appTabs, eventHub);
+  registerSessionLocationRoutes(app, { sessions, workspaces: statusAttribution });
   registerWorkspaceCatalogRoutes(app, {
     projects,
     workspaces: workspaceProviders,

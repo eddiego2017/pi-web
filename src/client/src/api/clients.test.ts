@@ -169,13 +169,13 @@ describe("settings config and plugin APIs", () => {
     const fetchMock = stubSequenceFetch([jsonResponse(response), jsonResponse(response)]);
     const update = { set: { quietMode: true }, unset: ["/defaultTheme"] };
     await expect(configApi.updateConfig(update)).resolves.toEqual(response);
-    await configApi.updateConfig({ unset: ["/sessionNaming"] }, "remote /a");
+    await configApi.updateConfig({ unset: ["/uploads"] }, "remote /a");
     expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
       "https://pi.example.test/api/config", "https://pi.example.test/api/machines/remote%20%2Fa/config",
     ]);
     expect(fetchCall(fetchMock, 0)[1]?.method).toBe("PATCH");
     expect(JSON.parse(requestBody(fetchCall(fetchMock, 0)[1]))).toEqual(update);
-    expect(JSON.parse(requestBody(fetchCall(fetchMock, 1)[1]))).toEqual({ unset: ["/sessionNaming"] });
+    expect(JSON.parse(requestBody(fetchCall(fetchMock, 1)[1]))).toEqual({ unset: ["/uploads"] });
   });
   it("loads naming models through the selected machine under the application base", async () => {
     vi.stubEnv("BASE_URL", "./");
@@ -681,13 +681,16 @@ describe("session API compatibility", () => {
 });
 
 describe("machine-scoped file suggestion API", () => {
-  it("uses the workspace-scoped route", async () => {
+  it("uses the workspace-scoped route and forwards cancellation to fetch", async () => {
     const fetchMock = stubJsonFetch([]);
+    const { signal } = new AbortController();
 
-    await filesApi.files("README", { projectId: "p 1", workspaceId: "w/1", scope: "tracked", machineId: "remote a" });
+    await filesApi.files("README", { projectId: "p 1", workspaceId: "w/1", scope: "tracked", machineId: "remote a" }, { signal });
 
     expect(fetchMock).toHaveBeenCalledOnce();
-    expect(fetchCall(fetchMock, 0)[0]).toBe("https://pi.example.test/api/machines/remote%20a/projects/p%201/workspaces/w%2F1/files?q=README&scope=tracked");
+    const [url, init] = fetchCall(fetchMock, 0);
+    expect(url).toBe("https://pi.example.test/api/machines/remote%20a/projects/p%201/workspaces/w%2F1/files?q=README&scope=tracked");
+    expect(init?.signal).toBe(signal);
   });
 });
 
@@ -749,6 +752,46 @@ describe("workspace file read API", () => {
     expect(fetchCall(fetchMock, 1)[0]).toBe("https://pi.example.test/api/machines/remote%20a/projects/p%201/workspaces/w%2F1/file?path=README.md");
     expect(fetchCall(fetchMock, 0)[1]?.signal).toBe(controller.signal);
     expect(fetchCall(fetchMock, 1)[1]?.signal).toBe(controller.signal);
+  });
+
+  it("sends the requested tree listing detail in the query", async () => {
+    const fetchMock = stubJsonFetch({ path: "", entries: [], scannedAt: "2026-06-25T00:00:00.000Z", truncated: false });
+
+    await workspacesApi.workspaceTree("p 1", "w/1", "", "local", { metadata: "none" });
+
+    expect(fetchCall(fetchMock, 0)[0]).toBe("https://pi.example.test/api/machines/local/projects/p%201/workspaces/w%2F1/tree?path=&metadata=none");
+  });
+});
+
+describe("workspace directory delete API", () => {
+  it.each([
+    [undefined, ""],
+    [{ recursive: false }, ""],
+    [{ recursive: true }, "&recursive=true"],
+  ] as const)("sends recursive deletion only for explicit opt-in (%j)", async (options, recursiveQuery) => {
+    vi.stubEnv("BASE_URL", "./");
+    vi.stubGlobal("document", { baseURI: "https://pi.example.test/nested/pi-web/" });
+    const result = { path: "reports/a #1", existed: true };
+    const fetchMock = stubJsonFetch(result);
+
+    await expect(workspacesApi.deleteWorkspaceDirectory("p 1", "w/1", result.path, options, "remote a")).resolves.toEqual(result);
+    const [url, init] = fetchCall(fetchMock, 0);
+    expect(url).toBe(`https://pi.example.test/nested/pi-web/api/machines/remote%20a/projects/p%201/workspaces/w%2F1/directory?path=reports%2Fa+%231${recursiveQuery}`);
+    expect(init?.method).toBe("DELETE");
+  });
+});
+
+describe("workspace directory move API", () => {
+  it("posts encoded workspace-relative paths to the selected machine under the application base", async () => {
+    vi.stubEnv("BASE_URL", "./");
+    vi.stubGlobal("document", { baseURI: "https://pi.example.test/nested/pi-web/" });
+    const result = { fromPath: "reports/a #1", toPath: "archive/a +1" };
+    const fetchMock = stubJsonFetch(result);
+
+    await expect(workspacesApi.moveWorkspaceDirectory("p 1", "w/1", result.fromPath, result.toPath, "remote a")).resolves.toEqual(result);
+    const [url, init] = fetchCall(fetchMock, 0);
+    expect(url).toBe("https://pi.example.test/nested/pi-web/api/machines/remote%20a/projects/p%201/workspaces/w%2F1/directory/move?fromPath=reports%2Fa+%231&toPath=archive%2Fa+%2B1");
+    expect(init?.method).toBe("POST");
   });
 });
 

@@ -1,6 +1,6 @@
 # PI WEB configuration reference
 
-PI WEB configuration covers the machine-local and project-local settings you usually need: the web/API bind address, trusted development-host settings, UI preferences, desired plugin enablement/settings, server-plugin recovery, file-explorer path access, manual upload defaults, upload limits, the Pi agent state directory, and session-daemon tools.
+PI WEB configuration covers the machine-local and project-local settings you usually need: the web/API bind address, trusted request-host settings, UI preferences, desired plugin enablement/settings, server-plugin recovery, file-explorer path access, manual upload defaults, upload limits, the Pi agent state directory, and session-daemon tools.
 
 Settings below describe available choices, scope, limitations, and restart requirements. An HTML version is available at <https://pi-web.dev/config>.
 
@@ -14,7 +14,7 @@ PI WEB separates deployment defaults from writable overrides:
 
 For managed deployments, mount the defaults file read-only and set `PI_WEB_DEFAULTS_CONFIG` in both the web/API and session-daemon environments. Keep `PI_WEB_CONFIG` writable and separate. Deployment defaults supply starting values, not locks; use environment overrides for enforced policy.
 
-Each PI WEB machine has its own config. When using Fleet/machine federation, Settings uses the selected machine for config that affects work running there: session daemon tools, desired PI WEB plugin enablement/settings, external path access, and upload defaults. Gateway/browser-only settings stay local to the gateway: the default theme, keyboard shortcuts, remote machine registry/tokens, and gateway host/port/allowed-hosts.
+Each PI WEB machine has its own config. When using Fleet/machine federation, Settings uses the selected machine for config that affects work running there: session daemon tools, desired PI WEB plugin enablement/settings, external path access, and upload defaults. Gateway/browser-only settings stay local to the gateway: the default theme, keyboard shortcuts, remote machine registry/tokens, and gateway bind address, port, and hostname policy.
 
 Pi package settings are separate from PI WEB config. They live in Pi's package-manager settings on the target machine and are managed by Pi (`pi install`, `pi remove`, `pi update`) or **Settings → Pi packages**. In a federated setup, **Settings → Pi packages** targets the currently selected machine. The PI WEB `plugins` config key controls desired enablement/settings for discovered browser-only, server-only, and dual-entry PI WEB plugins on that machine; it does not install, remove, or update Pi packages.
 
@@ -58,6 +58,74 @@ The deployment path is not a PI WEB config-file key or environment setting. The 
 
 For a nested deployment, redirect the slashless prefix to the trailing-slash URL, strip the prefix before forwarding to PI WEB, and proxy authenticated HTTP and WebSocket traffic through the same location. Relative browser and PWA URLs then stay within that prefix. See the [reverse proxy installation guide](https://pi-web.dev/install#reverse-proxy-prefix) for a complete Nginx example.
 
+## Service logging
+
+To see completed HTTP requests, set `httpAccessLog` to `true` in the machine config. It defaults to `false`. The web/API and session daemon log these records at `info`, so use `logLevel: "info"` (the default), `"debug"`, or `"trace"` to see them. Higher thresholds (`"warn"`, `"error"`, `"fatal"`) hide them. `"silent"` disables the service logger. This threshold applies to Fastify/Pino, not independent console, plugin, or child-process output.
+
+Restart the web/API and session daemon on that machine to apply changes. For deployment policy, set `PI_WEB_HTTP_ACCESS_LOG` and `PI_WEB_LOG_LEVEL` in the service environments. Neither setting takes project overrides.
+
+Each access record has `event: "http.access"` and includes `service` (`web` or `sessiond`), `reqId`, `method`, `route` (the registered route template or `<unmatched>`), `statusCode`, and `durationMs`. Access records omit concrete path parameters, raw URLs, queries, hosts, headers, and bodies. Other logs, including errors, may still contain diagnostic details. Access logging covers completed Fastify HTTP responses, not aborted connections, failures before routing, or WebSocket upgrades and frames.
+
+Match the `x-request-id` response header to `reqId` in access records. Even with access logging off, the gateway generates its own UUID rather than trusting the caller’s header. It forwards the ID to its configured local session daemon, including during WebSocket handshakes; remote gateways generate their own IDs. The daemon accepts a UUIDv4 on its private endpoint and generates a fresh one for missing or invalid IDs. These IDs correlate requests, not identities: keep the daemon private.
+
+## Browser request security
+
+Choose one gateway `hostAccess` policy for both production and development in **Settings → General → Allowed hostnames**:
+
+| Policy | Behavior | UI decision warning |
+| --- | --- | --- |
+| No effective `hostAccess` (default) | Web/API hostname allowlist off; development UI keeps its legacy `allowedHosts` behavior | Persistent until you choose a policy |
+| `{ "mode": "restricted", "hosts": ["pi.example.com"] }` | Both servers allow local addresses and listed hostnames | Decision resolved |
+| `{ "mode": "any" }` | Both servers accept any hostname | Dismissed by explicit choice |
+
+**The warning applies to new and existing installations.** Example configs leave `hostAccess` absent. A missing saved value inherits deployment defaults or an enforced environment policy; without either, no decision has been made. The **Notices** panel keeps that decision visible even without a selected workspace or session, and opens the hostname control directly. Opening Settings, changing an unrelated setting, or retaining legacy `allowedHosts` does not dismiss it. Either explicit policy resolves the decision, including a policy supplied through the environment.
+
+To restrict access, include every public DNS name you use:
+
+```json
+{ "hostAccess": { "mode": "restricted", "hosts": ["pi.example.com"] } }
+```
+
+Unlisted hostnames receive `403`. Matching rules are:
+
+- Localhost, subdomains of `.localhost`, and literal IPv4/IPv6 addresses remain allowed, including with an empty `hosts` list.
+- An exact hostname such as `pi.example.com` allows only that hostname. A leading-dot entry such as `.example.com` allows both `example.com` and its subdomains. Use hostnames, not URLs or host:port pairs.
+- To accept any hostname explicitly, use `{ "hostAccess": { "mode": "any" } }`. This disables hostname restrictions and application-level DNS-rebinding protection.
+
+The web/API also lacks that protection while no policy is chosen. Malformed `Host` headers are rejected and the Origin guard stays active regardless of the policy. These checks are not authentication.
+
+`hostAccess` is gateway-only, not project-local or selected-remote-machine configuration. It is one atomic setting: its mode and list replace lower-priority policy together. `PI_WEB_HOST_ACCESS` accepts the policy object as JSON, for example `PI_WEB_HOST_ACCESS='{"mode":"restricted","hosts":["pi.example.com"]}'`. It overrides saved config and deployment defaults and makes the entire control read-only. Invalid policies fail validation rather than disabling protection. Reset removes the saved policy; the decision warning returns if no lower-priority policy remains.
+
+Before saving or resetting a hostname policy in Settings, PI WEB checks whether the resulting policy allows the hostname in your browser’s URL. If it would block that hostname, choose **Cancel** to keep editing or **Save anyway** to accept the loss of access after restart. This confirmation does not add hostnames, change the policy, or restart services; direct API and file edits do not show it.
+
+Both servers read their policy at startup. Restart web/API and, if running, the development UI server after changing `hostAccess`. A separate restart notice compares the saved effective policy with the running web/API snapshot, including host-list-only changes. It remains until they match; choosing `any` resolves the decision warning but does not erase a pending restart. The snapshot does not confirm the development server's running policy. No session-daemon restart is needed.
+
+### Migration from the development-only setting
+
+Stable releases before `hostAccess` used `allowedHosts` only for the development UI; production did not enforce that list. Until you choose `hostAccess`, that behavior is preserved without rewriting configuration or locking out existing production DNS access:
+
+- Missing `allowedHosts` or `[]`: development allows local addresses.
+- An `allowedHosts` array: development also allows those hostnames.
+- `allowedHosts: true`: development accepts any hostname.
+
+The new list editor starts from an existing legacy list, but requires an explicit policy choice. Once `hostAccess` is supplied, both servers follow it and ignore legacy `allowedHosts`, including `PI_WEB_ALLOWED_HOSTS`. The legacy value remains available if the new policy is later removed. It is no longer a separate editable control in Settings.
+
+For environment-managed deployments, replace `PI_WEB_ALLOWED_HOSTS` with an explicit JSON `PI_WEB_HOST_ACCESS` policy and restart both relevant services. The old variable remains supported as a development-only fallback; by itself it never resolves the decision warning.
+
+### Origin checks
+
+Regardless of the hostname policy, all WebSocket upgrades and HTTP methods other than `GET`, `HEAD`, and `OPTIONS` pass an Origin guard:
+
+- A missing `Origin` is allowed for CLI and Fleet clients; Host syntax checks and any enabled hostname allowlist still apply.
+- A present `Origin` must be a single well-formed HTTP(S) origin, not a URL with credentials, a path, query, or fragment. `null`, malformed origins, and origins with a different hostname or port are rejected with `403`.
+- The origin's hostname and effective port must match the raw preserved `Host` header. An explicit Host port must equal the Origin port (including its scheme default when omitted). If Host omits a port, it is interpreted using the Origin scheme's default: `80` for HTTP or `443` for HTTPS. Thus `Origin: https://pi.example.com:8443` requires `Host: pi.example.com:8443`.
+
+Scheme comparison is intentionally omitted so a TLS-terminating proxy can forward to HTTP. These checks use neither `Forwarded` nor `X-Forwarded-*` headers. There is no `allowedOrigins` setting or added CORS permission; listing two hosts does not permit cross-origin requests between them.
+
+### Proxy responsibilities
+
+Preserve the public `Host`, including any nonstandard port, and the browser's `Origin` unchanged. For Nginx, use `$http_host`, not `$host`. The proxy owns TLS and must authenticate both HTTP and WebSocket traffic, reject unrecognized public hosts, and restrict direct backend access. Host/Origin checks are not authentication. See the [reverse proxy installation guide](https://pi-web.dev/install#reverse-proxy-prefix).
+
 ## Precedence and reloads
 
 Highest priority first, for layers applicable to that setting:
@@ -69,7 +137,7 @@ enforced environment > browser-local choice > supported project override
 
 Browser-local choices apply to colour theme, file icon theme, and localization. Project config participates only for supported keys. Environment policy wins over both; it is not a default that projects or browsers can override.
 
-Each declared setting replaces its lower-priority value, including arrays and dictionaries; there is no general recursive merge. The schema declares these namespace leaves: `uploads.defaultFolder`, `attachments.defaultFolder`, `sessionNaming.model`, `.maxTokens`, `.thinkingLevel`, `.timeoutMs`, `sessionArchive.directory`, `pathAccess.allowedPaths`, and `defaultLocalization.language`, `.formatLocale`, `.timeZone`, `.hourCycle`. Each inherits independently across deployment defaults, writable config, applicable project config, and environment policy. An empty namespace `{}` contributes no overrides; missing leaves inherit.
+Each declared setting replaces its lower-priority value, including arrays and dictionaries; there is no general recursive merge. The schema declares these namespace leaves: `uploads.defaultFolder`, `attachments.defaultFolder`, `sessionArchive.directory`, `sessionArchive.root`, `pathAccess.allowedPaths`, and `defaultLocalization.language`, `.formatLocale`, `.timeZone`, `.hourCycle`. Each inherits independently across deployment defaults, writable config, applicable project config, and environment policy. An empty namespace `{}` contributes no overrides; missing leaves inherit.
 
 Each plugin's `enabled` and each top-level `plugins.<id>.settings.<key>` also resolve independently. An individual array/dictionary-valued setting still replaces entirely, including an explicit empty value. `defaultTheme` remains one atomic, coherent preference; `shortcuts` and deprecated `agent` are also atomic. JSON depth alone does not define a setting. Path additions have the separate composition rules below.
 
@@ -85,7 +153,7 @@ PI_WEB_DEFAULT_LOCALIZATION='{"timeZone":"UTC"}'
 PI_WEB_PLUGINS='{"git":{"settings":{"workspaceDiscoveryHooks":false}}}'
 ```
 
-Container JSON variables keep their existing names: `PI_WEB_UPLOADS`, `PI_WEB_ATTACHMENTS`, `PI_WEB_SESSION_NAMING`, `PI_WEB_SESSION_ARCHIVE`, `PI_WEB_PATH_ACCESS`, and `PI_WEB_DEFAULT_LOCALIZATION`. Only supplied namespace leaves are enforced, including `pathAccess.allowedPaths` and plugin leaves; `{}` enforces none. Atomic settings lock the whole value. `PI_WEB_PORT` retains the `PORT` fallback; a nonempty `PI_WEB_SESSION_ARCHIVE_DIR` alias wins over `PI_WEB_SESSION_ARCHIVE` JSON. `PI_WEB_ALLOWED_HOSTS` accepts JSON `true` or a string array, plus legacy `true`/comma-separated hosts. Allowing all hosts is unsafe for an exposed development server; prefer an explicit list.
+Container JSON variables keep their existing names: `PI_WEB_UPLOADS`, `PI_WEB_ATTACHMENTS`, `PI_WEB_SESSION_NAMING`, `PI_WEB_SESSION_ARCHIVE`, `PI_WEB_PATH_ACCESS`, and `PI_WEB_DEFAULT_LOCALIZATION`. Only supplied namespace leaves are enforced, including `pathAccess.allowedPaths` and plugin leaves; `{}` enforces none. Atomic settings lock the whole value. `PI_WEB_PORT` retains the `PORT` fallback; a nonempty `PI_WEB_SESSION_ARCHIVE_DIR` alias wins over `PI_WEB_SESSION_ARCHIVE` JSON. `PI_WEB_HOST_ACCESS` accepts one atomic JSON policy: `{"mode":"restricted","hosts":["pi.example.com"]}` or `{"mode":"any"}`. Legacy `PI_WEB_ALLOWED_HOSTS` accepts JSON `true` or a string array, plus legacy `true`/comma-separated hosts; it controls only the development UI when no `hostAccess` policy is supplied. See [migration](#migration-from-the-development-only-setting). The [Origin guard](#origin-checks) remains active regardless of hostname policy.
 
 Boolean environment inputs accept only `true`/`false` (case-insensitive) or `1`/`0`. Invalid supplied policy values fail startup instead of being ignored. Unknown fields in declared core containers are errors, including misspellings in `pathAccess`, `uploads`, and `attachments`. Plugin environment envelopes accept only `enabled` and `settings`; keys inside `settings` remain plugin-owned. Unset a variable to remove enforcement; empty strings are not a general reset syntax. Legacy empty host, port, allowed-hosts, upload-limit, and archive-directory overrides remain ignored. Runtime-only variables have their own contracts; see offline flags below. Markers such as `PI_WEB_SESSION` are not config policy.
 
@@ -93,7 +161,7 @@ Boolean environment inputs accept only `true`/`false` (case-insensitive) or `1`/
 
 Settings identifies inherited sources and environment-enforced values. Enforced controls are read-only. Where a saved override has a **Reset saved override** control, resetting deletes that override and exposes the next applicable layer; it does not copy today's effective default into the writable file. Loading deployment defaults keeps them separate from writable overrides. Theme and localization enforcement temporarily masks saved browser choices without erasing them; removing policy restores those choices.
 
-The config API returns `config` (writable overrides), `effectiveConfig`, optional `defaultsPath` / `defaultsConfig`, `configSources` (JSON-pointer identifiers mapped to `defaults`, `config`, or the controlling environment variable), and `enforcedSettings` (identifiers mapped to environment variables). Source and enforcement pointers address declared leaves, such as `/sessionNaming/model` and `/pathAccess/allowedPaths`; the archive alias reports `/sessionArchive/directory`. Missing source entries inherit built-in/feature defaults; this is machine metadata, not browser/project provenance.
+The config API returns `config` (writable overrides), `effectiveConfig`, optional `defaultsPath` / `defaultsConfig`, `configSources` (JSON-pointer identifiers mapped to `defaults`, `config`, or the controlling environment variable), and `enforcedSettings` (identifiers mapped to environment variables). Source and enforcement pointers address declared leaves, such as `/defaultLocalization/language` and `/pathAccess/allowedPaths`; the archive alias reports `/sessionArchive/directory`. Missing source entries inherit built-in/feature defaults; this is machine metadata, not browser/project provenance.
 
 Use `PATCH /api/config` for explicit updates, or `PATCH /api/machines/<machineId>/config` for selected-machine-supported keys (`local` selects the gateway machine). The body has optional `set` (config-shaped values) and `unset` (JSON-pointer strings):
 
@@ -104,7 +172,15 @@ Use `PATCH /api/config` for explicit updates, or `PATCH /api/machines/<machineId
 }
 ```
 
-`unset` accepts known leaf pointers such as `/sessionNaming/model`, `/uploads/defaultFolder`, and `/pathAccess/allowedPaths`, as well as container resets such as `/sessionNaming`. Atomic settings reset at their top-level pointer, such as `/defaultTheme`. UI container-group resets remove only unlocked saved leaves in one request. An API container reset overlapping any enforced leaf is rejected, preserving saved choices hidden by enforcement. Escape `~` as `~0` and `/` as `~1` within pointer segments: a plugin setting named `a/b~c` uses `/plugins/git/settings/a~1b~0c`. Conflicting set/unset targets and changes to enforced settings are rejected. There is no null reset sentinel: `null` retains its schema-defined meaning, such as disabling a shortcut. Existing `PUT` endpoints remain available. They retain replacement semantics for unenforced settings, but omitted enforced settings preserve their hidden saved values. Supplying a different saved value for an enforced setting is rejected; unchanged saved values may round-trip. This protection also applies when no saved override exists: a legacy save cannot create one for an enforced setting. Federated protection requires the target to report enforcement metadata; upgrade older peers before relying on it.
+`unset` accepts known leaf pointers such as `/defaultLocalization/language`, `/uploads/defaultFolder`, and `/pathAccess/allowedPaths`, as well as container resets such as `/defaultLocalization`. Atomic settings reset at their top-level pointer, such as `/defaultTheme`. UI container-group resets remove only unlocked saved leaves in one request. An API container reset overlapping any enforced leaf is rejected, preserving saved choices hidden by enforcement. Escape `~` as `~0` and `/` as `~1` within pointer segments: a plugin setting named `a/b~c` uses `/plugins/git/settings/a~1b~0c`. Conflicting set/unset targets and changes to enforced settings are rejected. There is no null reset sentinel: `null` retains its schema-defined meaning, such as disabling a shortcut. Existing `PUT` endpoints remain available. They retain replacement semantics for unenforced settings, but omitted enforced settings preserve their hidden saved values. Supplying a different saved value for an enforced setting is rejected; unchanged saved values may round-trip. This protection also applies when no saved override exists: a legacy save cannot create one for an enforced setting. Federated protection requires the target to report enforcement metadata; upgrade older peers before relying on it.
+
+### Restarting from PI WEB
+
+Open **Restart…** from the actions menu, choose **Web service**, **Session daemon**, or **Both services**, and select **Run in terminal**. The dialog names the selected machine and opens its displayed command in that machine's maintenance terminal. A missing targeted command disables that choice rather than restarting additional services.
+
+**Updates** and **Settings** offer direct restart buttons without another confirmation dialog. Read the machine, service, and interruption warning before clicking. Updates targets its selected machine. Gateway network/hostname settings target the gateway's web service; session-daemon and server-plugin settings target the machine selected inside Settings, which can differ from the sidebar. Saving settings alone never starts a restart. All entry points use the same core restart handling and the target machine's installation-specific commands. Updates disables restart buttons while preparing the command and opening its terminal; pending feedback ends at terminal acceptance, not restart completion.
+
+Web-only restart preserves agent sessions. Restarting the daemon interrupts agent work and terminals; the dialog shows a simple activity hint. Check terminal output for errors. The command owns the restart: the dialog does not track completion or retry it. If the daemon restart closes the terminal or web does not return, use your installation's service controls to inspect and recover it. After hostname-policy changes, reconnect using an allowed address and refresh the page.
 
 ### When changes apply
 
@@ -113,10 +189,11 @@ PI WEB persists supported session images and audio into a private machine-local 
 Process restarts depend on the key:
 
 - `host` / `port`: restart the gateway web/API service or process.
-- `maxUploadBytes` / `media`: restart both the web/API process and the session daemon on that machine.
-- `spawnSessions` / `subsessions` / `sessionMessages` / `askUser` / `extensionDialogsTimeoutMs` / `environmentFacts`: restart the session daemon on that machine.
+- `hostAccess`: restart web/API and, if running, the development UI server. The UI compares the effective policy, including the host list, with the running web/API snapshot; it cannot confirm the development server's running policy. Legacy `allowedHosts` changes require only a development UI restart and have no effect while `hostAccess` is supplied. No session-daemon restart is needed.
+- `logLevel` / `httpAccessLog` / `maxUploadBytes` / `media`: restart both the web/API process and the session daemon on that machine.
+- `spawnSessions` / `subsessions` / `sessionMessages` / `crossProjectSessionMessages` / `askUser` / `extensionDialogsTimeoutMs` / `environmentFacts`: restart the session daemon on that machine.
 - `sessionArchive.directory`: restart the session daemon on that machine; changes only the destination for new archives.
-- `sessionNaming`: saved model, token budget, thinking level, and timeout apply to the next naming request without a restart. Existing names and in-progress naming requests are unchanged.
+- Session naming is owned by a removable Pi package. Its config file is read for each new title. Old core file values are migrated and removed when configuration is loaded; they are no longer core settings. See [Session naming](#session-naming).
 - `pathAccess`: applies on the next request; existing file views may need a browser refresh.
 - `uploads.defaultFolder`: applies to newly opened Files upload dialogs and new direct drag/drop batches after config/workspace refresh.
 - `attachments.defaultFolder`: applies to new prompt-attachment saves after config/workspace refresh.
@@ -183,6 +260,7 @@ Turn it on in **Settings → General → Chat display → Quiet mode**. It is of
   "spawnSessions": true,
   "subsessions": true,
   "sessionMessages": true,
+  "crossProjectSessionMessages": false,
   "askUser": true,
   "extensionDialogsTimeoutMs": 300000,
   "plugins": {
@@ -222,9 +300,19 @@ Unless environment-enforced, project-local `uploads.defaultFolder` overrides the
 
 Project-local `plugins.<id>.settings` supplies overrides for server plugins that support project settings, including Git. Only settings are allowed here: `plugins.<id>.enabled` is not supported; plugin enablement stays global. See [Project plugin settings](#project-plugin-settings) for merge and restart rules.
 
+The MCP manager package uses its own `.pi/mcp-manager.json`, not the project PI WEB config; see [managed MCP servers](#managed-mcp).
+
 Plugins may also own separate project files, such as `.pi-web/tasks.json` for the built-in Workspace Tasks plugin.
 
 PI WEB also honors one optional project hook; see [Worktree pre-remove hook](#worktree-pre-remove-hook).
+
+## Default worktree folder
+
+In **Settings → General → Selected machine settings**, set **Default worktree folder** to choose a parent folder for new worktrees. An absolute machine default adds a subfolder named for the registered project's root folder. A relative default starts at that project root, not the currently selected worktree. For example, for `/src/app`, `/trees` resolves to `/trees/app` and `../trees` resolves to `/src/trees`.
+
+A machine-local project override wins over the saved default. It resolves relative paths from the same root, but uses absolute paths without adding a project subfolder. Overrides are stored with the project registration, not in the checkout's `.pi-web/config.json`. Without either setting, manual creation suggests a sibling folder such as `/src/app-worktrees`; agent-assisted creation omits the folder hint. Changing a default does not move existing worktrees.
+
+Set `PI_WEB_DEFAULT_WORKTREE_FOLDER` in both web/API and session daemon environments on the project machine to enforce the default and lock both settings fields. Restart both services to apply an environment change; restarting the daemon interrupts active sessions and terminals. Saving settings in the UI takes effect on the next folder lookup, without a restart.
 
 ## Worktree pre-remove hook
 
@@ -248,18 +336,22 @@ Rows with JSON key `—` are runtime-only environment variables, not config-file
 | Machine name | `installationName` | `PI_WEB_INSTALLATION_NAME` | Global | Not supported locally | Config refresh; reload other windows |
 | Web/API bind host | `host` | `PI_WEB_HOST` | Global | Not supported locally | Restart web/API |
 | Web/API port | `port` | `PI_WEB_PORT`, `PORT` | Global | Not supported locally | Restart web/API |
-| Dev-server allowed hosts | `allowedHosts` | `PI_WEB_ALLOWED_HOSTS` | Global | Not supported locally | Restart dev web/UI |
+| Shared hostname policy | `hostAccess` | `PI_WEB_HOST_ACCESS` | Gateway only | Not supported locally; absent until an explicit decision | Restart web/API and development UI if running |
+| [Service log level](#service-logging) | `logLevel` | `PI_WEB_LOG_LEVEL` | Global | Not supported locally; default `info` | Restart web/API and session daemon |
+| [HTTP access log](#service-logging) | `httpAccessLog` | `PI_WEB_HTTP_ACCESS_LOG` | Global | Not supported locally; default `false` | Restart web/API and session daemon |
+| Legacy dev UI allowed hosts | `allowedHosts` | `PI_WEB_ALLOWED_HOSTS` | Gateway only | Not supported locally; ignored when `hostAccess` is supplied | Restart development UI |
 | Base filesystem roots | `basePaths` | `PI_WEB_BASE_PATHS` (JSON array) | Global | Not supported locally; default `[]` | Next file request |
 | Additional filesystem roots | `pathAccess.allowedPaths` | `PI_WEB_PATH_ACCESS` (JSON object) | Global + project | **Adds** after base roots; global then project, deduplicated; env replaces effective additions | Next file request; refresh existing views if needed |
 | Manual file upload default folder | `uploads.defaultFolder` | `PI_WEB_UPLOADS` (JSON object) | Global + project | **Overrides**: project value wins for workspaces in that project; otherwise global/default applies | New Upload dialogs and direct drag/drop batches after config/workspace refresh |
 | Prompt attachment default folder | `attachments.defaultFolder` | `PI_WEB_ATTACHMENTS` (JSON object) | Global + project | **Overrides**: project value wins for workspaces in that project; otherwise global/default applies | New prompt-attachment saves after config/workspace refresh |
+| [Default worktree folder](#default-worktree-folder) | `defaultWorktreeFolder` | `PI_WEB_DEFAULT_WORKTREE_FOLDER` | Global on the project machine | Machine-local override for each registered project; not a checkout config key | Next folder lookup; environment changes need a web/API and session daemon restart |
 | Upload/body limit | `maxUploadBytes` | `PI_WEB_MAX_UPLOAD_BYTES` | Global | Not supported locally | Restart web/API and session daemon on that machine |
 | Agent can spawn sessions | `spawnSessions` | `PI_WEB_SPAWN_SESSIONS` | Global/session daemon | Not supported locally | Restart session daemon on that machine |
 | Tracked subsessions | `subsessions` | `PI_WEB_SUBSESSIONS` | Global/session daemon | Not supported locally; also requires `spawnSessions` | Restart session daemon on that machine |
 | Session messaging | `sessionMessages` | `PI_WEB_SESSION_MESSAGES` | Global/session daemon | Not supported locally; independent of spawning flags | Restart session daemon on that machine |
+| Cross-project messaging | `crossProjectSessionMessages` | `PI_WEB_CROSS_PROJECT_SESSION_MESSAGES` | Global/session daemon | Not supported locally; defaults to `false`, requires `sessionMessages` | Restart session daemon on that machine |
 | Agent can post question forms | `askUser` | `PI_WEB_ASK_USER` | Global/session daemon | Not supported locally | Restart session daemon on that machine |
 | Session archive directory | `sessionArchive.directory` | `PI_WEB_SESSION_ARCHIVE` (JSON object), `PI_WEB_SESSION_ARCHIVE_DIR` alias | Global/session daemon | Not supported locally | Restart session daemon on that machine; new archives only |
-| Session naming | `sessionNaming.model`, `sessionNaming.maxTokens`, `sessionNaming.thinkingLevel`, `sessionNaming.timeoutMs` | `PI_WEB_SESSION_NAMING` (JSON object) | Global/session daemon | Not supported locally | Next naming request; no restart |
 | Extension dialog auto-cancel timeout | `extensionDialogsTimeoutMs` | `PI_WEB_EXTENSION_DIALOGS_TIMEOUT_MS` | Global/session daemon | Not supported locally | Restart session daemon on that machine |
 | Session environment facts | `environmentFacts` | `PI_WEB_ENVIRONMENT_FACTS` | Global/session daemon | Not supported locally | Restart session daemon on that machine |
 | PI WEB plugin desired enablement | `plugins.<id>.enabled` | `PI_WEB_PLUGINS` (JSON object) | Global | Not supported locally | Browser-only: reload tab. Server-backed: manually restart sessiond, then reload tab |
@@ -274,6 +366,7 @@ Rows with JSON key `—` are runtime-only environment variables, not config-file
 | Project config version | `version` | — | Project | Project-local only; must be `1` when present | Next project-config read |
 | **Runtime-only environment variables** |  |  |  |  |  |
 | Deployment defaults file path | — | `PI_WEB_DEFAULTS_CONFIG` | Process/env | Optional read-only file; same global schema | Set in both services; restart after env changes |
+| Shared session archive root | `sessionArchive.root` | `PI_WEB_SESSION_ARCHIVE` (JSON `root`) | Global | Not supported locally | Restart all participating session daemons |
 | Global config file path | — | `PI_WEB_CONFIG` (`XDG_CONFIG_HOME` affects the default path) | Process/env | Selects the global config file; not a project config | Restart services/processes after changing env |
 | Managed data directory | — | `PI_WEB_DATA_DIR` | Process/env | Not supported locally | Restart web/API and session daemon |
 | Git hook instance namespace | — | `PI_WEB_INSTANCE_NAMESPACE` | Session daemon env | Not supported locally | Restart session daemon; see [running multiple instances](#git-instance-namespace) |
@@ -312,9 +405,23 @@ Set `sessionArchive.directory` in the global config file to choose where new ses
 
 `PI_WEB_SESSION_ARCHIVE` accepts a JSON object such as `{"directory":"/srv/pi-web/archives"}`. The nonempty `PI_WEB_SESSION_ARCHIVE_DIR` path alias takes precedence over both JSON environment policy and config files; an empty alias is ignored. Relative paths resolve against the process working directory. Use an absolute path for a predictable destination; do not rely on tilde expansion.
 
-Restart the session daemon on the affected machine after changing either value. Only the destination for new archives changes: the index stays at `$PI_WEB_DATA_DIR/archived-sessions.json`, existing records keep their stored paths, and no migration occurs.
+With no `root` configured, changing `directory` only affects new archive files. The index stays at `$PI_WEB_DATA_DIR/archived-sessions.json` and existing records keep their stored paths. Restart the session daemon to apply changes.
 
-Edit the global config file or daemon environment directly. Neither this destination nor the managed data directory is exposed in Settings.
+Edit the global config file or daemon environment directly. Archive paths and the managed data directory are not exposed in Settings.
+
+#### Share an archive between local instances
+
+Keep a separate `PI_WEB_DATA_DIR` for each instance. Give both session daemons the same writable directory on a local filesystem, mounted at the same absolute path. Set `sessionArchive.root` in global config or set this environment override on each daemon:
+
+```sh
+PI_WEB_SESSION_ARCHIVE='{"root":"/shared/pi-web/archive"}'
+```
+
+The root holds `archived-sessions.json`, the archive write lock, and the default `archived-sessions/` directory. Leave `sessionArchive.directory` unset unless both instances can also access the explicit transcript destination at the same path. PI WEB coordinates archive, restore, and delete writes across the daemons. This does not share live sessions or coordinate work on them. Use matching workspace and live session paths if a restored transcript should appear in both stacks.
+
+If a crash leaves an empty `.archive.lock` directory in the root, archive writes time out rather than taking over the lock. Stop **all** daemons using the archive, remove the lock directory, then start them again. Do not remove the lock while a daemon may still be writing.
+
+Upgrade all participating daemons before sharing a store and stop archive writes while moving it. PI WEB does not migrate archives automatically: copy the existing index to the new root and keep the indexed transcript paths accessible to both daemons, or move the files and update their recorded paths together. Restart the daemons to apply the new configuration. Network filesystems and mixed Windows/WSL access to the same store are not covered by this setup.
 
 ### Agent process environment
 
@@ -322,7 +429,7 @@ Agent shells, terminals, and child sessions inherit the daemon environment, incl
 
 `PI_WEB_SESSION=1` marks nested processes. Inherited `PI_WEB_*` values still point to the hosting instance. Use a separate data directory, daemon endpoint, and web port for a second instance. Do not restart the hosting session daemon from inside an active session you need to preserve.
 
-`environmentFacts` includes nesting and deployment guidance in session system prompts by default. Set it to `false`, or use `PI_WEB_ENVIRONMENT_FACTS=false`, to omit that guidance. Restart sessiond after changing it.
+`environmentFacts` includes PI WEB guidance in session system prompts by default, including workspace file links, nesting, and deployment. Set it to `false`, or use `PI_WEB_ENVIRONMENT_FACTS=false`, to omit that guidance. Restart sessiond after changing it.
 
 ### External path access
 
@@ -338,7 +445,7 @@ Accepted root forms:
 
 Roots must be existing directories. Symlink escapes outside allowed roots are rejected.
 
-In **Settings → General**, external filesystem roots are saved on the selected machine. Gateway host, port, and allowed-hosts fields stay on the gateway config.
+In **Settings → General**, external filesystem roots are saved on the selected machine. Gateway bind address, port, and hostname policy stay on the gateway config.
 
 This is not a sandbox for the underlying Pi Coding Agent or your OS user. It only controls PI WEB UI/API file exposure outside a workspace.
 
@@ -422,6 +529,54 @@ Provider decisions are recorded in daemon logs, not browser notifications. Entri
 This prevents accidental provider, configuration, or credential contamination between projects; it is not a security boundary because Pi extensions remain trusted daemon code.
 
 Configure providers before the daemon starts: use the active agent directory's `models.json`, or install the Pi extension globally in that agent directory. Project Pi extensions and project-level `models.json` files cannot add providers to PI WEB's shared baseline. After updating PI WEB—or after installing, removing, or updating a global Pi extension that registers providers—manually restart `pi-web-sessiond.service` (`systemctl --user restart pi-web-sessiond`). Restarting only the web/API service and running `/reload` do not rebuild the baseline.
+
+## Managed MCP
+
+The **MCP** tab belongs to the `@jmfederico/pi-mcp-manager` Pi package (plugin ID `mcp-manager`). Its thin Pi extension loads configured servers in both standalone Pi TUI sessions and PI WEB, without a web runtime dependency. Management controls are available only in the web plugin; the package adds no TUI management commands. Disabling the plugin hides management but leaves the installed extension active. See [package installation and removal](plugins.md#mcp-manager).
+
+### Define a server
+
+For agent-assisted setup, open **Add or edit servers** in the MCP tab and select **Copy instruction**. Replace the placeholder at the end with the server's name, URL, or installation instructions, then send it to your agent. The instruction includes the configuration paths and this reference so the agent can choose the appropriate scope.
+
+Put shared definitions in `<Pi agent dir>/mcp-manager/config.json` and workspace-only definitions in `<workspace>/.pi/mcp-manager.json`. Both files use the same JSON root, without an `mcp` wrapper:
+
+```json
+{
+  "servers": {
+    "browser": {
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp@latest"]
+    }
+  },
+  "enabledServers": []
+}
+```
+
+An empty `enabledServers` defines the server without enabling it at this scope. Add `"browser"` to enable it, or use the tab. A project can enable a global definition with `{"enabledServers":["browser"]}`. Project definitions cannot be enabled globally. **Project** means the session's workspace directory, including a separate worktree's own file, not all worktrees of a repository.
+
+Definitions use Pi's MCP server fields (`command`/`args` or `url`, with optional `env`, `headers`, `oauth`, exposure, and other connection settings). Omit per-definition `enabled`: the scope's `enabledServers` list controls enablement. Prefer environment references such as `${TOKEN}` over committed credentials. Definitions are file-managed; the plugin shows redacted server summaries and edits enablement only. Pi owns validation, connections, tools, resources, and authentication.
+
+### Enablement and sessions
+
+Global, project, and session enablement are **additive**: any checked scope keeps the server enabled. Unchecking Session cannot turn off a globally enabled server. Global/project edits require **Save**; session edits save immediately. Session choices are saved with the conversation, survive resume and tree navigation, and are copied into forks, subsessions, and independent agent-created sessions. Copies evolve independently; ordinary new sessions have no session grants.
+
+The tab reports configured enablement, not transport health. Changes during an agent run wait until Pi settles that run; existing tool calls are not interrupted. Tab saves refresh affected loaded sessions. Manual file edits are read on **Refresh**, session startup/reload, and before the next agent run. Enablement changes need no daemon restart after the package is loaded.
+
+All project definitions and enablement require both a saved approval in Pi's trust store (or global `defaultProjectTrust: "always"`) and a current runtime that considers the project trusted. Save approval with Pi's native `/trust` command, then reload. The package reads this policy only from global Pi settings, never project settings. Neither the presence of native Pi resources nor automatic trust for an empty workspace supplies approval; `.pi/mcp-manager.json` alone is not a Pi-native trust-requiring resource. See [project trust](#project-trust-for-project-local-resources).
+
+### Pi-native servers and conflicts
+
+Pi still reads its own `<Pi agent dir>/mcp.json` and trusted `<workspace>/.pi/mcp.json`. Native entries remain authoritative, even when disabled. The tab marks same-name definitions **Managed by Pi** and disables their controls; it never edits Pi's files. To transfer a native definition to the manager, move it into the package config, omit `enabled`, remove the native entry, and reload Pi resources. Preserve the server name and URL to retain Pi's OAuth credential identity; no aliases or credential copying are needed.
+
+Duplicate global/project managed definitions are errors, not overrides. Names differing only by hyphens and underscores also conflict because Pi maps them to the same tool namespace. Resolve conflicts in the files before enabling the server.
+
+### Deployment policy and migration
+
+The package owns `servers` and `enabledServers` as independent atomic fields. Trusted project definitions contribute separately; connection properties are not merged. `PI_MCP_MANAGER` accepts a JSON object and enforces only supplied fields. Supplying `servers` enforces the catalog and excludes project additions. Supplying `enabledServers` enforces enablement across all scopes, including sessions, while preserving saved choices. For example, `PI_MCP_MANAGER='{"enabledServers":[]}'` disables manager-owned servers, not Pi-native servers. Restart the consuming Pi process or PI WEB session daemon after environment changes; daemon restarts interrupt active sessions and terminals.
+
+**Manual migration:** move the old `mcp` object's contents from PI WEB global/defaults config to `<Pi agent dir>/mcp-manager/config.json`, and from `.pi-web/config.json` to `.pi/mcp-manager.json`. Replace `PI_WEB_MCP` with `PI_MCP_MANAGER`, then remove the old keys. There is no automatic migration. Keep server names and URLs unchanged; native Pi entries remain authoritative. Old session choices used `pi-web.mcp-enabled`; the package uses the generic `mcp-manager` namespace. Reselect existing **Session** checkboxes once after migration; do not manually edit live session JSONL.
+
+Concurrent tab/file edits produce a refresh-and-retry error rather than overwriting a stale snapshot. Package writers use an advisory lock and atomic replacement; avoid concurrent external edits. A leftover `<config-path>.mcp-manager-lock` after a crash causes a visible error; verify no writer is active before removing it.
 
 ### MCP server sign-in and sign-out
 
@@ -513,13 +668,33 @@ Both kinds of session use the same `send_session_message` tool for communication
 
 Parents use `manage_subsession` with a direct child's `sessionId` and an `action`: `stop` interrupts its current run, `resume` continues its conversation, and `archive` archives it. The optional `prompt` supplies new instructions for `resume` only; other actions reject it. Stop interrupts work rather than freezing a process or undoing changes; a later resume or message can start another run. Resume rejects a child that is already working. Archive requires the child to be idle; stop it first if needed. These controls do not extend to unrelated sessions or grandchildren.
 
-`sessionMessages` controls whether sessions, including tracked children, receive `send_session_message`. It defaults to `true`, independently of the spawning flags. Set it to `false` or set `PI_WEB_SESSION_MESSAGES=0` to remove the tool and block session-message delivery after restarting the session daemon. It sends a message to a known session ID in any workspace of the same registered project on the same machine. An idle recipient starts a turn; a busy recipient receives steering at the next safe agent boundary rather than after its run finishes. Messages do not interrupt an executing tool; delivery during compaction or standalone shell execution waits until that activity ends. Sending creates no parent/child relationship, grants no inspection or control rights, and subscribes to no results. Messages include the runtime-provided sender session ID so recipients can reply. Children also receive their parent's session ID in runtime context; neither identity implies additional permissions or a required collaboration workflow. The tool returns acceptance, not an answer or confirmation that the message was read. Queued messages use the runtime's normal queue and are not a durable mailbox; stopping or closing the recipient can discard pending work. Archived sessions cannot receive messages.
+`sessionMessages` controls whether sessions, including tracked children, receive `send_session_message`. It defaults to `true`, independently of the spawning flags. Set it to `false` or set `PI_WEB_SESSION_MESSAGES=0` to remove the tool and block session-message delivery after restarting the session daemon. By default, it sends a message to a known session ID in any workspace of the same registered project on the same machine. An idle recipient starts a turn; a busy recipient receives steering at the next safe agent boundary rather than after its run finishes. Messages do not interrupt an executing tool; delivery during compaction or standalone shell execution waits until that activity ends. Sending creates no parent/child relationship, grants no inspection or control rights, and subscribes to no results. Messages include the runtime-provided sender session ID so recipients can reply. Children also receive their parent's session ID in runtime context; neither identity implies additional permissions or a required collaboration workflow. The tool returns acceptance, not an answer or confirmation that the message was read. Queued messages use the runtime's normal queue and are not a durable mailbox; stopping or closing the recipient can discard pending work. Archived sessions cannot receive messages.
+
+To allow messaging across all projects on a machine, add `"crossProjectSessionMessages": true` to that machine's [writable global config](#config-files) (selected by `PI_WEB_CONFIG` when set), or set `PI_WEB_CROSS_PROJECT_SESSION_MESSAGES=1`. This setting defaults to `false` and has no project-local override or per-project allowlist. It lets agents wake idle sessions and steer busy sessions in other projects, including reopening inactive conversations. `sessionMessages: false` still blocks all messaging. Spawning, transcript-inspection tools, and subsession controls keep their existing scope; archived sessions remain read-only. Restart the session daemon to apply the change; restarting interrupts active sessions and terminals.
 
 Agent-created tracked subsessions are collapsed under their parent. Use **Agent subsessions** to expand them. User-created forks and clones, unknown-origin sessions, children without an available parent, and independent sessions remain visible.
 
 New sessions inherit the parent's model and thinking level unless another model is requested, for example with a `#provider/model-id` prompt reference. Thinking levels are limited to what the chosen model supports.
 
-In **Settings → Session daemon**, these keys are saved on the selected machine. Restart the session daemon on that machine after changing them.
+In **Settings → Session daemon**, the spawning, subsession, messaging, and question-form toggles are saved on the selected machine. Configure cross-project messaging through the global config file or environment. Restart the session daemon on that machine after changing these settings.
+
+#### Self-archival
+
+Agents are instructed to use `archive_self` only for an explicit, unequivocal request to archive this session, such as “archive yourself” or “archive this session.” The tool takes no arguments and ends the run, requesting archival of the session and its tracked subsessions recursively. Archival makes these sessions unavailable for new work while preserving their transcripts. They remain restorable through normal archive controls. Independent sessions, forks, and scheduled task definitions stay unchanged. The tool is available independently of spawning, messaging, and question-form settings.
+
+Every tracked descendant must be idle. The tool reports blocking session IDs so the agent can finish or deliberately stop that work before retrying. PI WEB checks again after the caller settles; it cancels archival if any session has started work in the meantime. It does not wait in the background for children to finish.
+
+Outcome and review conditions come from your instructions. Called alone, a successful `archive_self` call ends the current run immediately. The result confirms an archival request; archival occurs after the run settles. New conversation work, queued work, interruption, or a branch change cancels the request; reopening a session does not replay it. Failures appear in session notifications and daemon logs without an automatic retry. After a persistence failure, check the archive before retrying because some sessions may already be archived. Restart the session daemon after upgrading to activate the changes. Restarting interrupts active sessions and terminals; finish important work first and restart from outside its hosted sessions.
+
+#### Human intervention
+
+An agent can call `request_human_intervention` with a short, self-contained `reason` to mark the session **Needs input** and end its run. The reason appears in the transcript as an **Input requested** card, so the request is visible even when the agent wrote nothing else. This tool is always available, independently of the spawning, messaging, and question-form settings. It also covers approvals and actions outside PI WEB; questions in text alone do not set the indicator.
+
+The static hollow ring appears on the session and rolls up to its workspace, project, and machine, including collapsed agent-subsession groups. Unread activity remains separate. The state clears as soon as the conversation continues: a message from you, an agent reply or tool result, or answers to the question form. This includes a message you queued earlier that is delivered after the request. Passive entries, such as extension notices, `!command` output, and compaction or branch summaries, do not clear it; a run woken by another agent or a system message clears it once the agent replies. Merely queueing a message, reading the session, or navigating its transcript does not clear it. If the agent still needs help after resuming, it requests intervention again.
+
+Agent-requested intervention is saved with the session and survives daemon restarts. It is session execution state, not an outstanding question or a branch-specific form. Newly posted `ask_user` forms set the same state automatically. Pending extension dialogs also show **Needs input**, but retain their own answer, cancellation, and timeout lifecycle; runtime-only dialogs are not restored after a daemon restart.
+
+Restart the session daemon after upgrading to activate the tool and state tracking.
 
 #### `askUser` and `ask_user`
 
@@ -527,36 +702,47 @@ In **Settings → Session daemon**, these keys are saved on the selected machine
 
 Use **Settings → Session daemon → Allow agents to ask questions** to change `askUser` on the selected machine. An environment override makes the toggle read-only.
 
-Agents can ask questions with choices or free-text answers. You may leave questions unanswered; partial submissions are confirmed before sending. Answering or skipping resumes the agent.
+Agents can ask questions with choices or free-text answers. A form can show Markdown context above its questions, such as a proposal to approve; it renders like chat text and stays visible in closed forms. You may leave questions unanswered; partial submissions are confirmed before sending. Answering or skipping resumes the agent.
 
-Forms are saved in the conversation and survive restarts. Only a form at the end of the active conversation is open; answering, skipping, or sending another message closes it. Earlier forms remain expandable for read-only review. Returning the conversation to a question reopens it; archived conversations remain read-only.
+Forms are saved in the conversation and survive restarts. Only the latest form in the active conversation can be open, and the same rule that clears **Needs input** closes it: answering, skipping, a later message, or an agent reply. Passive entries after the form leave it open. Earlier forms remain expandable for read-only review. Returning the conversation to a question reopens it; archived conversations remain read-only.
 
 Restart the session daemon after changing `askUser` or after upgrading PI WEB to a version that introduces this tool. For the systemd user service, run `systemctl --user restart pi-web-sessiond`.
 
 ### Session naming
 
-Use **Settings → Session daemon → Session naming** on the selected machine to choose a naming model, generation budget, thinking level, and timeout. The naming model button opens a searchable list of that machine's available models; choose **Use session model** to remove the model override. No active session is required. Refresh settings to reload the list after configuring a provider. By default, naming uses the session's model and **24 tokens**, including for reasoning models. Naming does not change the conversation's model.
+The bundled **Session naming** Pi extension (`@jmfederico/pi-session-naming`) names new conversations from their first prompt. PI WEB installs it in the active Pi profile. The TUI also loads it when using that profile.
 
-These settings are optional machine-global overrides:
+To use another naming extension, remove **Session naming** through **Settings → Pi packages**. Reinstall it from **Available packages** to restore automatic naming. Package changes apply to new conversations.
+
+Configure naming in `<active-agent-profile>/session-naming/config.json` (normally `~/.pi/agent/session-naming/config.json`):
 
 ```json
 {
-  "sessionNaming": {
-    "model": "provider/model-id",
-    "maxTokens": 2048,
-    "thinkingLevel": "off",
-    "timeoutMs": 90000
-  }
+  "model": "provider/model-id",
+  "maxTokens": 2048,
+  "thinkingLevel": "off",
+  "timeoutMs": 90000
 }
 ```
 
-`model` must identify a model in that machine's model catalog, using its configured provider and credentials. Omit it to use the session model. `maxTokens` must be a positive integer; omit it to restore 24. This is a generation budget, not title length; providers may count reasoning against it. Project-local overrides are not supported.
+All fields are optional:
 
-`thinkingLevel` defaults to `minimal`. Supported values are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Choose `off` to disable optional reasoning where supported, while keeping a positive token budget for the title. Models and providers may limit or map thinking levels; `off` cannot disable mandatory reasoning. Naming settings do not change the conversation's thinking level.
+- **`model`** defaults to the conversation's model. Use an exact provider/model ID from your profile's model catalog, with its configured credentials.
+- **`maxTokens`** defaults to `24`. Use a positive safe integer. Providers may count reasoning tokens against this budget.
+- **`thinkingLevel`** defaults to `minimal`. Options are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Provider limits apply; some models require reasoning even with `off`.
+- **`timeoutMs`** defaults to `10000` (10 seconds). It covers model loading and generation. Use an integer from `1` through `2147483647` milliseconds.
 
-`timeoutMs` sets the total naming-request timeout, including gateway queueing, model loading, and generation. It defaults to `10000` (10 seconds). Use a positive integer in milliseconds, up to `2147483647`; Settings displays seconds. Increase it for local models that need time to load. Resetting the saved `sessionNaming` override restores inherited naming settings (10 seconds if no lower layer supplies a timeout). This is a total wall-time limit, not an idle timeout. Naming fields inherit independently; reset `/sessionNaming/timeoutMs` to restore only the inherited timeout, or `/sessionNaming` to remove the saved group when no field is enforced. `PI_WEB_SESSION_NAMING` enforces only supplied fields, so `{"model":"provider/model-id"}` leaves token budget, thinking level, and timeout independently configurable.
+File edits apply to the next naming request. Remove a field to restore its default, or save `{}` to reset all file overrides. To enforce individual values, set `PI_WEB_SESSION_NAMING` to a JSON object and restart the affected process.
 
-Saved model, budget, thinking-level, and timeout changes apply to the next naming request without a restart or reload. Existing names and in-progress naming requests are unchanged. Agent permission changes in the same panel still require a session-daemon restart. Naming failures use the existing first-message fallback and are recorded in daemon logs.
+If naming fails, the extension reports the error and uses the first few words of the prompt as the title.
+
+#### Existing settings
+
+PI WEB imports old `sessionNaming` values into the package file when it loads configuration. An existing package config takes precedence. After migration, PI WEB removes the old key from writable core config. For deployment-default entries, check the package file and remove the obsolete entries at the locations reported in the log.
+
+Use the package file for future changes. The core config API rejects the retired `sessionNaming` setting.
+
+If migration fails, check the logged source and destination paths and fix the reported problem. PI WEB retains the old key and continues startup. Migration retries on the next config load or startup. Until repaired, naming may use the package's existing config or defaults.
 
 ### Extension dialogs
 
@@ -621,9 +807,9 @@ Keep the name stable. If you need to retire a name, disable [discovery hooks](#g
 
 #### Desired versus active plugin state
 
-Saving `plugins` config or replacing package files changes **desired** state, not the running server code. A disabled server plugin and its paired UI may remain active until the session daemon restarts. By default, PI WEB withholds a paired UI when its package/settings no longer match the running server code or the server plugin is unhealthy or incompatible.
+Saving `plugins` config or replacing package files changes **desired** state, not the running server code. A disabled server plugin and its paired UI may remain active until the session daemon restarts. Changes that PI WEB can identify as browser-only need only a tab reload. If backend code changes, PI WEB pairs newly built UI with the old backend automatically for local directory installs, but not for distributed packages by default. See [Local plugin development](plugins.md#local-development).
 
-The supported `npm run dev:web` launcher defaults the process-only `PI_WEB_DEV_PLUGIN_PAIRING` flag to `1`, allowing refreshed plugin UI to use the still-running old backend. Set `PI_WEB_DEV_PLUGIN_PAIRING=0` before launching to retain strict pairing. Production and other startup paths stay strict by default. The flag accepts `1`/`true` and `0`/`false` (case-insensitive); invalid values fail web/API startup. This is startup wiring, not a saved `plugins` setting. Mismatch notices remain in the existing restart diagnostics, and backend changes still require a session-daemon restart that interrupts active sessions and terminals. See [Local plugin development](plugins.md#local-development).
+The `npm run dev:web` launcher defaults the process-only `PI_WEB_DEV_PLUGIN_PAIRING` flag to `1`, allowing mixed builds for distributed packages too. Set it to `0` to use the normal distributed-package pairing rules. The flag accepts `1`/`true` and `0`/`false` (case-insensitive); invalid values fail web/API startup. It does not activate backend code or apply settings changes.
 
 **Settings → PI WEB plugins** distinguishes desired from active state and shows failures, compatibility problems, safe mode, and required restarts. If the daemon is unavailable, desired config may still be editable, but active state is unavailable.
 
@@ -635,8 +821,8 @@ Apply changes in this order:
 
 1. Install or update the package on the target machine.
 2. Save desired enablement/settings.
-3. For a browser-only plugin, reload the browser tab.
-4. For a server-backed plugin, manually restart the target session daemon, wait for it, then reload the browser tab.
+3. To apply backend, enablement, or settings changes for a server-backed plugin, manually restart the target session daemon and wait for it.
+4. Reload the browser tab. For [browser-only changes](plugins.md#local-development), this is the only activation step.
 
 > **Manual restart warning:** for the native user service, run `systemctl --user restart pi-web-sessiond` (unit `pi-web-sessiond.service`). Restarting sessiond may interrupt active sessions and runtime ownership. A browser reload, web/UI autoreload, restarting only web/API, and Pi's `/reload` do not activate server-plugin state.
 
@@ -706,7 +892,7 @@ Prefer Settings → Keyboard for editing, recording, disabling, or resetting sho
 
 App shortcuts support single keys or sequences. Avoid conflicting bindings and browser-reserved combinations. Unmodified and Shift-only shortcuts do not start while editing text.
 
-Composer send bindings accept one key combination, not sequences. Desktop defaults to Enter; touch or narrow screens default to Shift+Enter. The touch or narrow-screen binding (`composer.send.mobile`) applies when the primary pointer is coarse or the viewport is at most 760px wide; desktop applies otherwise. This keyboard-specific exception does not affect control sizing. Touch keyboards can report autocapitalization as Shift, so this context requires an explicit Shift keydown for Shift+Enter; plain Enter inserts a newline by default. Unassigned Enter/Shift+Enter insert newlines; Enter accepts a selected completion first. `null` disables keyboard submission, not the send button.
+Composer send bindings accept one key combination, not sequences. When the browser reports a coarse primary pointer (typically a touchscreen), the composer uses `composer.send.mobile`, which defaults to Shift+Enter. Otherwise it uses `composer.send.desktop`, which defaults to Enter. Resizing the window does not switch bindings. Touch keyboards can report autocapitalization as Shift, so this context requires an explicit Shift keydown for Shift+Enter; plain Enter inserts a newline by default. Unassigned Enter/Shift+Enter insert newlines; Enter accepts a selected completion first. `null` disables keyboard submission, not the send button.
 
 Existing browser-local Enter preferences remain the fallback until a composer binding is configured. Reset restores that fallback. New bindings are saved in gateway config.
 

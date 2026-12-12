@@ -26,10 +26,28 @@ export interface KnownAutoInstallablePiPackage {
 
 export const KNOWN_AUTO_INSTALLABLE_PI_PACKAGES: readonly KnownAutoInstallablePiPackage[] = [
   {
+    id: "@jmfederico/pi-mcp-manager",
+    label: "MCP servers",
+    description: "Load configured MCP servers in Pi, with management controls in PI WEB.",
+    shippedPathSegments: ["dist", "pi-packages", "mcp-manager"],
+  },
+  {
+    id: "@jmfederico/pi-session-naming",
+    label: "Session naming",
+    description: "Automatically name new conversations from their first prompt. Remove this package to use another naming extension.",
+    shippedPathSegments: ["dist", "pi-packages", "session-naming"],
+  },
+  {
     id: "@jmfederico/pi-relay",
     label: "Relays",
     description: "Tool-agnostic Relay method, opinionated runner profile, and human-gated preparation prompts for independent Pi session chains.",
     shippedPathSegments: ["dist", "pi-packages", "relays"],
+  },
+  {
+    id: "@jmfederico/pi-web-private-input",
+    label: "Private input",
+    description: "Save a secret to a new file without including its value in the conversation.",
+    shippedPathSegments: ["dist", "pi-packages", "private-input"],
   },
   {
     id: "@jmfederico/pi-web-workflows",

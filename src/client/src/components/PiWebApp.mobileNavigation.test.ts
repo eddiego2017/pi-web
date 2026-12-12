@@ -46,6 +46,20 @@ afterEach(async () => {
   expect(unexpectedRequest).not.toHaveBeenCalled();
 });
 
+it("shows desktop loading through workspace and session requests, then clears it on failure", async () => {
+  const { app, resolveFirst, failSessions } = await mountNavigation(false);
+  await clickProject(app, firstProject);
+  expect(list(app, "workspaces").shadowRoot?.querySelector('.list-status[role="status"]')).not.toBeNull();
+  resolveFirst(2);
+  await flush(app);
+  expect(list(app, "workspaces").shadowRoot?.querySelector('.list-status[role="status"]')).toBeNull();
+  expect(list(app, "sessions").shadowRoot?.querySelector('.list-status[role="status"]')).not.toBeNull();
+  failSessions(new Error("Session lookup failed"));
+  await flush(app);
+  expect(list(app, "sessions").shadowRoot?.querySelector('.list-status[role="status"]')).toBeNull();
+  expect(app.shadowRoot?.textContent).toContain("Session lookup failed");
+});
+
 describe("mobile project selection", () => {
   it("keeps Projects expanded while workspace resolution is pending", async () => {
     const { app, resolution } = await mountNavigation();
@@ -135,7 +149,7 @@ describe("mobile project selection", () => {
   });
 });
 
-async function mountNavigation() {
+async function mountNavigation(mobile = true) {
   const first = deferred<Awaited<ReturnType<typeof api.workspaceResolution>>>();
   const second = deferred<Awaited<ReturnType<typeof api.workspaceResolution>>>();
   const sessions = deferred<SessionInfo[]>();
@@ -150,11 +164,11 @@ async function mountNavigation() {
   // Plugin discovery is unrelated to project/section selection; do not replace
   // route restoration or the WorkspaceController that publishes resolution.
   Reflect.set(app, "loadPluginsForSelectedMachine", () => Promise.resolve());
-  Reflect.set(app, "state", { ...initialAppState(), projects: [firstProject, secondProject], mainView: "navigation" });
+  Reflect.set(app, "state", { ...initialAppState(), projects: [firstProject, secondProject], mainView: mobile ? "navigation" : "chat" });
   const shell: unknown = Reflect.get(app, "appShell");
   if (!(shell instanceof AppShellController)) throw new Error("Missing shell controller");
-  shell.isMobileNavigationLayout = true;
-  shell.isDesktopSideBySideLayout = false;
+  shell.isMobileNavigationLayout = mobile;
+  shell.isDesktopSideBySideLayout = !mobile;
   document.body.append(app);
   await flush(app);
   return {

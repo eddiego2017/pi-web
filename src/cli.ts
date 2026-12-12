@@ -8,12 +8,16 @@ import { fileURLToPath } from "node:url";
 import { defaultPiWebConfigPath, defaultPiWebDataDir, examplePiWebConfig } from "./config.js";
 import { piWebDockerCommand, type PiWebDockerMode } from "./docker/piWebDockerCommandPlan.js";
 import { ownEnvironmentValue } from "./environment.js";
-import { PI_WEB_PI_PACKAGE_DIR_ENV } from "./piRuntime.js";
+import { lockedInstallationRoot } from "./lockedInstallation.js";
+import { PI_WEB_PI_PACKAGE_DIR_ENV, selectPiRuntimePackageDir, stablePiPackageSelection } from "./piRuntime.js";
 import { runPiWebUpdate } from "./piWebUpdate.js";
 import { runWorkspaceNotificationCli } from "./workspaceNotificationCli.js";
 import { runPluginRecoveryCli, type SessionDaemonRestartPlan } from "./pluginRecoveryCli.js";
+import { VERSION as PI_CODING_AGENT_VERSION } from "./piSdk.js";
 import {
+  installedSupportedPiMinimum,
   packageVersion,
+  piSupportCheckLines,
   printPiWebVersionReport,
   probeRunningComponentReady,
   runningComponentsReady,
@@ -308,7 +312,9 @@ function describeServiceShell(): string {
 export function nativeServiceEnvironment(configPath: string | undefined, env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const environment: Record<string, string> = configPath === undefined ? {} : { PI_WEB_CONFIG: configPath };
   const piPackageDir = ownEnvironmentValue(env, PI_WEB_PI_PACKAGE_DIR_ENV);
-  if (piPackageDir !== undefined && piPackageDir !== "") environment[PI_WEB_PI_PACKAGE_DIR_ENV] = piPackageDir;
+  if (piPackageDir !== undefined && piPackageDir !== "") {
+    environment[PI_WEB_PI_PACKAGE_DIR_ENV] = stablePiPackageSelection(piPackageDir);
+  }
   const runtime = ownEnvironmentValue(env, "PI_WEB_RUNTIME");
   if (runtime !== undefined && runtime !== "") environment["PI_WEB_RUNTIME"] = runtime;
   return environment;
@@ -627,21 +633,22 @@ function productionNativeServicePlanInput(
   shell: NativeServiceShell,
   environment: Readonly<Record<string, string>>,
 ): ProductionNativeServicePlanInput {
+  const locked = lockedInstallationRoot(packageRootPath());
+  const launcher = (name: "server" | "sessiond") => {
+    const bundledLauncherPath = locked === undefined
+      ? packageLauncherPath(name)
+      : join(locked, "current", "package", "dist", "bin", `pi-web-${name}.sh`);
+    // Never use a competing PATH installation for locked services. The
+    // launcher resolves the physical release before starting JS.
+    return { bundledLauncherPath, namedCommand: locked === undefined ? `pi-web-${name}` : bundledLauncherPath };
+  };
   return {
     backend,
     shell,
     environment,
     executables: {
-      sessiond: {
-        configuredCommand: configuredServiceCommand("PI_WEB_SESSIOND_EXEC"),
-        namedCommand: "pi-web-sessiond",
-        bundledLauncherPath: packageLauncherPath("sessiond"),
-      },
-      web: {
-        configuredCommand: configuredServiceCommand("PI_WEB_SERVER_EXEC"),
-        namedCommand: "pi-web-server",
-        bundledLauncherPath: packageLauncherPath("server"),
-      },
+      sessiond: { configuredCommand: configuredServiceCommand("PI_WEB_SESSIOND_EXEC"), ...launcher("sessiond") },
+      web: { configuredCommand: configuredServiceCommand("PI_WEB_SERVER_EXEC"), ...launcher("server") },
     },
   };
 }
@@ -699,6 +706,26 @@ function printNativeServiceInstallFailure(failure: NativeServiceInstallFailure):
   }
 }
 
+/**
+ * Run the same Pi selection each service start will run with the kept value,
+ * so an unusable value fails here, before config or services change.
+ */
+async function describeServicePiSelection(environment: Readonly<Record<string, string>>): Promise<string> {
+  const kept = ownEnvironmentValue(environment, PI_WEB_PI_PACKAGE_DIR_ENV);
+  if (kept === undefined) {
+    return `Pi: ${PI_WEB_PI_PACKAGE_DIR_ENV} not set; each service start selects Pi (npm resolution, then pi on the service PATH)`;
+  }
+  let selected: string;
+  try {
+    selected = await selectPiRuntimePackageDir({ env: { [PI_WEB_PI_PACKAGE_DIR_ENV]: kept } });
+  } catch (cause) {
+    throw new Error(`Install preflight failed without changing config or services: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+  }
+  return selected === kept
+    ? `Pi: ${PI_WEB_PI_PACKAGE_DIR_ENV}=${kept}`
+    : `Pi: ${PI_WEB_PI_PACKAGE_DIR_ENV}=${kept} (currently ${selected}; each service start reads it again)`;
+}
+
 async function install(args: string[]): Promise<void> {
   const backend = requireServiceBackend("pi-web install");
   const options = parseInstallOptions(args);
@@ -710,6 +737,8 @@ async function install(args: string[]): Promise<void> {
   console.log(`Running PI WEB ${options.mode} install preflight checks...`);
   console.log(`Service backend: ${backend.label}`);
   console.log(`Service shell: ${describeServiceShell()}`);
+  const piSelection = await describeServicePiSelection(candidate.input.environment);
+  console.log(piSelection);
   const result = await installNativeServiceCandidate(candidate, {
     probe: createNativeServiceAuthoritativeProbe(),
     fileExists: regularFileExists,
@@ -727,6 +756,7 @@ async function install(args: string[]): Promise<void> {
 
   console.log(`\nPI WEB ${options.mode} services are installed and starting.`);
   console.log(`Config: ${configPath}`);
+  console.log(piSelection);
   if (options.mode === "dev") {
     console.log("Open: http://127.0.0.1:8505");
   } else {
@@ -1298,6 +1328,9 @@ async function doctor(context: ReadinessDoctorCommandContext): Promise<void> {
     console.log("  Run `pi-web restart`, then check `pi-web status`.");
   }
 
+  console.log("\nPi support:");
+  for (const line of piSupportCheckLines(runningVersionInfo, PI_CODING_AGENT_VERSION, installedSupportedPiMinimum())) console.log(line);
+
   console.log("\nGeneral login-shell readiness (separate from native-service requirements):");
   const generalReadinessOk = runChecks(generalDoctorChecks());
   printOptionalDoctorChecks();
@@ -1372,9 +1405,11 @@ Usage:
   pi-web update [--yes] [--force]
   pi-web version [--check]
 
-Recommended install:
-  npm install -g @jmfederico/pi-web --allow-scripts=node-pty
-  pi-web install
+Recommended locked install and global npm alternative:
+  https://pi-web.dev/install
+
+Locked updates do not restart services. Run pi-web restart from a host terminal
+when it is safe to interrupt active sessions and terminals.
 
 Development service install from a checkout:
   pi-web install --dev
