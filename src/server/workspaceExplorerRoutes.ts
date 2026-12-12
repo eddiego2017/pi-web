@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import type { WriteWorkspaceFileOptions } from "../shared/apiTypes.js";
 import type { PiWebConfigService } from "./configRoutes.js";
 import type { ProjectService } from "./projects/projectService.js";
+import { moveWorkspaceDirectory } from "./workspaces/directoryMoveService.js";
 import { deleteWorkspaceDirectory, deleteWorkspaceFile, moveWorkspaceFile, readWorkspaceFile, writeWorkspaceFile } from "./workspaces/fileContentService.js";
 import { isAbsoluteishFileSuggestionQuery, listFileSuggestions, listPathSuggestions } from "./workspaces/fileSuggestions.js";
 import { listWorkspaceTree } from "./workspaces/fileTreeService.js";
@@ -87,6 +88,15 @@ export function registerWorkspaceExplorerRoutes(app: FastifyInstance, projects: 
     }
   });
 
+  app.post<{ Params: { projectId: string; workspaceId: string }; Querystring: { fromPath?: string; toPath?: string } }>(`${prefix}/projects/:projectId/workspaces/:workspaceId/directory/move`, async (request, reply) => {
+    try {
+      const context = await resolveWorkspaceContext(projects, workspaces, request.params.projectId, request.params.workspaceId);
+      return await moveWorkspaceDirectory(context.root, request.query.fromPath, request.query.toPath);
+    } catch (error) {
+      return sendWorkspaceRequestError(reply, error, 400);
+    }
+  });
+
   app.route<{ Params: { projectId: string; workspaceId: string }; Querystring: { path?: string; download?: string; showImage?: string } }>({
     method: ["GET", "HEAD"],
     url: `${prefix}/projects/:projectId/workspaces/:workspaceId/file/preview`,
@@ -98,25 +108,26 @@ export function registerWorkspaceExplorerRoutes(app: FastifyInstance, projects: 
       try {
         const context = await resolveWorkspaceContext(projects, workspaces, request.params.projectId, request.params.workspaceId);
         const download = request.query.download === "1" || request.query.download === "true";
+        const head = request.method === "HEAD";
         const preview = await readWorkspaceFilePreview(context.root, request.query.path, await pathAccessForWorkspaceContext(context, options.config), {
           download,
-          head: request.method === "HEAD",
+          head,
           ...(request.headers.range === undefined ? {} : { range: request.headers.range }),
           explicitlyRequestedImage: request.query.showImage === "1",
         });
-        const policy = workspaceFilePreviewResponsePolicy(preview.path, { download });
         if (preview.acceptRanges !== undefined) reply.header("Accept-Ranges", preview.acceptRanges);
         if (preview.contentRange !== undefined) reply.header("Content-Range", preview.contentRange);
         if (preview.statusCode === 416) {
           applyWorkspaceFilePreviewErrorResponsePolicy(reply);
           return await reply.code(416).header("Content-Length", "0").send();
         }
+        const policy = workspaceFilePreviewResponsePolicy(preview.path, { download });
         return await applyWorkspaceFilePreviewResponsePolicy(reply, policy)
           .code(preview.statusCode ?? 200)
           .header("Cache-Control", "private, max-age=3600")
           .header("Content-Length", String(preview.size))
           .header("Last-Modified", new Date(preview.modifiedAt).toUTCString())
-          .send(request.method === "HEAD" ? undefined : preview.body);
+          .send(head ? undefined : preview.body);
       } catch (error) {
         applyWorkspaceFilePreviewErrorResponsePolicy(reply);
         return sendWorkspaceRequestError(reply, error, 400);

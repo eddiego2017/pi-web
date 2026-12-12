@@ -1547,17 +1547,7 @@ export class SessionController {
     }
   }
 
-  async regenerate(message: { entryId?: string }): Promise<void> {
-    if (message.entryId === undefined) return;
-    const entryId = message.entryId;
-    await this.mutateMessageHistory(entryId, (session, leaf, machineId) => this.api.regenerate(session, entryId, leaf, machineId));
-  }
-
   async editMessage(entryId: string, partIndex: number | undefined, text: string): Promise<void> {
-    await this.mutateMessageHistory(entryId, (session, leaf, machineId) => this.api.editMessage(session, entryId, partIndex, text, leaf, machineId));
-  }
-
-  private async mutateMessageHistory(entryId: string, mutate: (session: SessionInfo, leaf: string | null, machineId: string) => Promise<unknown>): Promise<void> {
     const state = this.getState();
     const session = state.selectedSession;
     if (session === undefined || session.archived === true || isClientPendingStartSessionInfo(session)) throw new HistoryActionError("conversationUnavailable");
@@ -1570,7 +1560,7 @@ export class SessionController {
       const result = await this.api.runCommand(session, "/tree", machineId);
       if (result.type !== "tree" || !result.tree.nodes.some((node) => node.id === entryId)) throw new HistoryActionError("messageUnavailable");
       if (!isCurrent()) throw new HistoryActionError("conversationUnavailable");
-      await mutate(session, result.tree.activeLeafId, machineId);
+      await this.api.editMessage(session, entryId, partIndex, text, result.tree.activeLeafId, machineId);
       this.transcripts.discard(machineSessionKey(machineId, session.id));
       if (isCurrent()) await this.refreshSelectedSession(session.id);
     } catch (error) {

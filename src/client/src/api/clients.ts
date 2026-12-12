@@ -29,6 +29,7 @@ import {
   parseModelSelectionResponse,
   parseMcpAuthServersResponse,
   parseSessionModelCatalogResponse,
+  parseMoveWorkspaceDirectoryResponse,
   parseMoveWorkspaceFileResponse,
   parseOAuthFlowState,
   parsePiPackageMutationResponse,
@@ -307,6 +308,14 @@ export const workspacesApi = {
     if (options?.recursive === true) params.set("recursive", "true");
     return request(`${machinePrefix(machineId)}/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/directory?${params.toString()}`, parseDeleteWorkspaceFileResponse, { method: "DELETE" });
   },
+  moveWorkspaceDirectory: (projectId: string, workspaceId: string, fromPath: string, toPath: string, machineId = "local") => {
+    const params = new URLSearchParams({ fromPath, toPath });
+    return request(
+      `${machinePrefix(machineId)}/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/directory/move?${params.toString()}`,
+      parseMoveWorkspaceDirectoryResponse,
+      { method: "POST" },
+    );
+  },
   moveWorkspaceFile: (projectId: string, workspaceId: string, fromPath: string, toPath: string, options?: MoveWorkspaceFileOptions, machineId = "local") => {
     const params = new URLSearchParams({ fromPath, toPath });
     if (options?.createDirs === false) params.set("createDirs", "false");
@@ -400,7 +409,6 @@ export const sessionsApi = {
   commands: (session: SessionRef, machineId = "local") => request(sessionQueryPath(session, "commands", machineId), arrayOf(parseSlashCommand)),
   prompt: (session: SessionRef, text: string, streamingBehavior?: "steer" | "followUp", machineId = "local", attachments?: PromptAttachment[]) => request(sessionPath(session, "prompt", machineId), parseAccepted, { method: "POST", body: sessionBody(session, { text, ...(streamingBehavior === undefined ? {} : { streamingBehavior }), ...(attachments !== undefined && attachments.length > 0 ? { attachments } : {}) }) }),
   saveAttachments: (session: SessionRef, attachments: PromptAttachment[], machineId = "local", folder?: string) => request(sessionPath(session, "attachments", machineId), parseSavedAttachments, { method: "POST", body: sessionBody(session, { attachments, ...(folder === undefined ? {} : { folder }) }) }),
-  regenerate: (session: SessionRef, entryId: string, expectedLeafId: string | null, machineId = "local") => request(sessionPath(session, "regenerate", machineId), parseAccepted, { method: "POST", body: sessionBody(session, { entryId, expectedLeafId }) }),
   editMessage: (session: SessionRef, entryId: string, partIndex: number | undefined, text: string, expectedLeafId: string | null, machineId = "local") => request(sessionPath(session, "message", machineId), parseEdited, { method: "PATCH", body: sessionBody(session, { entryId, ...(partIndex === undefined ? {} : { partIndex }), text, expectedLeafId }) }),
   shell: (session: SessionRef, text: string, machineId = "local") => request(sessionPath(session, "shell", machineId), parseAccepted, { method: "POST", body: sessionBody(session, { text }) }),
   runCommand: (session: SessionRef, text: string, machineId = "local") => request(sessionPath(session, "commands/run", machineId), parseCommandResult, { method: "POST", body: sessionBody(session, { text }) }),

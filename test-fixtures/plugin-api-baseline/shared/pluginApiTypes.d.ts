@@ -155,6 +155,10 @@ export interface DeleteWorkspaceDirectoryOptions {
     /** Remove the directory and its contents. Defaults to false (empty directories only). */
     recursive?: boolean;
 }
+export interface MoveWorkspaceDirectoryResponse {
+    fromPath: string;
+    toPath: string;
+}
 export interface MoveWorkspaceFileOptions {
     createDirs?: boolean;
     overwrite?: boolean;
@@ -203,10 +207,11 @@ export interface WorkspaceTerminalCommandRunHandle extends TerminalCommandRunHan
 }
 export type PiWebServiceComponent = "web" | "sessiond";
 export type PiWebStatusSeverity = "info" | "warning" | "error";
-export type PiWebInstallationKind = "pi-package" | "npm-global" | "local" | "docker" | "unknown";
+export type PiWebInstallationKind = "pi-package" | "npm-global" | "locked" | "local" | "docker" | "unknown";
 export type PiWebDockerMode = "runtime" | "dev";
 export interface PiWebInstallationInfo {
     kind: PiWebInstallationKind;
+    /** Installation location. For locked installs this is the root containing `current` and `releases`. */
     path?: string;
     source?: string;
     scope?: "user" | "project";

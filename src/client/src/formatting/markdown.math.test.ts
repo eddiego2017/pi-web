@@ -65,6 +65,13 @@ it("keeps rejected math source inert after the Markdown sanitizer", () => {
   expect(element.textContent).toContain(source);
 });
 
+it("auto-links workspace files in prose but not inside math", () => {
+  const source = String.raw`Compare $\text{file://./input.txt}$ with file://./output.txt.`;
+  const element = root(toSafeMarkdownHtml(source, workspace));
+  expect(element.querySelector(".katex")).not.toBeNull();
+  expect([...element.querySelectorAll("a")].map((link) => link.getAttribute("data-workspace-file"))).toEqual(["output.txt"]);
+});
+
 it("keeps math alongside workspace image consent, download links and independent code-block policies", () => {
   const source = '$x^2$ ![inside](image.png) ![outside](/tmp/image.png) ![remote](https://example.test/image.png) [download](result.txt)\n\n```text\n$literal$\n```';
   const plain = toSafeMarkdownHtml(source, workspace, "math-policy", false, PLAIN_CODE_BLOCK_POLICY);

@@ -137,7 +137,7 @@ enforced environment > browser-local choice > supported project override
 
 Browser-local choices apply to colour theme, file icon theme, and localization. Project config participates only for supported keys. Environment policy wins over both; it is not a default that projects or browsers can override.
 
-Each declared setting replaces its lower-priority value, including arrays and dictionaries; there is no general recursive merge. The schema declares these namespace leaves: `uploads.defaultFolder`, `attachments.defaultFolder`, `sessionArchive.directory`, `pathAccess.allowedPaths`, and `defaultLocalization.language`, `.formatLocale`, `.timeZone`, `.hourCycle`. Each inherits independently across deployment defaults, writable config, applicable project config, and environment policy. An empty namespace `{}` contributes no overrides; missing leaves inherit.
+Each declared setting replaces its lower-priority value, including arrays and dictionaries; there is no general recursive merge. The schema declares these namespace leaves: `uploads.defaultFolder`, `attachments.defaultFolder`, `sessionArchive.directory`, `sessionArchive.root`, `pathAccess.allowedPaths`, and `defaultLocalization.language`, `.formatLocale`, `.timeZone`, `.hourCycle`. Each inherits independently across deployment defaults, writable config, applicable project config, and environment policy. An empty namespace `{}` contributes no overrides; missing leaves inherit.
 
 Each plugin's `enabled` and each top-level `plugins.<id>.settings.<key>` also resolve independently. An individual array/dictionary-valued setting still replaces entirely, including an explicit empty value. `defaultTheme` remains one atomic, coherent preference; `shortcuts` and deprecated `agent` are also atomic. JSON depth alone does not define a setting. Path additions have the separate composition rules below.
 
@@ -366,6 +366,7 @@ Rows with JSON key `—` are runtime-only environment variables, not config-file
 | Project config version | `version` | — | Project | Project-local only; must be `1` when present | Next project-config read |
 | **Runtime-only environment variables** |  |  |  |  |  |
 | Deployment defaults file path | — | `PI_WEB_DEFAULTS_CONFIG` | Process/env | Optional read-only file; same global schema | Set in both services; restart after env changes |
+| Shared session archive root | `sessionArchive.root` | `PI_WEB_SESSION_ARCHIVE` (JSON `root`) | Global | Not supported locally | Restart all participating session daemons |
 | Global config file path | — | `PI_WEB_CONFIG` (`XDG_CONFIG_HOME` affects the default path) | Process/env | Selects the global config file; not a project config | Restart services/processes after changing env |
 | Managed data directory | — | `PI_WEB_DATA_DIR` | Process/env | Not supported locally | Restart web/API and session daemon |
 | Git hook instance namespace | — | `PI_WEB_INSTANCE_NAMESPACE` | Session daemon env | Not supported locally | Restart session daemon; see [running multiple instances](#git-instance-namespace) |
@@ -404,9 +405,23 @@ Set `sessionArchive.directory` in the global config file to choose where new ses
 
 `PI_WEB_SESSION_ARCHIVE` accepts a JSON object such as `{"directory":"/srv/pi-web/archives"}`. The nonempty `PI_WEB_SESSION_ARCHIVE_DIR` path alias takes precedence over both JSON environment policy and config files; an empty alias is ignored. Relative paths resolve against the process working directory. Use an absolute path for a predictable destination; do not rely on tilde expansion.
 
-Restart the session daemon on the affected machine after changing either value. Only the destination for new archives changes: the index stays at `$PI_WEB_DATA_DIR/archived-sessions.json`, existing records keep their stored paths, and no migration occurs.
+With no `root` configured, changing `directory` only affects new archive files. The index stays at `$PI_WEB_DATA_DIR/archived-sessions.json` and existing records keep their stored paths. Restart the session daemon to apply changes.
 
-Edit the global config file or daemon environment directly. Neither this destination nor the managed data directory is exposed in Settings.
+Edit the global config file or daemon environment directly. Archive paths and the managed data directory are not exposed in Settings.
+
+#### Share an archive between local instances
+
+Keep a separate `PI_WEB_DATA_DIR` for each instance. Give both session daemons the same writable directory on a local filesystem, mounted at the same absolute path. Set `sessionArchive.root` in global config or set this environment override on each daemon:
+
+```sh
+PI_WEB_SESSION_ARCHIVE='{"root":"/shared/pi-web/archive"}'
+```
+
+The root holds `archived-sessions.json`, the archive write lock, and the default `archived-sessions/` directory. Leave `sessionArchive.directory` unset unless both instances can also access the explicit transcript destination at the same path. PI WEB coordinates archive, restore, and delete writes across the daemons. This does not share live sessions or coordinate work on them. Use matching workspace and live session paths if a restored transcript should appear in both stacks.
+
+If a crash leaves an empty `.archive.lock` directory in the root, archive writes time out rather than taking over the lock. Stop **all** daemons using the archive, remove the lock directory, then start them again. Do not remove the lock while a daemon may still be writing.
+
+Upgrade all participating daemons before sharing a store and stop archive writes while moving it. PI WEB does not migrate archives automatically: copy the existing index to the new root and keep the indexed transcript paths accessible to both daemons, or move the files and update their recorded paths together. Restart the daemons to apply the new configuration. Network filesystems and mixed Windows/WSL access to the same store are not covered by this setup.
 
 ### Agent process environment
 
@@ -414,7 +429,7 @@ Agent shells, terminals, and child sessions inherit the daemon environment, incl
 
 `PI_WEB_SESSION=1` marks nested processes. Inherited `PI_WEB_*` values still point to the hosting instance. Use a separate data directory, daemon endpoint, and web port for a second instance. Do not restart the hosting session daemon from inside an active session you need to preserve.
 
-`environmentFacts` includes nesting and deployment guidance in session system prompts by default. Set it to `false`, or use `PI_WEB_ENVIRONMENT_FACTS=false`, to omit that guidance. Restart sessiond after changing it.
+`environmentFacts` includes PI WEB guidance in session system prompts by default, including workspace file links, nesting, and deployment. Set it to `false`, or use `PI_WEB_ENVIRONMENT_FACTS=false`, to omit that guidance. Restart sessiond after changing it.
 
 ### External path access
 
@@ -687,7 +702,7 @@ Restart the session daemon after upgrading to activate the tool and state tracki
 
 Use **Settings → Session daemon → Allow agents to ask questions** to change `askUser` on the selected machine. An environment override makes the toggle read-only.
 
-Agents can ask questions with choices or free-text answers. You may leave questions unanswered; partial submissions are confirmed before sending. Answering or skipping resumes the agent.
+Agents can ask questions with choices or free-text answers. A form can show Markdown context above its questions, such as a proposal to approve; it renders like chat text and stays visible in closed forms. You may leave questions unanswered; partial submissions are confirmed before sending. Answering or skipping resumes the agent.
 
 Forms are saved in the conversation and survive restarts. Only the latest form in the active conversation can be open, and the same rule that clears **Needs input** closes it: answering, skipping, a later message, or an agent reply. Passive entries after the form leave it open. Earlier forms remain expandable for read-only review. Returning the conversation to a question reopens it; archived conversations remain read-only.
 
@@ -792,9 +807,9 @@ Keep the name stable. If you need to retire a name, disable [discovery hooks](#g
 
 #### Desired versus active plugin state
 
-Saving `plugins` config or replacing package files changes **desired** state, not the running server code. A disabled server plugin and its paired UI may remain active until the session daemon restarts. By default, PI WEB withholds a paired UI when its package/settings no longer match the running server code or the server plugin is unhealthy or incompatible.
+Saving `plugins` config or replacing package files changes **desired** state, not the running server code. A disabled server plugin and its paired UI may remain active until the session daemon restarts. Changes that PI WEB can identify as browser-only need only a tab reload. If backend code changes, PI WEB pairs newly built UI with the old backend automatically for local directory installs, but not for distributed packages by default. See [Local plugin development](plugins.md#local-development).
 
-The supported `npm run dev:web` launcher defaults the process-only `PI_WEB_DEV_PLUGIN_PAIRING` flag to `1`, allowing refreshed plugin UI to use the still-running old backend. Set `PI_WEB_DEV_PLUGIN_PAIRING=0` before launching to retain strict pairing. Production and other startup paths stay strict by default. The flag accepts `1`/`true` and `0`/`false` (case-insensitive); invalid values fail web/API startup. This is startup wiring, not a saved `plugins` setting. Mismatch notices remain in the existing restart diagnostics, and backend changes still require a session-daemon restart that interrupts active sessions and terminals. See [Local plugin development](plugins.md#local-development).
+The `npm run dev:web` launcher defaults the process-only `PI_WEB_DEV_PLUGIN_PAIRING` flag to `1`, allowing mixed builds for distributed packages too. Set it to `0` to use the normal distributed-package pairing rules. The flag accepts `1`/`true` and `0`/`false` (case-insensitive); invalid values fail web/API startup. It does not activate backend code or apply settings changes.
 
 **Settings → PI WEB plugins** distinguishes desired from active state and shows failures, compatibility problems, safe mode, and required restarts. If the daemon is unavailable, desired config may still be editable, but active state is unavailable.
 
@@ -806,8 +821,8 @@ Apply changes in this order:
 
 1. Install or update the package on the target machine.
 2. Save desired enablement/settings.
-3. For a browser-only plugin, reload the browser tab.
-4. For a server-backed plugin, manually restart the target session daemon, wait for it, then reload the browser tab.
+3. To apply backend, enablement, or settings changes for a server-backed plugin, manually restart the target session daemon and wait for it.
+4. Reload the browser tab. For [browser-only changes](plugins.md#local-development), this is the only activation step.
 
 > **Manual restart warning:** for the native user service, run `systemctl --user restart pi-web-sessiond` (unit `pi-web-sessiond.service`). Restarting sessiond may interrupt active sessions and runtime ownership. A browser reload, web/UI autoreload, restarting only web/API, and Pi's `/reload` do not activate server-plugin state.
 

@@ -1,4 +1,4 @@
-import { Marked, Renderer, type Token, type Tokens, type TokenizerAndRendererExtension } from "marked";
+import { Marked, Renderer, type Token, type Tokens, type TokenizerAndRendererExtension, type TokenizerExtension } from "marked";
 import type { MarkdownExtensionContribution, MarkdownExtensionToken } from "../../../shared/markdownTypes";
 import { sanitizeKatexHtml, sanitizeMarkdownExtensionHtml } from "./markdownExtensionHtml";
 import { mathExtensions, type ContextualMarkdownExtension } from "./math";
@@ -8,9 +8,14 @@ export interface MarkdownParseResult {
   codeBlocks: readonly Tokens.Code[];
 }
 
+interface MarkdownParseOptions {
+  math?: boolean;
+  inlineTokenizer?: TokenizerExtension | undefined;
+}
+
 export interface MarkdownEngine {
-  /** The caller owns ordinary Markdown HTML policy. Built-in KaTeX is opt-in for chat. */
-  parse(text: string, renderer: Renderer, sanitize: (html: string) => string, options?: { math?: boolean }): MarkdownParseResult;
+  /** The caller owns ordinary Markdown HTML policy, including escaping raw HTML. */
+  parse(text: string, renderer: Renderer, sanitize: (html: string) => string, options?: MarkdownParseOptions): MarkdownParseResult;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -139,11 +144,12 @@ export function createMarkdownEngine(extensions: readonly MarkdownExtensionContr
   });
   const chatContributions = [...mathExtensions.map((extension) => prepare(extension, sanitizeKatexHtml)), ...plugins];
   return {
-    parse(text, renderer, sanitize, { math = false } = {}) {
+    parse(text, renderer, sanitize, { math = false, inlineTokenizer } = {}) {
       const contributions = math ? chatContributions : plugins;
       // A fresh Marked instance keeps its mutable lexer/renderer options local to
       // this call; only bounded extension render memos survive streaming parses.
       const marked = new Marked({ gfm: true, breaks: true, async: false });
+      if (inlineTokenizer !== undefined) marked.use({ extensions: [inlineTokenizer] });
       // Marked writes parser/options onto its renderer. Copy own overrides and
       // retain subclass methods without mutating the caller's renderer instance.
       const callRenderer = Object.assign(new Renderer(), renderer);

@@ -87,7 +87,7 @@ export function chatMessageMetadataLabel(message: ChatLine): string {
   const time = timestamp === undefined ? undefined : formatMessageTimestamp(timestamp);
   const model = chatMessageModelLabel(message);
   const parts = [time, model, message.meta?.thinkingLevel].filter((part): part is string => part !== undefined && part !== "");
-  return parts.length === 0 ? chatTranscriptMessages.t("noMetadata") : localization.list(parts);
+  return parts.length === 0 ? chatTranscriptMessages.t("noMetadata") : parts.join(" · ");
 }
 
 function formatMessageTimestamp(timestamp: string): string | undefined {
@@ -191,7 +191,6 @@ export class ChatView extends LitElement {
   @query(".chat") private chat?: HTMLDivElement;
   @query("pi-web-image-gallery-dialog") private imageGalleryDialog?: ImageGalleryDialog;
   @state() private followingLive = false;
-  @state() private expandedMetaKey: string | undefined;
   private readonly disclosures = new ChatDisclosureController();
   private readonly transientDisclosures = new Map<string, boolean>();
   private readonly scrollFlows = new ChatScrollFlows({
@@ -205,10 +204,11 @@ export class ChatView extends LitElement {
     isLoadingMore: () => this.loadingMore || this.loadMoreRequested,
     canRequestEarlier: () => this.onLoadMore !== undefined,
     requestEarlier: () => { this.requestLoadMore(); },
-    getOpenForm: (kind) => this.renderRoot.querySelector<HTMLElement>(kind === "dialog"
-      ? ".chat > extension-dialog-card.open-dialog-card"
-      : kind === "ask" ? ".chat ask-user-card.open-question-card"
-      : ".chat ask-user-card.open-question-card, .chat > extension-dialog-card.open-dialog-card") ?? undefined,
+    getOpenForm: (kind) => {
+      const ask = ".chat .ask-user-request:has(> ask-user-card.open-question-card)";
+      const dialog = ".chat > extension-dialog-card.open-dialog-card";
+      return this.renderRoot.querySelector<HTMLElement>(kind === "dialog" ? dialog : kind === "ask" ? ask : `${ask}, ${dialog}`) ?? undefined;
+    },
   });
   private lastOpenQuestionId: string | undefined;
   private questionOutcomes = transcriptQuestionOutcomes([]);
@@ -621,11 +621,7 @@ export class ChatView extends LitElement {
         isOpen: (key, defaultOpen) => this.isDisclosureOpen(key, defaultOpen),
         toggle: (key, event, defaultOpen) => { this.onDisclosureToggle(key, event, defaultOpen); },
       },
-      metadata: {
-        expandedKey: this.expandedMetaKey,
-        label: (message) => this.messageMetaLabel(message),
-        expand: (key) => { this.expandedMetaKey = key; },
-      },
+      metadataLabel: (message) => this.messageMetaLabel(message),
       actions: this.messageActionController,
       editing: this.messageEditing,
       openQuestionId: () => this.openQuestion()?.askId,

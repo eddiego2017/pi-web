@@ -15,8 +15,8 @@ export interface PluginLocalization extends LocalizationReader {
     /** Attach live language/catalog updates to a Lit host. */
     controller(host: ReactiveControllerHost): ReactiveController;
 }
-import type { DeleteWorkspaceDirectoryOptions, DeleteWorkspaceFileResponse, FileContentResponse, FileTreeResponse, MachineKind, PluginBackend, PluginPeer, MoveWorkspaceFileOptions, MoveWorkspaceFileResponse, PiWebStatusResponse, PluginCapability, PluginCapabilityProvision, MaintenanceTerminalCommandRun, TerminalCommandRunHandle, WorkspaceTerminalCommandRunHandle, WorkspaceProviderMetadata, WorkspaceRemovalPresentation, WorkspaceTreeMetadataMode, WriteWorkspaceFileOptions, WriteWorkspaceFileResponse } from "./shared/pluginApiTypes.js";
-export type { FileContentMediaType, FileContentResponse, FileTreeEntry, FileTreeResponse, JsonObject, JsonPrimitive, JsonValue, PluginBackend, PluginBackendScope, PluginPeer, PluginPeerRequestOptions, PluginPeerChannelOptions, PluginPeerChannelClose, PluginPeerChannel, MachineKind, PiWebComponentStatus, PiWebRuntimeIdentity, PiWebDockerMode, PiWebInstallationInfo, PiWebInstallationKind, PiWebReleaseStatus, PiWebServiceComponent, PiWebStatusMessage, PiWebStatusResponse, PiWebStatusSeverity, PiWebVersionResponse, PluginCapability, PluginCapabilityProvision, SessionUiMetadata, AnyTerminalCommandRun, MaintenanceTerminalCommandRun, TerminalCommandRun, TerminalCommandRunHandle, WorkspaceTerminalCommandRunHandle, TerminalCommandRunStatus, WorkspaceProviderCapabilities, WorkspaceProviderMetadata, WorkspaceRemovalPresentation, WorkspaceTreeMetadataMode, WriteWorkspaceFileOptions, WriteWorkspaceFileResponse, DeleteWorkspaceDirectoryOptions, DeleteWorkspaceFileResponse, MoveWorkspaceFileOptions, MoveWorkspaceFileResponse, } from "./shared/pluginApiTypes.js";
+import type { DeleteWorkspaceDirectoryOptions, DeleteWorkspaceFileResponse, FileContentResponse, FileTreeResponse, MachineKind, PluginBackend, PluginPeer, MoveWorkspaceDirectoryResponse, MoveWorkspaceFileOptions, MoveWorkspaceFileResponse, PiWebStatusResponse, PluginCapability, PluginCapabilityProvision, MaintenanceTerminalCommandRun, TerminalCommandRunHandle, WorkspaceTerminalCommandRunHandle, WorkspaceProviderMetadata, WorkspaceRemovalPresentation, WorkspaceTreeMetadataMode, WriteWorkspaceFileOptions, WriteWorkspaceFileResponse } from "./shared/pluginApiTypes.js";
+export type { FileContentMediaType, FileContentResponse, FileTreeEntry, FileTreeResponse, JsonObject, JsonPrimitive, JsonValue, PluginBackend, PluginBackendScope, PluginPeer, PluginPeerRequestOptions, PluginPeerChannelOptions, PluginPeerChannelClose, PluginPeerChannel, MachineKind, PiWebComponentStatus, PiWebRuntimeIdentity, PiWebDockerMode, PiWebInstallationInfo, PiWebInstallationKind, PiWebReleaseStatus, PiWebServiceComponent, PiWebStatusMessage, PiWebStatusResponse, PiWebStatusSeverity, PiWebVersionResponse, PluginCapability, PluginCapabilityProvision, SessionUiMetadata, AnyTerminalCommandRun, MaintenanceTerminalCommandRun, TerminalCommandRun, TerminalCommandRunHandle, WorkspaceTerminalCommandRunHandle, TerminalCommandRunStatus, WorkspaceProviderCapabilities, WorkspaceProviderMetadata, WorkspaceRemovalPresentation, WorkspaceTreeMetadataMode, WriteWorkspaceFileOptions, WriteWorkspaceFileResponse, DeleteWorkspaceDirectoryOptions, DeleteWorkspaceFileResponse, MoveWorkspaceDirectoryResponse, MoveWorkspaceFileOptions, MoveWorkspaceFileResponse, } from "./shared/pluginApiTypes.js";
 export type { PluginCatalogV1, PluginCatalogProject, PluginCatalogWorkspace, PluginSessionSnapshot, PluginWorkspaceSelection, PluginSessionSelection, PluginCatalogReadOptions } from "./shared/pluginCatalogTypes.js";
 import type { PluginCatalogV1 } from "./shared/pluginCatalogTypes.js";
 export type { PluginSessionLifecycleV1, PluginSessionLifecycleV2, PluginSessionLifecycleState, PluginSessionLifecycleOptions } from "./shared/pluginSessionLifecycleTypes.js";
@@ -190,7 +190,10 @@ export interface ContentRendererContribution {
     fileExtensions?: readonly string[];
     /** Defaults to manual: render is not called until the user chooses Render. */
     renderMode?: "manual" | "automatic";
-    /** Synchronous Lit template; own async work and activation efficiency in a component and honor signal. */
+    /**
+     * Synchronous Lit template; own async work and activation efficiency in a component and honor signal.
+     * Height reservation uses the same `content-layout-pending` and `content-layout-settled` events as v5.
+     */
     render(input: ContentRendererInput): TemplateResult;
 }
 export interface ContentRendererInputV5 extends ContentRendererInput {
@@ -203,6 +206,19 @@ export interface ContentRendererContributionV5 extends Omit<ContentRendererContr
     title?: string;
     /** Synchronous eligibility; replaces absent selectors or further restricts declared selectors. */
     supports?(request: Readonly<ContentRenderRequest>): boolean;
+    /**
+     * Synchronous Lit template; own async work in a component and honor `signal`.
+     *
+     * A view switch keeps the previous content height so a short loading state
+     * does not move the transcript. Dispatch bubbling, composed
+     * `content-layout-pending` from the preview while its settled size is not yet
+     * in the document, then `content-layout-settled` once that size is committed.
+     * Send pending before the next animation frame after mounting; otherwise the
+     * host releases the hold on that frame. Leaving the view or calling `fail`
+     * also releases it on the next frame, without waiting for settlement. An
+     * aborted render that stays selected and has already reported pending keeps
+     * the hold until it settles, fails, or the reader leaves.
+     */
     render(input: ContentRendererInputV5): TemplateResult;
 }
 export interface TranscriptRendererScope {
@@ -762,11 +778,13 @@ export interface WorkspaceFiles {
      *  Works for local and federated machines. Rejects when the directory does not
      *  exist or cannot be read, matching readFile error behavior. */
     listFiles(path: string): Promise<FileTreeResponse>;
-    /** Write content to a workspace file. Creates intermediate directories by default. */
+    /** Write content to a workspace file. Creates intermediate directories by default.
+     *  A symlink updates its existing target inside the workspace; other links are refused. */
     writeFile(path: string, content: string | Uint8Array, options?: WriteWorkspaceFileOptions): Promise<WriteWorkspaceFileResponse>;
-    /** Delete a file from the workspace. Idempotent — returns { existed: false } if it does not exist. */
+    /** Delete a file or symlink, never a symlink's target. Idempotent — returns { existed: false } if it does not exist. */
     deleteFile(path: string): Promise<DeleteWorkspaceFileResponse>;
-    /** Move or rename a file within the workspace. Default overwrite: false. */
+    /** Move or rename a file or symlink entry within the workspace; a symlink is moved, not its target.
+     *  Default overwrite: false, checked before the rename rather than reserved. */
     moveFile(fromPath: string, toPath: string, options?: MoveWorkspaceFileOptions): Promise<MoveWorkspaceFileResponse>;
 }
 /** Structural workspace-files value supplied by browser API v2 hosts before capability versioning. */
@@ -784,6 +802,10 @@ export interface WorkspaceFilesCapabilityV1 extends WorkspaceFiles {
      *  The workspace root is refused. Symlinks are unlinked without deleting their targets.
      *  A missing entry returns `{ existed: false }`. Feature-detect on older hosts. */
     deleteDirectory?(path: string, options?: DeleteWorkspaceDirectoryOptions): Promise<DeleteWorkspaceFileResponse>;
+    /** Move or rename a directory using workspace-relative paths. Source symlinks are refused.
+     *  The destination parent must exist. An empty destination directory may be replaced.
+     *  Feature-detect on older hosts. */
+    moveDirectory?(fromPath: string, toPath: string): Promise<MoveWorkspaceDirectoryResponse>;
     /** Return a browser-ready URL already resolved by the host for this deployment and machine. */
     previewUrl(path: string, options?: WorkspaceFileReferenceOptions): string;
     /** Return a browser-ready download URL already resolved by the host for this deployment and machine. */

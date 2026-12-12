@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { resizeImage } from "../../piSdk.js";
 import type { ProviderImageMediaStore, StoredImage } from "./mediaStore.js";
 import { createHydratedImageCache, type HydratedImageCache } from "./hydratedImageCache.js";
@@ -11,17 +11,18 @@ vi.mock("../../piSdk.js", async (importOriginal) => {
   return { ...original, resizeImage: vi.fn() };
 });
 
-type Handler = (event: Record<string, unknown>, ctx: ExtensionContext) => unknown;
+type Handler = (event: Record<string, unknown>, ctx: { signal?: AbortSignal }) => unknown;
 
 function registeredExtension(
   store: ProviderImageMediaStore,
   hydratedImageCache: HydratedImageCache = createHydratedImageCache(),
   hydratedImageCoordinator: HydratedImageCoordinator = createHydratedImageCoordinator(),
+  now = () => new Date("2026-07-16T12:00:00.000Z"),
 ): Map<string, Handler[]> {
   const handlers = new Map<string, Handler[]>();
   const extension = createMediaReferenceResourceLoaderOptions({
     mediaStore: store,
-    now: () => new Date("2026-07-16T12:00:00.000Z"),
+    now,
     hydratedImageCache,
     hydratedImageCoordinator,
   }).extensionFactories[0];
@@ -34,7 +35,7 @@ function registeredExtension(
     },
   };
   const factory = typeof extension === "function" ? extension : extension.factory;
-  // eslint-disable-next-line @typescript-eslint/consistent-type-assertions -- minimal registration API stub.
+  // oxlint-disable-next-line typescript/consistent-type-assertions -- Only SDK event registration is needed here.
   void factory(api as unknown as ExtensionAPI);
   return handlers;
 }
@@ -63,14 +64,11 @@ function storedImage(): StoredImage {
   };
 }
 
-// eslint-disable-next-line @typescript-eslint/consistent-type-assertions -- minimal event-hook context stub.
-const ctx = { signal: undefined } as ExtensionContext;
-
 function invoke(
   handlers: Map<string, Handler[]>,
   name: string,
   event: Record<string, unknown>,
-  context: ExtensionContext = ctx,
+  context: { signal?: AbortSignal } = {},
 ): unknown {
   const handler = handlers.get(name)?.[0];
   if (handler === undefined) throw new Error(`missing ${name} handler`);
@@ -148,11 +146,7 @@ describe("PI WEB media reference extension", () => {
   it.each(["turn_end", "agent_before_settle"])("rejects the entire %s draft batch if externalization unexpectedly throws", async (event) => {
     const putImage = vi.fn<ProviderImageMediaStore["putImage"]>();
     const store: ProviderImageMediaStore = { putImage, fetchImage: vi.fn() };
-    const handlers = new Map<string, Handler[]>();
-    const extension = createMediaReferenceResourceLoaderOptions({ mediaStore: store, now: () => { throw new Error("clock failed"); } }).extensionFactories[0];
-    if (extension === undefined || typeof extension === "function") throw new Error("expected named media extension");
-    // eslint-disable-next-line @typescript-eslint/consistent-type-assertions -- minimal registration API stub.
-    await extension.factory({ on: (name: string, handler: Handler) => { handlers.set(name, [handler]); } } as unknown as ExtensionAPI);
+    const handlers = registeredExtension(store, undefined, undefined, () => { throw new Error("clock failed"); });
     const result = await invoke(handlers, event, { entries: [
       { type: "custom", customType: "preserve-only-on-success", data: 1 },
       { type: "custom_message", customType: "image", content: [{ type: "image", data: "QUJD", mimeType: "image/png" }], display: true },
@@ -347,8 +341,8 @@ describe("PI WEB media reference extension", () => {
     const second = registeredExtension(store, cache, coordinator);
     const firstAbort = new AbortController();
     const secondAbort = new AbortController();
-    const firstContext = { ...ctx, signal: firstAbort.signal };
-    const secondContext = { ...ctx, signal: secondAbort.signal };
+    const firstContext = { signal: firstAbort.signal };
+    const secondContext = { signal: secondAbort.signal };
 
     const aborted = invoke(first, "context", { messages: [imageMessage(sha256)] }, firstContext);
     const surviving = invoke(second, "context", { messages: [imageMessage(sha256)] }, secondContext);
