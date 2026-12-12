@@ -1,12 +1,12 @@
 import { readFile } from "node:fs/promises";
-import { tryParseEntry } from "./sessionFileFormat.js";
+import { isRecord, tryParseEntry } from "./sessionFileFormat.js";
 import { clientSessionFirstMessagePreview } from "./clientSessionPreview.js";
 import { mapWithConcurrency } from "../../shared/mapWithConcurrency.js";
 import type { SessionInfo, SessionSearchResponse, SessionSearchResult, SessionSearchStreamEvent } from "../../shared/apiTypes.js";
 import { cwdPathsEqual } from "../workingDirectory.js";
 import type { ArchivedSessionRecord } from "./sessionArchiveStore.js";
 import type { PiSessionListEntry } from "./piSessionService.js";
-import { parseSearchTokens, searchEntries, searchableEntriesFromSession } from "./sessionSearch.js";
+import { messageContentText, parseSearchTokens, searchEntries, searchableEntriesFromSession } from "./sessionSearch.js";
 
 export interface SessionSearchRequest {
   query: string;
@@ -153,7 +153,7 @@ async function searchCandidate(candidate: SearchCandidate, tokens: readonly stri
   };
 }
 
-function parseEntriesSafely(content: string): unknown[] {
+function parseEntriesSafely(content: string): Record<string, unknown>[] {
   const entries: Record<string, unknown>[] = [];
   for (const line of content.split("\n")) {
     const entry = tryParseEntry(line);
@@ -162,7 +162,7 @@ function parseEntriesSafely(content: string): unknown[] {
   return entries;
 }
 
-function sessionInfoFromEntries(entries: readonly unknown[], fallback: SessionInfo): SessionInfo {
+function sessionInfoFromEntries(entries: readonly Record<string, unknown>[], fallback: SessionInfo): SessionInfo {
   let name = fallback.name;
   let messageCount = 0;
   let firstMessage = "";
@@ -170,7 +170,6 @@ function sessionInfoFromEntries(entries: readonly unknown[], fallback: SessionIn
   let lastActivityTime = Date.parse(fallback.modified);
 
   for (const entry of entries) {
-    if (!isRecord(entry)) continue;
     if (entry["type"] === "session") {
       parentSessionPath = typeof entry["parentSession"] === "string" ? entry["parentSession"] : parentSessionPath;
       continue;
@@ -190,31 +189,21 @@ function sessionInfoFromEntries(entries: readonly unknown[], fallback: SessionIn
     if (text !== "") firstMessage = text;
   }
 
-  const session: SessionInfo = {
-    ...fallback,
+  return {
+    id: fallback.id,
+    path: fallback.path,
+    cwd: fallback.cwd,
+    created: fallback.created,
     modified: Number.isNaN(lastActivityTime) ? fallback.modified : new Date(lastActivityTime).toISOString(),
     messageCount: messageCount === 0 ? fallback.messageCount : messageCount,
-    firstMessage: firstMessage === "" ? fallback.firstMessage : firstMessage,
-  };
-  return withSessionInfoOptionals(session, { ...(name === undefined ? {} : { name }), ...(parentSessionPath === undefined ? {} : { parentSessionPath }) });
-}
-
-function withSessionInfoOptionals(session: SessionInfo, optionals: { name?: string; parentSessionPath?: string }): SessionInfo {
-  return {
-    id: session.id,
-    path: session.path,
-    cwd: session.cwd,
-    created: session.created,
-    modified: session.modified,
-    messageCount: session.messageCount,
-    firstMessage: clientSessionFirstMessagePreview(session.firstMessage),
-    ...(session.persisted === undefined ? {} : { persisted: session.persisted }),
-    ...(optionals.name === undefined ? {} : { name: optionals.name }),
-    ...(optionals.parentSessionPath === undefined ? {} : { parentSessionPath: optionals.parentSessionPath }),
-    ...(session.archived === undefined ? {} : { archived: session.archived }),
-    ...(session.archivedAt === undefined ? {} : { archivedAt: session.archivedAt }),
-    ...(session.agentSubsession === undefined ? {} : { agentSubsession: session.agentSubsession }),
-    ...(session.metadata === undefined ? {} : { metadata: session.metadata }),
+    firstMessage: clientSessionFirstMessagePreview(firstMessage === "" ? fallback.firstMessage : firstMessage),
+    ...(fallback.persisted === undefined ? {} : { persisted: fallback.persisted }),
+    ...(name === undefined ? {} : { name }),
+    ...(parentSessionPath === undefined ? {} : { parentSessionPath }),
+    ...(fallback.archived === undefined ? {} : { archived: fallback.archived }),
+    ...(fallback.archivedAt === undefined ? {} : { archivedAt: fallback.archivedAt }),
+    ...(fallback.agentSubsession === undefined ? {} : { agentSubsession: fallback.agentSubsession }),
+    ...(fallback.metadata === undefined ? {} : { metadata: fallback.metadata }),
   };
 }
 
@@ -267,18 +256,4 @@ function archivedCandidate(record: ArchivedSessionRecord): SearchCandidate | und
     filePath,
     modifiedTime: Number.isNaN(modifiedTime) ? 0 : modifiedTime,
   };
-}
-
-function messageContentText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  const parts: string[] = [];
-  for (const part of content) {
-    if (isRecord(part) && part["type"] === "text" && typeof part["text"] === "string") parts.push(part["text"]);
-  }
-  return parts.join(" ");
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
 }

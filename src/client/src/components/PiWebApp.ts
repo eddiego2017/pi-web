@@ -833,10 +833,14 @@ export class PiWebApp extends LitElement {
     this.cancelSelectedChatLoad();
     this.cancelWorkspaceDeletionRefresh();
     this.clearPendingRemoteRouteRestore();
+    this.resetSessionSearch();
+    super.disconnectedCallback();
+  }
+
+  private resetSessionSearch(): void {
     for (const controller of this.sessionSearchControllers) controller.abort();
     this.sessionSearchControllers.clear();
     this.sessionTitleCache.clear();
-    super.disconnectedCallback();
   }
 
   private setState(patch: Partial<AppState>) {
@@ -847,17 +851,9 @@ export class PiWebApp extends LitElement {
     if (!patchChangesState(this.state, patch)) return;
     const previous = this.state;
     this.state = { ...this.state, ...patch };
-    if (selectedMachineId(previous) !== selectedMachineId(this.state)) {
-      this.state = { ...this.state, sessionSearchDialogOpen: false };
-      for (const controller of this.sessionSearchControllers) controller.abort();
-      this.sessionSearchControllers.clear();
-      this.sessionTitleCache.clear();
-    }
-    if (previous.sessionSearchDialogOpen && !this.state.sessionSearchDialogOpen) {
-      for (const controller of this.sessionSearchControllers) controller.abort();
-      this.sessionSearchControllers.clear();
-      this.sessionTitleCache.clear();
-    }
+    const machineChanged = selectedMachineId(previous) !== selectedMachineId(this.state);
+    if (machineChanged) this.state = { ...this.state, sessionSearchDialogOpen: false };
+    if (machineChanged || (previous.sessionSearchDialogOpen && !this.state.sessionSearchDialogOpen)) this.resetSessionSearch();
     const pending = this.pendingProjectNavigation;
     if (pending?.seq === this.navigationSelectionSeq && !pending.cancelled && pending.target === undefined
       && previous.isLoadingWorkspaces && !this.state.isLoadingWorkspaces && this.state.workspaceResolution !== undefined) {
@@ -2804,10 +2800,9 @@ export class PiWebApp extends LitElement {
 
   private applyAppTabsState(state: AppTabsState): void {
     if (this.activeAppTabId !== state.activeTabId) {
-      for (const controller of this.sessionSearchControllers) controller.abort();
-      this.sessionSearchControllers.clear();
-      this.sessionTitleCache.clear();
-      this.setState({ sessionSearchDialogOpen: false });
+      // A result can still be resolving its workspace after the finder closes.
+      if (this.state.sessionSearchDialogOpen) this.setState({ sessionSearchDialogOpen: false });
+      else this.resetSessionSearch();
     }
     this.appTabs = state.tabs;
     this.activeAppTabId = state.activeTabId;
@@ -2833,9 +2828,11 @@ export class PiWebApp extends LitElement {
     this.applyAppTabsState(this.appTabStore.updateSession(selectedMachineId(this.state), session.id, { ...sessionInfoPatch(session), unavailable: undefined }));
   }
 
-  private createBlankAppTab(): void {
-    if (this.activeAppTabId !== "") this.replaceActiveAppTabFromState();
-    this.applyAppTabsState(this.appTabStore.create(blankAppTabLocationFromState(this.state, this.currentContributionQueryForState())));
+  private createBlankAppTab(mode: "append" | "replaceAll" = "append"): void {
+    if (mode === "replaceAll") this.appTabSelectionSeq += 1;
+    else if (this.activeAppTabId !== "") this.replaceActiveAppTabFromState();
+    const location = blankAppTabLocationFromState(this.state, this.currentContributionQueryForState());
+    this.applyAppTabsState(mode === "replaceAll" ? this.appTabStore.replaceAll(location) : this.appTabStore.create(location));
     this.openSessionsDialogOpen = false;
     this.sessions.deselectSession({ updateUrl: false });
     this.setState({ mainView: "chat" });
@@ -2939,8 +2936,7 @@ export class PiWebApp extends LitElement {
       if (tab.machineId !== machineId || tab.sessionId !== previousSessionId) continue;
       const previousKey = appTabSessionUiKey(tab.id, machineId, previousSessionId);
       const nextKey = appTabSessionUiKey(tab.id, machineId, session.id);
-      moveDraft(previousKey, nextKey);
-      moveStagedAttachments(previousKey, nextKey);
+      moveAppTabDraft(previousKey, nextKey);
     }
     this.applyAppTabsState(this.appTabStore.replaceSession(machineId, previousSessionId, session));
   }
@@ -2964,20 +2960,6 @@ export class PiWebApp extends LitElement {
       return;
     }
     this.createBlankAppTab();
-  }
-
-  private closeAllAppTabs(): void {
-    this.appTabSelectionSeq += 1;
-    this.replaceAllAppTabsWithBlank();
-  }
-
-  private replaceAllAppTabsWithBlank(): void {
-    this.applyAppTabsState(this.appTabStore.replaceAll(blankAppTabLocationFromState(this.state, this.currentContributionQueryForState())));
-    this.openSessionsDialogOpen = false;
-    this.sessions.deselectSession({ updateUrl: false });
-    this.setState({ mainView: "chat" });
-    if (this.appShell.isMobileNavigationLayout) this.openNavigationSection("sessions");
-    this.updateUrl({ replace: true });
   }
 
   private async focusNavigationTarget(target: NavigationFocusTarget, shouldComplete: () => boolean = () => true): Promise<void> {
@@ -5043,7 +5025,7 @@ export class PiWebApp extends LitElement {
         .onSelect=${(tab: AppTab) => { void this.selectAppTab(tab); }}
         .onCloseTab=${(tab: AppTab) => { void this.closeAppTab(tab); }}
         .onNewTab=${() => { this.createBlankAppTab(); }}
-        .onCloseAll=${() => { this.closeAllAppTabs(); }}
+        .onCloseAll=${() => { this.createBlankAppTab("replaceAll"); }}
         .onCancel=${() => { this.openSessionsDialogOpen = false; }}
       ></open-sessions-dialog>
     `;

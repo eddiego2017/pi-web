@@ -30,12 +30,12 @@ afterEach(async () => {
 });
 
 describe("PiWebApp cross-device app-tab wiring", () => {
-  it("cancels finder work when switching tabs without closing unrelated overlays", async () => {
+  it.each([true, false])("cancels finder work on tab switch without closing unrelated overlays (finder open: %s)", async (sessionSearchDialogOpen) => {
     const app = await createApp();
     const first = tab("first", "one");
     const second = tab("second", "one");
     applyAppTabsState(app, { tabs: [first, second], activeTabId: first.id });
-    Reflect.set(app, "state", { ...initialAppState(), sessionSearchDialogOpen: true, actionPaletteOpen: true });
+    Reflect.set(app, "state", { ...initialAppState(), sessionSearchDialogOpen, actionPaletteOpen: true });
     const controller = new AbortController();
     const controllers = new Set([controller]);
     Reflect.set(app, "sessionSearchControllers", controllers);
@@ -50,8 +50,7 @@ describe("PiWebApp cross-device app-tab wiring", () => {
   it("moves each tab's draft and staged attachments when a session identity is replaced", async () => {
     const app = await createApp();
     selectSessionState(app);
-    const store: unknown = Reflect.get(app, "appTabStore");
-    if (!(store instanceof AppTabStore)) throw new Error("Missing app tab store");
+    const store = appTabStore(app);
     store.create(location("one"));
     store.create(location("one"));
     const state = store.state();
@@ -213,19 +212,18 @@ describe("PiWebApp cross-device app-tab wiring", () => {
   });
 
   it("does not write a replacement tab when a remote update removes every tab", async () => {
+    const api = mockSharedTabs([tab("active", "one")]);
     const app = await createApp();
-    const active = tab("active", "one");
-    applyAppTabsState(app, { tabs: [active], activeTabId: active.id });
-    const replaceAllAppTabsWithBlank = vi.fn();
-    const deselectSession = vi.fn();
-    if (!Reflect.set(app, "replaceAllAppTabsWithBlank", replaceAllAppTabsWithBlank)) throw new Error("Could not replace blank-tab boundary");
-    const sessions: unknown = Reflect.get(app, "sessions");
-    if (typeof sessions !== "object" || sessions === null || !Reflect.set(sessions, "deselectSession", deselectSession)) throw new Error("Could not replace session boundary");
+    const store = appTabStore(app);
+    await store.refresh();
+    selectSessionState(app);
 
-    await applyExternalAppTabsChange(app, { tabs: [], activeTabId: "" });
+    api.publish([]);
+    await store.refresh();
 
-    expect(replaceAllAppTabsWithBlank).not.toHaveBeenCalled();
-    expect(deselectSession).toHaveBeenCalledOnce();
+    expect(store.state()).toEqual({ tabs: [], activeTabId: "" });
+    expect(appState(app).selectedSession).toBeUndefined();
+    expect(api.replace).not.toHaveBeenCalled();
   });
 });
 
