@@ -1,6 +1,6 @@
 import { argumentSummaryPresentation, summarizeArgs } from "./chatPresentation";
 import { sessionMessagePresentation } from "./chatSessionMessages";
-import { trailingTranscriptQuestion } from "./chatQuestions";
+import { needsConversationBoundary } from "./chatQuestions";
 import { ASK_USER_ANSWERS_CUSTOM_TYPE } from "../../shared/apiTypes";
 import { chatMediaFromToolDetails } from "../../shared/chatMedia";
 import { parseImageMediaReferences } from "../../shared/mediaReferences";
@@ -14,10 +14,9 @@ export function normalizeMessages(messages: unknown[]): ChatLine[] {
   const lines: ChatLine[] = [];
   for (const message of messages) {
     const normalized = normalizeMessage(message);
-    if (normalized.every((line) => line.parts.length === 0) && trailingTranscriptQuestion(lines) !== undefined) {
+    if (normalized.every((line) => line.parts.length === 0) && needsConversationBoundary(lines)) {
       const emptyLine = normalized[0] ?? withMessageMeta({ role: normalizeRole(getString(message, "role")), parts: [] }, message);
       if (emptyLine.role === "user" || emptyLine.role === "assistant" || emptyLine.role === "tool" || emptyLine.role === "skill") {
-        // Even a non-visible conversation entry closes the preceding question.
         lines.push({ ...emptyLine, parts: [{ type: "empty" }] });
         continue;
       }
@@ -406,9 +405,8 @@ function coalesceToolExecutions(lines: ChatLine[]): ChatLine[] {
         const target = part.toolCallId === undefined ? undefined : pendingTools.get(part.toolCallId);
         if (target !== undefined && mergeToolResultInto(result, target, part, line.meta, line.entryId)) {
           pendingTools.delete(part.toolCallId ?? "");
-          // Coalescing must not erase a later conversation entry and reopen an
-          // earlier question. The question itself always stays at result position.
-          if (trailingTranscriptQuestion(result) !== undefined
+          // Coalescing updates an earlier card, but the result is a new entry.
+          if (needsConversationBoundary(result)
             && !line.parts.some((item) => item.type === "askUserQuestion" || item.type === "askUserRecord")) {
             passthroughParts.push({ type: "toolResultBoundary", ...(part.toolCallId === undefined ? {} : { toolCallId: part.toolCallId }) });
           }

@@ -5,6 +5,7 @@ import type { DisplayedMessageActionContext, MessageActionContext } from "../../
 import * as clipboard from "../clipboard";
 import { api, type SessionInfo, type SessionTranscriptSnapshot, type SessionTreeNavigateResult } from "../api";
 import { initialAppState, type AppState } from "../appState";
+import { normalizeMessages } from "../chatMessages";
 import { SessionController } from "../controllers/sessionController";
 import { PluginRegistry } from "../plugins/registry";
 import { machineSessionKey } from "../machineKeys";
@@ -86,6 +87,51 @@ it("connects public plugin callbacks and core history actions to the app's scope
   received?.prompt.setChip?.({ id: "note", label: "Later", text: "Captured" });
   expect(registry.promptChips.list({ machineId: "local", sessionId: "other" })).toEqual([]);
   expect(registry.promptChips.list({ machineId: "local", sessionId: session.id })).toMatchObject([{ label: "Later" }]);
+});
+
+it("continues a partial failure on the initiating machine, locks while pending and rechecks stale clicks", async () => {
+  const { app, state, renderChat } = await setupChat(normalizeMessages([
+    { role: "assistant", entryId: "old", content: "Earlier" },
+    { role: "assistant", entryId: "last", content: "Partial", stopReason: "error", errorMessage: "Interrupted" },
+    { role: "system", entryId: "notice", content: "Notice" },
+  ]));
+  const remote: AppState = { ...state, selectedMachine: { id: "remote", name: "Remote", kind: "remote", createdAt: "now", updatedAt: "now" } };
+  Reflect.set(app, "state", remote);
+  Reflect.set(app, "readyChatIdentity", JSON.stringify(["remote", session.id, session.cwd]));
+  const container = document.createElement("div");
+  document.body.append(container);
+  render(renderChat.call(app, remote, session), container);
+  const view = container.querySelector<ChatView>("chat-view");
+  if (view === null) throw new Error("Expected chat view");
+  await view.updateComplete;
+  const response = deferred<Response>();
+  const fetch = vi.fn<typeof globalThis.fetch>().mockReturnValueOnce(response.promise);
+  vi.stubGlobal("fetch", fetch);
+  expect(view.renderRoot.querySelectorAll('[aria-label="Continue response"]')).toHaveLength(1);
+  const button = actionButton(view, "Continue response");
+  button.click();
+  button.click();
+  await view.updateComplete;
+  expect(button.disabled).toBe(true);
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/\/api\/machines\/remote\/sessions\/session-1\/continue$/u),
+    expect.objectContaining({ method: "POST", body: JSON.stringify({ cwd: session.cwd, entryId: "last" }) }));
+  response.resolve(new Response(JSON.stringify({ error: "Entry changed" }), { status: 409 }));
+  await vi.waitFor(() => { expect(button.disabled).toBe(false); });
+  expect(view.renderRoot.querySelector('[role="alert"]')?.textContent).toContain("Entry changed");
+
+  Reflect.set(app, "state", { ...remote, messages: [...remote.messages, ...normalizeMessages([{ role: "user", content: "Next" }])] });
+  button.click();
+  await view.updateComplete;
+  await vi.waitFor(() => { expect(button.disabled).toBe(false); });
+  expect(fetch).toHaveBeenCalledTimes(1);
+
+  Reflect.set(app, "state", remote);
+  fetch.mockResolvedValueOnce(new Response(JSON.stringify({ accepted: true })));
+  button.click();
+  await view.updateComplete;
+  await vi.waitFor(() => { expect(button.disabled).toBe(false); });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(view.renderRoot.querySelector('[role="alert"]')).toBeNull();
 });
 
 it("dispatches exact displayed slices through plugins, including streaming messages and shared entry IDs", async () => {

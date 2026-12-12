@@ -7,6 +7,7 @@ export interface ChatMessageActionContext {
   sessionId: string;
   connected: boolean;
   actions: readonly RegisteredMessageAction[];
+  tailEntryId?: string | undefined;
   availability?: Omit<MessageActionAvailabilityContext, "message"> | undefined;
   onEntry?: ((input: MessageActionAvailabilityContext, actionId: string) => Promise<MessageActionResult>) | undefined;
   onDisplay?: ((input: DisplayedMessageActionAvailabilityContext, actionId: string) => Promise<MessageActionResult>) | undefined;
@@ -32,7 +33,7 @@ export class ChatMessageActionController {
 
   available(source: ChatLine, displayed: ChatLine, includeEntryActions: boolean) {
     const context = this.context();
-    return context.availability === undefined ? [] : this.availability.get(source, context.actions, context.availability, displayed, includeEntryActions)
+    return context.availability === undefined ? [] : this.availability.get(source, context.actions, context.availability, displayed, includeEntryActions, context.tailEntryId)
       .filter(({ action }) => action.target === "display" ? context.onDisplay !== undefined : context.onEntry !== undefined);
   }
 

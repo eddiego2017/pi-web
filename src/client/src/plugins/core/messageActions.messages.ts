@@ -4,6 +4,7 @@ export default {
   fork: message("Clone session from this message", "Message history action title"),
   confirmFork: message("Are you sure you want to fork this session?", "Native confirmation before cloning session history"),
   back: message("Go back to this message", "Message history rewind action title"),
+  continueResponse: message("Continue response", "Ask the assistant to continue its latest reply in a new turn"),
   copy: message("Copy message", "Copy original message text to the clipboard"),
   copyRole: message<{ role: string }>("{role, select, user {Copy user message} assistant {Copy assistant message} other {Copy message}}", "Copy action accessible name, including message role"),
   copied: message("Copied", "Temporary successful clipboard feedback"),

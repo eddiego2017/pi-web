@@ -1,5 +1,6 @@
 import type { DisplayedMessageActionAvailabilityContext, DisplayedMessageActionMessage, MessageActionAvailabilityContextV5 as MessageActionAvailabilityContext, MessageActionContribution, MessageActionMessageV5 as MessageActionMessage } from "../../../plugin-api";
 import { chatFallbackParts, type ChatLine, type ChatPart } from "../chatTypes";
+import { conversationTail } from "../chatQuestions";
 import type { WorkspacePluginBinding } from "./types";
 
 export type RegisteredMessageAction = MessageActionContribution & {
@@ -13,10 +14,21 @@ export interface AvailableMessageAction {
   readonly ariaLabel: string;
 }
 
-export function messageActionMessage(message: ChatLine, role = message.role): MessageActionMessage | undefined {
+/** A failed reply's system diagnostic shares its entry ID. A standalone
+ * diagnostic, tool result or uncommitted line must not expose an older reply. */
+export function conversationTailEntryId(messages: readonly ChatLine[]): string | undefined {
+  const tail = conversationTail(messages);
+  if (tail?.role === "assistant" || tail?.role === "system") return tail.entryId;
+  return undefined;
+}
+
+export type EntryActionMessage = MessageActionMessage & { readonly isConversationTail?: true };
+
+export function messageActionMessage(message: ChatLine, role = message.role, tailEntryId?: string): EntryActionMessage | undefined {
   if (message.entryId === undefined) return undefined;
   return Object.freeze({
     entryId: message.entryId,
+    ...(message.role === "assistant" && message.entryId === tailEntryId ? { isConversationTail: true as const } : {}),
     ...(message.parts.some((part) => part.type === "askUserQuestion") ? { isQuestion: true } : {}),
     role,
     text: originalTexts(message.parts).join("\n\n"),
@@ -68,6 +80,7 @@ export class MessageActionAvailabilityCache {
     context: Omit<MessageActionAvailabilityContext, "message">,
     displayed: ChatLine = message,
     includeEntryActions = true,
+    tailEntryId?: string,
   ): readonly AvailableMessageAction[] {
     const inputs = JSON.stringify([context.machine, context.session]);
     if (inputs !== this.inputs || actions.length !== this.actions.length || actions.some((action, index) => action !== this.actions[index])) {
@@ -79,11 +92,11 @@ export class MessageActionAvailabilityCache {
     // Include canonical status: another slice can take ownership of entry actions
     // without changing this source or displayed snapshot during a stream update.
     const snapshot = displayedMessageActionMessage(displayed);
-    const key = JSON.stringify([snapshot.role, snapshot.text, includeEntryActions]);
+    const key = JSON.stringify([snapshot.role, snapshot.text, includeEntryActions, tailEntryId !== undefined && message.entryId === tailEntryId]);
     const slices = this.messages.get(message) ?? new Map<string, readonly AvailableMessageAction[]>();
     const cached = slices.get(key);
     if (cached !== undefined) return cached;
-    const entry = includeEntryActions ? messageActionMessage(message, displayed.role) : undefined;
+    const entry = includeEntryActions ? messageActionMessage(message, displayed.role, tailEntryId) : undefined;
     const result = actions.flatMap((action) => action.target === "display"
       ? availableDisplayedMessageActions([action], { ...context, message: snapshot })
       : entry === undefined ? [] : availableMessageActions([action], { ...context, message: entry }));

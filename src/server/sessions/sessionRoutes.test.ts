@@ -1026,6 +1026,11 @@ describe("session routes", () => {
 
     try {
       const requestCwd = resolve("/repo");
+      const url = "/sessions/session-1/continue";
+      expect((await routeApp.inject({ method: "POST", url, payload: { cwd: requestCwd } })).statusCode).toBe(400);
+      const response = await routeApp.inject({ method: "POST", url, payload: { cwd: requestCwd, entryId: "a1" } });
+      expect(response.json()).toEqual({ accepted: true });
+      expect(routeService.continueResponse).toHaveBeenCalledExactlyOnceWith({ id: "session-1", cwd: requestCwd }, "a1");
       const regenerateResponse = await routeApp.inject({ method: "POST", url: "/sessions/session-1/regenerate", payload: { cwd: requestCwd, entryId: "assistant-1", expectedLeafId: "leaf-1" } });
       const editResponse = await routeApp.inject({ method: "PATCH", url: "/sessions/session-1/message", payload: { cwd: requestCwd, entryId: "assistant-1", partIndex: 2, text: "updated", expectedLeafId: "leaf-1" } });
 
@@ -1768,6 +1773,8 @@ class CapturingRouteSessionService implements SessionRouteService {
     this.searchCalls.push(request);
     return routeSearchStream();
   }
+
+  readonly continueResponse = vi.fn<(lookup: SessionRouteRef, entryId: string) => Promise<void>>(() => Promise.resolve());
 
   regenerate(lookup: SessionRouteRef, entryId: string, expectedLeafId: string | null) {
     this.regenerateCalls.push({ lookup, entryId, expectedLeafId });

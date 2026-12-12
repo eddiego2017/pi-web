@@ -270,7 +270,7 @@ describe("plugin-defined transcript message actions", () => {
     ]);
     expect(Array.from(thinking.querySelectorAll<HTMLButtonElement>(".msg-action"), (action) => action.title)).toEqual(["Inspect slice"]);
     expect(Array.from(reply.querySelectorAll<HTMLButtonElement>(".msg-action"), (action) => action.title)).toEqual([
-      "Clone session from this message", "Go back to this message", "Copy message", "Inspect slice",
+      "Clone session from this message", "Go back to this message", "Continue response", "Copy message", "Inspect slice",
     ]);
     for (const label of ["Clone session from this message", "Go back to this message"]) {
       expect(buttons(view).filter((action) => action.getAttribute("aria-label") === label)).toHaveLength(1);
@@ -359,6 +359,41 @@ describe("plugin-defined transcript message actions", () => {
     await vi.advanceTimersByTimeAsync(400);
     await settle(view);
     expect(button(view, "Copy assistant message").title).toBe("Copy message");
+  });
+
+  it("moves Continue with the conversational tail, including interrupted replies but not textless failures", async () => {
+    const { view } = await mount();
+    const actions = () => buttons(view).filter((action) => action.title === "Continue response");
+    const partial = normalizeMessages([{ role: "assistant", entryId: "partial", content: "unfinished", stopReason: "aborted" }]);
+    view.messages = partial;
+    await settle(view);
+    expect(actions()).toHaveLength(1);
+    for (const next of [
+      { role: "assistant", entryId: "empty", content: [], stopReason: "aborted" },
+      { role: "assistant", entryId: "thought", content: [{ type: "thinking", thinking: "hmm" }] },
+      { role: "assistant", content: "not yet saved" },
+      { role: "user", entryId: "request", content: "next" },
+      { role: "toolResult", entryId: "result", toolName: "read", content: "done" },
+    ]) {
+      view.messages = normalizeMessages([...partial, next]);
+      await settle(view);
+      expect(actions(), next.role).toHaveLength(0);
+    }
+    // Reuse the exact source line so the availability cache has to retire the action.
+    view.messages = [...partial, ...normalizeMessages([{ role: "assistant", entryId: "error", stopReason: "error", content: [] }])];
+    await settle(view);
+    expect(actions()).toHaveLength(0);
+    view.messages = partial;
+    for (const flags of [{ busy: true }, { archived: true }, { pending: true }]) {
+      view.messageActionContext = { ...base, session: { ...base.session, ...flags } };
+      await settle(view);
+      expect(actions()).toHaveLength(0);
+    }
+    view.messageActionContext = base;
+    view.messageTotal = 2;
+    view.messageEnd = 1;
+    await settle(view);
+    expect(actions()).toHaveLength(0);
   });
 
   it("has no built-in Copy fallback when the contribution is absent", async () => {
