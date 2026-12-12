@@ -74,6 +74,7 @@ import { loadEffectiveProjectAttachmentsConfig } from "../workspaces/projectPiWe
 import type { PiWebConfigService } from "../configRoutes.js";
 import { parsePromptAttachments } from "../../shared/promptAttachments.js";
 import type { MediaStore } from "../media/mediaStore.js";
+import { continuationContext, continuationRequest } from "./responseContinuation.js";
 import { createMediaReferenceResourceLoaderOptions, externalizeInlineImage } from "../media/mediaReferenceExtension.js";
 import { imageMediaReferenceMarkdown } from "../../shared/mediaReferences.js";
 import { ASK_USER_ANSWERS_CUSTOM_TYPE, SESSION_TREE_CUSTOM_INSTRUCTIONS_MAX_LENGTH, SESSION_UNREAD_LIMIT } from "../../shared/apiTypes.js";
@@ -1104,7 +1105,7 @@ function createDefaultRuntimeFactory(
       resourceLoaderOptions: {
         ...resourceLoaderOptions, eventBus,
         extensionFactories: [
-          ...builtinFactories, sessionDispatch, ...(subsessions === undefined ? [] : [createSubsessionCompletionDelivery(subsessions)]),
+          ...builtinFactories, sessionDispatch, continuationContext, ...(subsessions === undefined ? [] : [createSubsessionCompletionDelivery(subsessions)]),
           ...extensionFactories, ...(mediaReferences?.extensionFactories ?? []),
         ],
         ...(mediaReferences === undefined ? {} : { extensionsOverride: mediaReferences.extensionsOverride }),
@@ -3678,6 +3679,27 @@ export class PiSessionService implements SessionRouteService {
     const active = await this.getActive(ref);
     if (this.messageEdits.has(active.runtime.session.sessionId)) throw new Error("Stop current session activity before running a command");
     return this.commandService.run(active.runtime.session.sessionId, text);
+  }
+
+  async continueResponse(ref: PiSessionRef, entryId: string): Promise<void> {
+    const busy = "Stop current session activity before continuing";
+    if (this.isTreeExclusiveSessionIdentityActive(ref.id)) throw new Error(busy);
+    await this.assertWritable(ref);
+    const session = await this.getOrOpen(ref);
+    if (this.hasActiveWork(session)) throw new Error(busy);
+    await this.assertHistoryMutationLeaf(session, session.sessionManager.getLeafId());
+    // Another submission may have started during the disk read. Reserve the
+    // session synchronously, but do not hold a tree lock for the model turn.
+    if (this.hasActiveWork(session)) throw new Error(busy);
+    const request = continuationRequest(session.sessionManager.getBranch(), entryId);
+    this.beginSessionEntryMutation(session, "continue a response");
+    this.publishActivity(session, { kind: "promptAccepted" }, "active");
+    void session.sendCustomMessage(request, { triggerTurn: true }).catch((error: unknown) => {
+      if (!this.isCurrentActiveSession(session)) return;
+      const message = error instanceof Error ? error.message : String(error);
+      this.publishActivity(session, { kind: "error" }, "error", message);
+      this.events.publish(session.sessionId, { type: "session.error", message });
+    }).finally(() => { this.endSessionEntryMutation(session); });
   }
 
   async regenerate(ref: PiSessionRef, assistantEntryId: string, expectedLeafId: string | null): Promise<SessionRegenerateResponse> {

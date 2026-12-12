@@ -73,7 +73,7 @@ import { addThemeStylesheets } from "../plugins/styleSources";
 import { loadExternalPlugins, type ExternalPluginLoadResult } from "../plugins/external";
 import { publicPluginSelection, publicPluginSession } from "../plugins/publicContext";
 import type { DisplayedMessageActionAvailabilityContext, MachineLifecycle, RestartRequest, RestartResult, RestartServices, MessageActionAvailabilityContext, MessageActionContext, MessageActionResult } from "../../../plugin-api";
-import { messageActionMessage } from "../plugins/messageActions";
+import { conversationTailEntryId, messageActionMessage } from "../plugins/messageActions";
 import { createPluginProjects } from "../plugins/projects";
 import { REQUIRED_TERMINAL_PLUGIN_ID, type TerminalPluginMode } from "../../../shared/requiredTerminalPlugin";
 import { PluginRegistry, installApplicationPanelScope, installPluginRuntimeScope, installSessionLabelScope, installWorkspaceLabelScope, installWorkspacePanelScope, type BrowserPluginLifecyclePhase, type PluginRegistrationFailure } from "../plugins/registry";
@@ -4840,9 +4840,18 @@ export class PiWebApp extends LitElement {
   private readonly handleMessageAction = async (target: MessageActionAvailabilityContext, actionId: string): Promise<MessageActionResult> => {
     const state = this.state;
     const context = this.messageActionContext(state);
-    if (context?.machine.id !== target.machine.id || context.session.id !== target.session.id) return;
-    const message = state.messages.find((item) => item.entryId === target.message.entryId);
-    const snapshot = message === undefined ? undefined : messageActionMessage(message, target.message.role);
+    if (context?.machine.id !== target.machine.id || context.session.id !== target.session.id || context.session.cwd !== target.session.cwd) return;
+    const tailEntryId = this.readyChatIdentity === selectedChatIdentity(state) && state.messagePageEnd >= state.messagePageTotal
+      && state.sessionLoadError === undefined && state.activity?.phase !== "active"
+      && (state.clientQueuedSessionMessages[context.session.id]?.length ?? 0) === 0
+      && this.messageRevertTarget === undefined && this.queuedMessageActionTarget === undefined
+      ? conversationTailEntryId(state.messages) : undefined;
+    // A tool call can precede the assistant's text within the same durable entry.
+    const reply = target.message.entryId === tailEntryId && target.message.role === "assistant"
+      ? state.messages.find((item) => item.entryId === tailEntryId && item.role === "assistant" && item.parts.some((part) => part.type === "text" && part.text.trim() !== ""))
+      : undefined;
+    const source = reply ?? state.messages.find((item) => item.entryId === target.message.entryId);
+    const snapshot = source === undefined ? undefined : messageActionMessage(source, target.message.role, tailEntryId);
     if (snapshot === undefined) return;
     const input = { ...context, message: snapshot };
     return this.plugins.runMessageAction(actionId, input, (binding): MessageActionContext => {

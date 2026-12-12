@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ASK_USER_ANSWERS_CUSTOM_TYPE, type AskUserOutcome, type AskUserRequest } from "../../shared/apiTypes";
 import { groupChatMessages } from "./chatGroups";
 import { normalizeMessages, textMessage } from "./chatMessages";
-import { openTranscriptQuestion, transcriptQuestionOutcomes } from "./chatQuestions";
+import { conversationTail, openTranscriptQuestion, transcriptQuestionOutcomes } from "./chatQuestions";
 import { applyTranscriptEvent, seedStreamingPartial, seedStreamingSnapshot } from "./chatTranscript";
 import type { ChatLine } from "./components/shared";
 
@@ -429,6 +429,15 @@ describe("applyTranscriptEvent", () => {
     const groups = groupChatMessages(live);
     expect(groups.map((group) => group.kind)).toEqual(["group", "message", "message", "group"]);
     expect(groups.at(-1)).toMatchObject({ kind: "group", messages: [{ message: { role: "tool" } }, { message: { role: "tool" } }] });
+  });
+
+  it("supersedes assistant text when a later result updates an earlier tool card in live and saved history", () => {
+    const call = { role: "assistant", entryId: "call", content: [{ type: "toolCall", id: "read", name: "read", arguments: {} }] };
+    const reply = { role: "assistant", entryId: "reply", content: "Partial" };
+    const result = { role: "toolResult", entryId: "result", toolCallId: "read", toolName: "read", content: "done", isError: false };
+    const live = applyTranscriptEvent(normalizeMessages([call, reply]), { type: "message.end", message: result });
+    expect(conversationTail(live ?? [])?.entryId).toBe("result");
+    expect(conversationTail(normalizeMessages([call, reply, result]))?.entryId).toBe("result");
   });
 
   it("retains a later tool result's position when updating a call before a question", () => {

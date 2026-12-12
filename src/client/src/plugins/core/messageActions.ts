@@ -6,6 +6,8 @@ class CopyMessageError extends Error {
 }
 import type { MessageActionAvailabilityContextV5 as MessageActionAvailabilityContext, MessageActionContribution } from "../../../../plugin-api";
 import { writeClipboardText } from "../../clipboard";
+import { sessionsApi } from "../../api";
+import type { EntryActionMessage } from "../messageActions";
 import { renderCopyIcon, renderGoBackIcon } from "../../components/messageActionIcons";
 
 export function createCoreMessageActions(writeText = writeClipboardText): MessageActionContribution[] {
@@ -27,6 +29,16 @@ export function createCoreMessageActions(writeText = writeClipboardText): Messag
     get title() { return m.t("back"); },
     icon: renderGoBackIcon(),
     run: ({ history }) => history.goBack(),
+  }, {
+    id: "message.continue",
+    get title() { return m.t("continueResponse"); },
+    icon: html`<span aria-hidden="true">▶</span>`,
+    visible: ({ session, message }: MessageActionAvailabilityContext & { message: EntryActionMessage }) =>
+      !session.archived && !session.pending && !session.busy && message.isConversationTail === true
+      && message.role === "assistant" && message.text.trim() !== "",
+    run: async ({ machine, session, message }) => {
+      await sessionsApi.continueResponse(session, message.entryId, machine.id);
+    },
   }, {
     target: "display",
     id: "message.copy",

@@ -514,6 +514,16 @@ export function registerSessionRoutes(app: FastifyInstance, sessions: SessionRou
     }
   });
 
+  app.post<{ Params: { sessionId: string }; Body: unknown }>(`${prefix}/sessions/:sessionId/continue`, async (request, reply) => {
+    try {
+      const body = optionalRecord(request.body);
+      await sessions.continueResponse(sessionRefFromBody(request.params.sessionId, body), requireNonEmptyString(body, "entryId"));
+      return { accepted: true };
+    } catch (error) {
+      return reply.code(mutationErrorStatus(error)).send({ error: errorMessage(error) });
+    }
+  });
+
   app.post<{ Params: { sessionId: string }; Body: RegenerateRequestBody | undefined }>(`${prefix}/sessions/:sessionId/regenerate`, async (request, reply) => {
     try {
       const body = optionalRecord(request.body);

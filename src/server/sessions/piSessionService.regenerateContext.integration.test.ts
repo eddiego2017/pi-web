@@ -5,12 +5,13 @@ import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTo
 import { Type } from "pi-web-typebox";
 import { describe, expect, it } from "vitest";
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, type BeforeAgentStartEvent } from "../../piSdk.js";
+import { continuationContext } from "./responseContinuation.js";
 import { PiSessionService, type PiSessionRuntime } from "./piSessionService.js";
 import { CapturingSessionEventHub, createTestModelRuntime, emptyArchiveStore, runtimeCreator, sessionGateway, sessionRecord, sessionRef } from "./piSessionService.testSupport.js";
 
 // Real AgentSession, extension runner, canonical tree, and provider registration.
 // Only the model provider is fake; no AgentSession/Agent methods are replaced.
-async function fixture() {
+async function fixture(stopReason: AssistantMessage["stopReason"] = "stop") {
   const directory = await mkdtemp(join(tmpdir(), "pi-web-regen-lifecycle-"));
   const modelRuntime = await createTestModelRuntime();
   const requests: TranscriptContext["messages"][] = [];
@@ -70,7 +71,7 @@ async function fixture() {
     cwd: directory, agentDir: directory, settingsManager,
     noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
     agentsFilesOverride: () => ({ agentsFiles: [] }),
-    extensionFactories: [(pi) => {
+    extensionFactories: [continuationContext, (pi) => {
       pi.registerTool({ name: "safety_probe", label: "Safety probe", description: "Lifecycle test tool", parameters: Type.Object({}),
         execute: () => {
           toolCalls++;
@@ -101,7 +102,7 @@ async function fixture() {
   const userId = manager.appendMessage({ role: "user", content: [{ type: "text", text: "Original prompt" },
     { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=" }], timestamp: 1 });
   const assistantId = manager.appendMessage({ role: "assistant", content: [{ type: "text", text: "Old answer" }],
-    api: model.api, provider: model.provider, model: model.id, timestamp: 2, stopReason: "stop",
+    api: model.api, provider: model.provider, model: model.id, timestamp: 2, stopReason,
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
   session.refreshContext();
   const entries = structuredClone(manager.getEntries());
@@ -120,6 +121,24 @@ async function fixture() {
 }
 
 describe("Pi regeneration lifecycle safety", () => {
+  it("continues interrupted text in provider context without persisting a second copy", async () => {
+    const f = await fixture("aborted");
+    try {
+      let unsubscribe: (() => void) | undefined;
+      const settled = new Promise<void>((resolve) => {
+        unsubscribe = f.session.subscribe((event) => { if (event.type === "agent_settled") resolve(); });
+      });
+      try {
+        await f.service.continueResponse(f.ref, f.assistantId);
+        await settled;
+      } finally { unsubscribe?.(); }
+      expect(f.requests[0]?.some((m) => m.role === "user" && JSON.stringify(m.content).includes("Old answer"))).toBe(true);
+      expect(JSON.stringify(f.manager.getEntries().slice(f.entries.length))).not.toContain("Old answer");
+      expect(f.session.getLastAssistantText()).toBe("Settled answer");
+      expect(f.errors).toEqual([]);
+    } finally { await f.dispose(); }
+  });
+
   it("rejects unsupported regeneration before changing real SDK history, context, or tools", async () => {
     const f = await fixture();
     try {

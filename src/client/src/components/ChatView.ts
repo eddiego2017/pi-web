@@ -17,7 +17,7 @@ import { type QueuedMessageAction, type QueuedMessageActionTarget } from "../que
 import { chatQueuedMessageSections, renderQueuedMessageSection, type QueuedMessageSection } from "./chat/QueuedMessages";
 export { chatQueuedMessageSections, chatQueuedSectionShowsClearAction, type QueuedMessageSection } from "./chat/QueuedMessages";
 import type { DisplayedMessageActionAvailabilityContext, MessageActionAvailabilityContext, MessageActionResult } from "../../../plugin-api";
-import type { RegisteredMessageAction } from "../plugins/messageActions";
+import { conversationTailEntryId, type RegisteredMessageAction } from "../plugins/messageActions";
 import { selectTranscriptToolRenderer, type RegisteredTranscriptRenderer, type TranscriptToolRendererSelection } from "../plugins/transcriptRenderers";
 import type { TranscriptRendererScope, TranscriptToolEntry } from "../../../plugin-api";
 import { machineSessionKey } from "../machineKeys";
@@ -133,11 +133,14 @@ export class ChatView extends LitElement {
   @property({ attribute: false }) messageActionContext?: Omit<MessageActionAvailabilityContext, "message">;
   @property({ attribute: false }) onMessageAction?: (input: MessageActionAvailabilityContext, actionId: string) => Promise<MessageActionResult>;
   @property({ attribute: false }) onDisplayedMessageAction?: (input: DisplayedMessageActionAvailabilityContext, actionId: string) => Promise<MessageActionResult>;
+  private tailEntryId: string | undefined;
   private readonly messageActionController = new ChatMessageActionController(() => ({
     machineId: this.machineId,
     sessionId: this.sessionId,
     connected: this.isConnected,
     actions: this.messageActions,
+    tailEntryId: !this.messageMutationBusy() && this.messageEnd >= this.messageTotal && this.sessionLoadError === ""
+      && !this.queuedMessageActionPending ? this.tailEntryId : undefined,
     availability: this.messageActionContext,
     onEntry: this.onMessageAction,
     onDisplay: this.onDisplayedMessageAction,
@@ -177,8 +180,7 @@ export class ChatView extends LitElement {
     machineId: this.machineId,
     sessionId: this.sessionId,
     messages: this.messages,
-    busy: !this.historyReady || this.isSessionLive() || this.isCompacting || this.pendingMessageCount > 0
-      || (this.status?.pendingMessageCount ?? 0) > 0 || this.clientQueuedMessages.length > 0,
+    busy: this.messageMutationBusy(),
     ...(this.onEditMessage === undefined ? {} : { onEditMessage: this.onEditMessage }),
   }), () => { this.requestUpdate(); });
   @property({ attribute: false }) behaviors: ChatBehaviors = DEFAULT_CHAT_BEHAVIORS;
@@ -317,6 +319,7 @@ export class ChatView extends LitElement {
       this.groupedMessagesInput = undefined;
     }
     if (changed.has("messages")) {
+      this.tailEntryId = conversationTailEntryId(this.messages);
       this.questionOutcomes = transcriptQuestionOutcomes(this.messages);
       this.questionIds = new Set(this.messages.flatMap((line) => line.parts.flatMap((part) => part.type === "askUserQuestion" ? [part.ask.askId] : [])));
     }
@@ -483,6 +486,11 @@ export class ChatView extends LitElement {
 
   private isLiveTailGroup(groups: readonly ChatDisplayGroup[], index: number): boolean {
     return index === groups.length - 1 && this.isSessionLive();
+  }
+
+  private messageMutationBusy(): boolean {
+    return !this.historyReady || this.isSessionLive() || this.isCompacting || this.pendingMessageCount > 0
+      || (this.status?.pendingMessageCount ?? 0) > 0 || this.clientQueuedMessages.length > 0;
   }
 
   private isSessionLive(): boolean {

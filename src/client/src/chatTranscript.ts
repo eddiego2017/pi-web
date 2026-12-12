@@ -1,7 +1,7 @@
 import { argumentSummaryPresentation } from "./chatPresentation";
 import { appendText, appendThinking, askUserQuestionFromToolDetails, askUserRecordFromToolDetails, chatMediaLineFromToolResult, normalizeMessage, normalizeMessages, previewFromDetails, summarizeArgs, textMessage, withMessageMeta } from "./chatMessages";
 import { chatFallbackParts, type ChatLine, type ToolExecutionPart } from "./chatTypes";
-import { trailingTranscriptQuestion } from "./chatQuestions";
+import { needsConversationBoundary, trailingTranscriptQuestion } from "./chatQuestions";
 import { appendShellChunk, finalizeShellMessage, shellStartMessage } from "./shellMessages";
 import type { SessionStreamSnapshot } from "./api";
 import type { SessionUiEvent } from "./sessionSocket";
@@ -125,10 +125,10 @@ function applyFinalMessage(messages: ChatLine[], rawMessage: unknown): ChatLine[
   if (ended.length === 0) {
     if (streamId !== undefined) {
       const remaining = messages.filter((line) => line.role !== "assistant" || line.streamId !== streamId);
-      return trailingTranscriptQuestion(remaining) !== undefined
+      return needsConversationBoundary(remaining)
         ? normalizeMessages([...remaining, rawMessage]) : remaining;
     }
-    return trailingTranscriptQuestion(messages) !== undefined
+    return needsConversationBoundary(messages)
       ? normalizeMessages([...messages, rawMessage]) : undefined;
   }
   const displayEnded = ended
@@ -294,7 +294,7 @@ function finalizeToolExecution(messages: ChatLine[], result: ToolResultUpdate, c
   const record = askUserRecordFromToolDetails(toolName, details);
   const boundaryIndex = messages.findIndex((line) => line.parts.some((part) => part.type === "toolResultBoundary" && part.toolCallId === toolCallId));
   if (question === undefined && record === undefined && updated !== messages
-    && (trailingTranscriptQuestion(messages) !== undefined || boundaryIndex >= 0)) {
+    && (needsConversationBoundary(messages) || boundaryIndex >= 0)) {
     const boundary: ChatLine = {
       role: "tool", parts: [{ type: "toolResultBoundary", ...(toolCallId === undefined ? {} : { toolCallId }) }],
       ...(presentation.entryId === undefined ? {} : { entryId: presentation.entryId }),
@@ -488,7 +488,7 @@ function appendNewMessage(messages: ChatLine[], rawMessage: unknown): ChatLine[]
   if (lines.some((line) => line.parts.some((part) => part.type === "customMessage"))) {
     return lines.reduce((next, line) => reconcileFinalRecord(next, line), messages);
   }
-  return lines.length === 0 && trailingTranscriptQuestion(messages) !== undefined
+  return lines.length === 0 && needsConversationBoundary(messages)
     ? normalizeMessages([...messages, rawMessage]) : [...messages, ...lines];
 }
 

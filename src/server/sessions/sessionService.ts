@@ -101,6 +101,7 @@ export interface SessionRouteService {
   commands(ref: SessionRouteRef): Promise<ClientCommand[]>;
   prompt(ref: SessionRouteRef, text: unknown, streamingBehavior?: unknown, attachments?: unknown): Promise<void>;
   saveAttachments(ref: SessionRouteRef, attachments: unknown, folder?: string): Promise<SavedPromptAttachment[]>;
+  continueResponse(ref: SessionRouteRef, entryId: string): Promise<void>;
   regenerate(ref: SessionRouteRef, assistantEntryId: string, expectedLeafId: string | null): Promise<SessionRegenerateResponse>;
   editMessage(ref: SessionRouteRef, entryId: string, partIndex: number | undefined, text: string, expectedLeafId: string | null): Promise<SessionEditMessageResponse>;
   cleanupPreview(request: NormalizedSessionCleanupRequest): Promise<ClientSessionCleanupPreviewResponse>;

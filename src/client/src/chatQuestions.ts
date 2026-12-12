@@ -18,14 +18,24 @@ export function openTranscriptQuestion(messages: readonly ChatLine[], context: Q
 }
 
 export function trailingTranscriptQuestion(messages: readonly ChatLine[]): AskUserRequest | undefined {
+  const last = conversationTail(messages)?.parts.at(-1);
+  return last?.type === "askUserQuestion" ? last.ask : undefined;
+}
+
+export function conversationTail(messages: readonly ChatLine[]): ChatLine | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const line = messages[index];
-    if (line === undefined) continue;
-    const last = line.parts.at(-1);
-    if (last?.type === "askUserQuestion") return last.ask;
-    if (continuesConversation(line)) return undefined;
+    if (line !== undefined && (line.parts.at(-1)?.type === "askUserQuestion" || continuesConversation(line))) return line;
   }
   return undefined;
+}
+
+/** A hidden entry must still close a question or supersede a reply's tail actions. */
+export function needsConversationBoundary(messages: readonly ChatLine[]): boolean {
+  const tail = conversationTail(messages);
+  return tail?.parts.at(-1)?.type === "askUserQuestion"
+    || (tail?.role === "assistant" && tail.parts.some((part) => part.type === "text"))
+    || (tail?.role === "system" && tail.parts.some((part) => part.type === "text" && part.presentation?.kind === "modelError"));
 }
 
 /**
