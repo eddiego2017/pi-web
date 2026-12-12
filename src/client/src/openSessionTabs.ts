@@ -53,7 +53,6 @@ export class AppTabStore {
   private readonly onRemoteChange: (state: AppTabsState) => void;
   private readonly onBackgroundError: (error: unknown) => void;
   private readonly activeTabMemory: Pick<PersistentValueMap<string>, "get" | "set">;
-  private serverTabs: AppTab[] = [];
   private tabs: AppTab[] = [];
   private activeTabId: string | undefined;
   private epoch = "";
@@ -103,7 +102,7 @@ export class AppTabStore {
   }
 
   create(location: AppTabLocation, options?: { activate?: boolean }): AppTabsState {
-    const tab = { ...cloneAppTabLocation(location), id: this.uniqueId() };
+    const tab = cloneAppTab({ ...location, id: this.uniqueId() });
     if (options?.activate !== false) this.setActiveTabId(tab.id);
     return this.mutate((tabs) => [...tabs, cloneAppTab(tab)]);
   }
@@ -111,7 +110,7 @@ export class AppTabStore {
   replaceActive(location: AppTabLocation): AppTabsState {
     const previous = this.tabs.find((tab) => tab.id === this.activeTabId);
     if (previous === undefined) return this.create(location);
-    const replacement = { ...cloneAppTabLocation(location), id: previous.id };
+    const replacement = cloneAppTab({ ...location, id: previous.id });
     // A stale capture must not undo a remote retarget when it is replayed on CAS conflict.
     return this.mutate((tabs) => tabs.map((tab) => tab.id === previous.id && sameAppTabDestination(tab, previous)
       ? cloneAppTab(replacement) : cloneAppTab(tab)));
@@ -178,7 +177,7 @@ export class AppTabStore {
   }
 
   replaceAll(location: AppTabLocation): AppTabsState {
-    const tab = { ...cloneAppTabLocation(location), id: this.uniqueId() };
+    const tab = cloneAppTab({ ...location, id: this.uniqueId() });
     this.setActiveTabId(tab.id);
     return this.mutate(() => [cloneAppTab(tab)]);
   }
@@ -225,8 +224,8 @@ export class AppTabStore {
     this.pending.splice(0, acknowledgedCount);
     this.epoch = snapshot.epoch;
     this.revision = snapshot.revision;
-    this.serverTabs = snapshot.tabs.map(parseServerTab).filter((tab): tab is AppTab => tab !== undefined);
-    this.tabs = this.pending.reduce((tabs, mutation) => mutation(tabs), this.serverTabs.map(cloneAppTab));
+    const serverTabs = snapshot.tabs.map(parseServerTab).filter((tab): tab is AppTab => tab !== undefined);
+    this.tabs = this.pending.reduce((tabs, mutation) => mutation(tabs), serverTabs);
     if (this.activeTabId === undefined) {
       const rememberedId = this.rememberedActiveTabId();
       // Let the app decide whether the URL selects this tab before persisting a fallback.
@@ -305,10 +304,8 @@ export function appTabLocationFromState(state: AppState, session: SessionInfo | 
 
 export function blankAppTabLocationFromState(state: AppState, contributionQuery: Readonly<ContributionQueryRecord> = {}): AppTabLocation {
   const location = appTabLocationFromState(state, null, contributionQuery);
-  return {
-    ...location,
-    navigation: { ...location.navigation, sessionId: undefined, view: "chat", surface: cloneSurface(location.navigation.surface) },
-  };
+  location.navigation.view = "chat";
+  return location;
 }
 
 export function appTabLabel(tab: Pick<AppTab, "sessionName" | "firstMessage" | "sessionId">): string {
@@ -394,10 +391,6 @@ function cloneAppTabsState(tabs: readonly AppTab[], activeTabId: string): AppTab
 }
 
 function cloneAppTab(tab: AppTab): AppTab {
-  return { ...tab, navigation: cloneNavigation(tab.navigation) };
-}
-
-function cloneAppTabLocation(tab: AppTabLocation): AppTabLocation {
   return { ...tab, navigation: cloneNavigation(tab.navigation) };
 }
 

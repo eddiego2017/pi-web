@@ -3,18 +3,12 @@ import { chmod, link, lstat, mkdir, open, readFile, rm } from "node:fs/promises"
 import { basename, join } from "node:path";
 import type { ChatMediaKind } from "../../shared/chatMedia.js";
 import { mediaRefFromSha256, sha256FromMediaRef } from "../../shared/mediaReferences.js";
-import { mediaKindForMimeType } from "./mediaMimeTypes.js";
+import { isSupportedImageMimeType } from "../../shared/promptAttachments.js";
+import { extensionForMimeType, mediaKindForMimeType } from "./mediaMimeTypes.js";
 import type { FetchedMedia, MediaStore, StoredImage, StoredMedia, StoreImageInput, StoreMediaInput } from "./mediaStore.js";
 
 export const DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_MAX_AUDIO_BYTES = 50 * 1024 * 1024;
-
-const PROVIDER_IMAGE_MIME_TYPES = new Set([
-  "image/gif",
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-]);
 
 export interface LocalCasMediaStoreOptions {
   dataDir: string;
@@ -96,24 +90,20 @@ export class LocalCasMediaStore implements MediaStore {
   }
 
   async putImage(input: StoreImageInput): Promise<StoredImage> {
-    if (!PROVIDER_IMAGE_MIME_TYPES.has(input.mimeType)) throw new Error(`Unsupported image media type: ${input.mimeType}`);
+    if (!isSupportedImageMimeType(input.mimeType)) throw new Error(`Unsupported image media type: ${input.mimeType}`);
     const stored = await this.putMedia({ ...input, kind: "image" });
     return storedImageFromMedia(stored);
   }
 
   async fetchImage(ref: string, options: { signal?: AbortSignal | undefined } = {}): Promise<{ bytes: Buffer; mimeType: string }> {
     const fetched = await this.fetchMedia(ref, options);
-    if (fetched.kind !== "image" || !PROVIDER_IMAGE_MIME_TYPES.has(fetched.mimeType)) {
-      throw new MediaStoreCorruptionError(`Stored provider image has an unsupported content type: ${fetched.mimeType || "unknown"}`);
-    }
+    assertProviderImage(fetched);
     return { bytes: fetched.bytes, mimeType: fetched.mimeType };
   }
 
   async resolveImage(ref: string): Promise<Omit<ResolvedMedia, "kind">> {
     const media = await this.resolveMedia(ref);
-    if (media.kind !== "image" || !PROVIDER_IMAGE_MIME_TYPES.has(media.mimeType)) {
-      throw new MediaStoreCorruptionError(`Stored provider image has an unsupported content type: ${media.mimeType || "unknown"}`);
-    }
+    assertProviderImage(media);
     return resolvedImageFromMedia(media);
   }
 
@@ -167,17 +157,15 @@ export class LocalCasMediaStore implements MediaStore {
     const path = this.blobPath(sha256);
     const mimePath = this.mimePath(sha256);
     await this.ensureBlobDirectory(dir);
-    if (await pathExists(path)) {
-      await assertExistingBlob(path, sha256, bytes.byteLength);
-    } else {
+    if (!await pathExists(path)) {
       signal?.throwIfAborted();
       try {
         await writeExclusiveFile(path, bytes);
       } catch (error) {
         if (!isNodeError(error, "EEXIST")) throw error;
       }
-      await assertExistingBlob(path, sha256, bytes.byteLength);
     }
+    await assertExistingBlob(path, sha256, bytes.byteLength);
     await writeMetadataFile(mimePath, `${mimeType}\n`, kind);
   }
 
@@ -315,6 +303,12 @@ function sha256For(bytes: Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+function assertProviderImage(media: FetchedMedia | ResolvedMedia): void {
+  if (media.kind !== "image" || !isSupportedImageMimeType(media.mimeType)) {
+    throw new MediaStoreCorruptionError(`Stored provider image has an unsupported content type: ${media.mimeType || "unknown"}`);
+  }
+}
+
 function assertSupportedMediaType(kind: ChatMediaKind, mimeType: string): void {
   if (mediaKindForMimeType(mimeType) === kind) return;
   throw new Error(`Unsupported ${kind} media type: ${mimeType}`);
@@ -332,25 +326,4 @@ function mediaKindLabel(kind: ChatMediaKind): string {
 
 function isNodeError(error: unknown, code: string): boolean {
   return error instanceof Error && "code" in error && error.code === code;
-}
-
-function extensionForMimeType(mimeType: string): string {
-  const extensions: Readonly<Record<string, string | undefined>> = {
-    "image/avif": "avif",
-    "image/bmp": "bmp",
-    "image/gif": "gif",
-    "image/x-icon": "ico",
-    "image/jpeg": "jpg",
-    "image/png": "png",
-    "image/svg+xml": "svg",
-    "image/webp": "webp",
-    "audio/aac": "aac",
-    "audio/flac": "flac",
-    "audio/mp4": "m4a",
-    "audio/mpeg": "mp3",
-    "audio/ogg": "ogg",
-    "audio/wav": "wav",
-    "audio/webm": "weba",
-  };
-  return extensions[mimeType] ?? "bin";
 }

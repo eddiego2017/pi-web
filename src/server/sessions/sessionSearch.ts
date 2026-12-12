@@ -1,4 +1,5 @@
 import type { SessionSearchMatch, SessionSearchMatchRange } from "../../shared/apiTypes.js";
+import { isRecord } from "./sessionFileFormat.js";
 
 /**
  * Pure text-search core for session transcripts.
@@ -183,7 +184,7 @@ function currentPathEntryIds(entries: readonly unknown[]): Set<string> {
   return path;
 }
 
-function messageContentText(content: unknown): string {
+export function messageContentText(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   const parts: string[] = [];
@@ -191,8 +192,4 @@ function messageContentText(content: unknown): string {
     if (isRecord(part) && part["type"] === "text" && typeof part["text"] === "string") parts.push(part["text"]);
   }
   return parts.join(" ");
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
 }
