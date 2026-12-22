@@ -126,6 +126,7 @@ import { ExtensionDialogWaiters, effectiveExtensionDialogTimeoutMs, extensionDia
 import { DEFAULT_EXTENSION_DIALOGS_TIMEOUT_MS } from "../../config.js";
 import { createSpawnSessionToolDefinition, type SpawnSessionInvocation, type SpawnSessionResult } from "./spawnSessionTool.js";
 import { createSendMediaToolDefinition } from "./sendMediaTool.js";
+import { createSlimPromptExtension, slimExtensionTools, slimTool } from "./slimPrompts.js";
 import type { SessionUiMetadata } from "../../shared/pluginApiTypes.js";
 import { readSessionUiMetadata, requireSessionUiMetadata, SESSION_UI_METADATA_CUSTOM_TYPE } from "./sessionMetadata.js";
 import { createSubsessionToolDefinitions, type SpawnSubsessionInvocation, type SpawnSubsessionResult, type SubsessionCheckResult, type SubsessionJoinResult, type SubsessionReadQuery, type SubsessionReadResult, type SubsessionStatus, type SubsessionSummary, type SubsessionToolDeps } from "./spawnSubsessionTool.js";
@@ -1106,9 +1107,9 @@ function createDefaultRuntimeFactory(
         ...resourceLoaderOptions, eventBus,
         extensionFactories: [
           ...builtinFactories, sessionDispatch, continuationContext, ...(subsessions === undefined ? [] : [createSubsessionCompletionDelivery(subsessions)]),
-          ...extensionFactories, ...(mediaReferences?.extensionFactories ?? []),
+          ...extensionFactories, createSlimPromptExtension(agentDir), ...(mediaReferences?.extensionFactories ?? []),
         ],
-        ...(mediaReferences === undefined ? {} : { extensionsOverride: mediaReferences.extensionsOverride }),
+        extensionsOverride: (base) => slimExtensionTools(mediaReferences?.extensionsOverride(base) ?? base),
       },
       ...(projectTrustRequiring
         ? {
@@ -1138,7 +1139,7 @@ function createDefaultRuntimeFactory(
     const customTools = [
       ...createPiWebCustomToolDefinitions(cwd, resolvedDelegationToolsEnabled, spawn, subsessions, askUserEnabled, messaging, checkSelfArchive),
       createSendMediaToolDefinition(cwd, mediaStore),
-    ];
+    ].map((tool) => slimTool(tool));
     const result = await createAgentSessionFromServices({
       services,
       sessionManager,

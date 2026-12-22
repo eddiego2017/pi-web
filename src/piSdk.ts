@@ -26,6 +26,7 @@ export const {
   createToolSearchExtension,
   defineTool,
   formatDimensionNote,
+  getDocsPath,
   hasTrustRequiringProjectResources,
   readStoredCredential,
   resizeImage,
