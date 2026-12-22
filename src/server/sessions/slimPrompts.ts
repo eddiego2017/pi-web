@@ -44,7 +44,7 @@ export const SLIM_TOOLS: Readonly<Record<string, SlimTool>> = {
   },
   request_human_intervention: {
     stock: "c3edd9c66c02",
-    description: "Ask the user to perform an action (not answer a question or approve) that work is blocked on. Ends the run: put details in chat first, then call alone and last.",
+    description: "Mark this session as waiting for the user to perform an action (not to answer a question or approve). Use it when work cannot continue without that action. Ends the run: put the steps in chat first, then call alone and last.",
     parameters: { reason: "The action, in one short sentence." },
   },
   archive_self: {
@@ -99,7 +99,7 @@ export const SLIM_TOOLS: Readonly<Record<string, SlimTool>> = {
   },
   ask_user: {
     stock: "9bc40970bfee",
-    description: "Ask the user questions, decisions or approvals in a form; group related ones. Ends the run: call alone and last. Answers come as a follow-up and may be missing.",
+    description: "Ask the user in a browser form. Use it for any answer, decision or approval you need; group related questions. Show a proposal, draft or plan in context, not in reply text. Ends the run: call alone and last. Answers come as a follow-up and may be missing.",
     parameters: {
       context: "Markdown shown above the questions. Put any proposal, draft or plan to review here, not in reply text.",
       questions: "In reading order.",
@@ -172,6 +172,10 @@ export function createSlimPromptExtension(agentDir: string): InlineExtension {
         if (customPrompt === undefined || customPrompt === "") {
           sections["tools"] ??= `Each tool is described in its definition.${selectedTools.includes("tool_search") ? " Load others with tool_search." : ""}`;
           sections["docs"] ??= `For questions about pi itself (extensions, skills, SDK, models, settings), first read the relevant file in ${getDocsPath()}/. Examples are in ../examples/.`;
+          // Without this, weaker models ask in reply text, which does not mark the session as waiting.
+          if (selectedTools.includes("ask_user") && selectedTools.includes("request_human_intervention")) {
+            promptGuidelines.push("When you have to wait for the user, do not only say so in your reply. Call ask_user for an answer, choice or approval, or request_human_intervention for an action.");
+          }
           // Normally part of the environment facts, which this setup turns off.
           promptGuidelines.push("In chat, a Markdown link to a workspace file, such as `[Report](./reports/report.pdf)`, opens that file. Paths start at the workspace root.");
         }

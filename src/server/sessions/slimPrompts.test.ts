@@ -150,5 +150,6 @@ describe("prompt sent by a hosted session", () => {
     // Only Pi's own skills and docs sections contain these.
     expect(prompt).not.toMatch(/<available_skills>|README\.md/u);
     expect(prompt.includes(getDocsPath())).toBe(!customPrompt);
+    expect(prompt.includes("When you have to wait for the user")).toBe(!customPrompt);
   }, 30_000);
 });
