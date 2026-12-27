@@ -167,6 +167,10 @@ export class SessionCommandService<TSession extends CommandSession = CommandSess
     return { type: "done", message: "Session forked", presentation: { kind: "commandResult", feedback: { code: "forked" } }, session: clientSessionFromRuntime(active.runtime), ...promptDraft(result.selectedText) };
   }
 
+  async nextForkName(sessionId: string): Promise<string> {
+    return this.nextRelatedSessionName(await this.getActive(sessionId), "fork");
+  }
+
   private nameSession(active: CommandActiveSession<TSession>, rawName: string): ClientCommandResult {
     // Shared with the rename route so `/name` and the dialog store identical labels.
     const name = normalizeSessionDisplayName(rawName);
@@ -351,7 +355,7 @@ function stripRelatedSessionSuffix(name: string): string {
   return name.replace(/\s+(?:—|-)\s+(?:Fork|Copy|Clone)\s+\d+$/u, "").trim();
 }
 
-function extractUserMessageText(message: unknown): string | undefined {
+export function extractUserMessageText(message: unknown): string | undefined {
   if (!isRecord(message) || message["role"] !== "user") return undefined;
   const content = message["content"];
   if (typeof content === "string") return content;

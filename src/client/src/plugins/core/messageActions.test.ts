@@ -32,11 +32,11 @@ afterEach(() => {
 
 describe("core question history actions", () => {
   it.each([
-    { flags: {}, enabled: true },
-    { flags: { busy: true }, enabled: false },
-    { flags: { archived: true }, enabled: false },
-    { flags: { pending: true }, enabled: false },
-  ])("uses the existing history policy for questions ($flags)", ({ flags, enabled }) => {
+    { flags: {}, fork: true, back: true },
+    { flags: { busy: true }, fork: true, back: false },
+    { flags: { archived: true }, fork: false, back: false },
+    { flags: { pending: true }, fork: false, back: false },
+  ])("uses the existing history policy for questions ($flags)", ({ flags, fork, back }) => {
     const actions = createCoreMessageActions().map((action) => ({
       ...action, binding: { registrationPluginId: "core", sourcePluginId: "core" },
     }));
@@ -44,7 +44,7 @@ describe("core question history actions", () => {
     expect(availableMessageActions(actions, {
       ...input, session, message: { entryId: "question-result", role: "tool", text: "", isQuestion: true },
     }).map(({ action, enabled }) => ({ id: action.id, enabled }))).toEqual([
-      { id: "message.fork", enabled }, { id: "message.back", enabled },
+      { id: "message.fork", enabled: fork }, { id: "message.back", enabled: back },
     ]);
     expect(availableMessageActions(actions, {
       ...input, session, message: { entryId: "ordinary-tool-result", role: "tool", text: "Tool output" },
@@ -76,7 +76,7 @@ describe("core display Copy action", () => {
       });
       const history = availableMessageActions(actions, { ...input, session, message: { ...input.message, role } });
       expect(history.map(({ action, enabled }) => ({ id: action.id, enabled }))).toEqual([
-        { id: "message.fork", enabled: !flags.busy && !flags.archived && !flags.pending },
+        { id: "message.fork", enabled: !flags.archived && !flags.pending },
         { id: "message.back", enabled: !flags.busy && !flags.archived && !flags.pending },
       ]);
     }

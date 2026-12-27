@@ -17,6 +17,8 @@ export function createCoreMessageActions(writeText = writeClipboardText): Messag
   };
   return [{
     ...historyAction,
+    // Unlike Go back, a fork can copy history beside a running agent.
+    enabled: ({ session }: MessageActionAvailabilityContext) => !session.archived && !session.pending,
     id: "message.fork",
     get title() { return m.t("fork"); },
     icon: html`<span class="msg-fork-icon" aria-hidden="true">⑂</span>`,

@@ -1639,6 +1639,11 @@ export interface SessionTreeForkRequest {
   expectedLeafId: string | null;
   /** Message shortcuts retain a complete non-user checkpoint and its intervening history. */
   retainCheckpoint?: boolean;
+  /**
+   * Copy a message checkpoint into a separate session while the source keeps
+   * running. Its leaf moves constantly, so `expectedLeafId` is not checked.
+   */
+  whileActive?: boolean;
 }
 
 /**

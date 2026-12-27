@@ -58,6 +58,18 @@ describe("SessionController message shortcuts", () => {
     await expect(controller.actOnMessage("missing", action)).rejects.toThrow("no longer available");
   });
 
+  it("forks beside a running agent without requesting the locked session tree, but keeps Go back on that path", async () => {
+    let state: AppState = { ...initialAppState(), selectedSession: oldSession, status: { ...status(oldSession.id), isStreaming: true } };
+    const runCommand = vi.fn<typeof defaultApi.runCommand>(() => Promise.resolve({ type: "unsupported", message: "session is active" }));
+    const forkTree = vi.fn<typeof defaultApi.forkTree>(() => Promise.resolve({ cancelled: true }));
+    const controller = new SessionController(() => state, (patch) => { state = { ...state, ...patch }; }, () => undefined,
+      new InMemorySessionSelectionMemory(), { api: { ...defaultApi, runCommand, forkTree }, socket: new FakeSocket() });
+    await controller.actOnMessage("root", "fork");
+    expect(runCommand).not.toHaveBeenCalled();
+    expect(forkTree).toHaveBeenCalledExactlyOnceWith(oldSession, { entryId: "root", expectedLeafId: null, retainCheckpoint: true, whileActive: true }, "local");
+    await expect(controller.actOnMessage("root", "back")).rejects.toThrow("session is active");
+  });
+
   it("does not mutate a different session after history loading", async () => {
     let state: AppState = { ...initialAppState(), selectedSession: oldSession };
     const result = deferred<CommandResult>();
