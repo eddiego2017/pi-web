@@ -469,14 +469,12 @@ describe("plugin-defined transcript message actions", () => {
     expect(button(view, "Save").disabled).toBe(false);
   });
 
-  it("disables core history actions while busy but leaves Copy and other plugin policy independent", async () => {
+  it("disables Go back while busy but leaves Fork, Copy and other plugin policy independent", async () => {
     const { view } = await mount([{ id: "note", title: "Note", run: () => undefined }]);
-    const confirm = vi.fn(() => true);
-    vi.stubGlobal("confirm", confirm);
     view.messageActionContext = { ...base, session: { ...base.session, busy: true } };
     await settle(view);
-    button(view, "Clone session from this message").click();
-    expect(confirm).not.toHaveBeenCalled();
+    expect(button(view, "Go back to this message").disabled).toBe(true);
+    expect(button(view, "Clone session from this message").disabled).toBe(false);
     expect(button(view, "Copy user message").disabled).toBe(false);
     expect(button(view, "Note").disabled).toBe(false);
     view.messageActionContext = base;
