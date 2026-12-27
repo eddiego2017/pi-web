@@ -470,6 +470,7 @@ async function requestSessionTreeFork(session: SessionRef, fork: SessionTreeFork
       entryId: fork.entryId,
       expectedLeafId: fork.expectedLeafId,
       ...(fork.retainCheckpoint === undefined ? {} : { retainCheckpoint: fork.retainCheckpoint }),
+      ...(fork.whileActive === undefined ? {} : { whileActive: fork.whileActive }),
     }),
   });
   if (!response.ok) {

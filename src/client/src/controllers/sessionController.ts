@@ -1,4 +1,4 @@
-import { api as defaultApi, type AskUserSubmission, type CommandResult, type ExtensionDialogAnswer, type ExtensionDialogCloseReason, type ExtensionDialogCloseResponse, type ExtensionDialogOutcome, type MessagePage, type PendingExtensionDialog, type PromptAttachment, type QueuedSessionMessage, type SessionActivity, type SessionBulkFailure, type SessionCleanupExecuteResponse, type SessionInfo, type SessionModelCatalogResponse, type SessionModelScopeMode, type SessionRef, type SessionStatus, type SessionStreamSnapshot, type SessionTreeForkResult, type SessionTreeNavigateResult, type SessionTreeSnapshot, type SessionTreeSummaryChoice, type Workspace } from "../api";
+import { api as defaultApi, type AskUserSubmission, type CommandResult, type ExtensionDialogAnswer, type ExtensionDialogCloseReason, type ExtensionDialogCloseResponse, type ExtensionDialogOutcome, type MessagePage, type PendingExtensionDialog, type PromptAttachment, type QueuedSessionMessage, type SessionActivity, type SessionBulkFailure, type SessionCleanupExecuteResponse, type SessionInfo, type SessionModelCatalogResponse, type SessionModelScopeMode, type SessionRef, type SessionStatus, type SessionStreamSnapshot, type SessionTreeForkRequest, type SessionTreeForkResult, type SessionTreeNavigateResult, type SessionTreeSnapshot, type SessionTreeSummaryChoice, type Workspace } from "../api";
 import type { AppState, ClosedExtensionDialog } from "../appState";
 import { NetworkRequestError } from "../api/http";
 import { BrowserErrorReporter, sessionBrowserErrorScope, workspaceBrowserErrorScope, type SessionBrowserErrorOwner } from "../browserErrors";
@@ -728,6 +728,10 @@ export class SessionController {
     if (session === undefined || session.archived === true || isClientPendingStartSessionInfo(session)) return;
     const machineId = selectedMachineId(state);
     const errorOwner = this.captureSessionErrorOwner(session);
+    if (action === "fork" && (state.sendingPrompts[session.id] === true || isSessionActive(state.status, state.activity))) {
+      await this.requestSessionFork(session, { entryId, expectedLeafId: null, retainCheckpoint: true, whileActive: true });
+      return;
+    }
     let result: CommandResult;
     try {
       result = await this.api.runCommand(session, "/tree", machineId);
@@ -816,16 +820,19 @@ export class SessionController {
     if (session === undefined || tree === undefined || session.archived === true || isClientPendingStartSessionInfo(session)) {
       throw new HistoryActionError("treeUnavailable");
     }
+    return this.requestSessionFork(session, { entryId, expectedLeafId: tree.activeLeafId,
+      ...(retainCheckpoint === undefined ? {} : { retainCheckpoint }),
+    }, tree);
+  }
 
-    const machineId = selectedMachineId(state);
+  private async requestSessionFork(session: SessionInfo, request: SessionTreeForkRequest, tree?: SessionTreeSnapshot): Promise<SessionTreeForkResult> {
+    const machineId = selectedMachineId(this.getState());
     const errorOwner = this.captureSessionErrorOwner(session);
     const expected = this.navigationSelection();
     const pending = { machineId, sessionId: session.id };
     this.setTreeActionPending(pending, true);
     try {
-      const result = await this.api.forkTree(session, { entryId, expectedLeafId: tree.activeLeafId,
-        ...(retainCheckpoint === undefined ? {} : { retainCheckpoint }),
-      }, machineId);
+      const result = await this.api.forkTree(session, request, machineId);
       await this.applySessionTreeForkResult(session, machineId, result, expected, tree);
       return result;
     } catch (error) {

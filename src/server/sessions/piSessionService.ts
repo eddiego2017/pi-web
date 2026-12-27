@@ -55,7 +55,7 @@ import { pageMessages } from "./messagePaging.js";
 import { clientSessionFirstMessagePreview } from "./clientSessionPreview.js";
 import type { SessionEventHub } from "../realtime/sessionEventHub.js";
 import { BUILTIN_COMMANDS } from "./builtinCommands.js";
-import { SessionCommandService } from "./sessionCommandService.js";
+import { extractUserMessageText, SessionCommandService } from "./sessionCommandService.js";
 import { SessionActivityMarker } from "./sessionActivityMarker.js";
 import { SessionStatistics } from "./sessionStatistics.js";
 import { projectSessionTree, type ProjectableSessionTreeNode } from "./sessionTreeProjection.js";
@@ -449,6 +449,8 @@ export interface PiSessionManager {
   getHeader?(): { parentSession?: string; timestamp?: string } | null | undefined;
   appendCustomEntry?(customType: string, data?: unknown): string;
   appendSessionInfo?(name: string): string;
+  /** Re-points this manager at a new file holding only the path to `leafId`. */
+  createBranchedSession?(leafId: string): string | undefined;
 }
 
 export interface PiSessionManagerGateway {
@@ -626,6 +628,8 @@ interface CreateSessionRuntimeOptions extends Pick<InternalStartSessionOptions, 
   startupIntent?: "create" | "open";
   /** Cancels host-owned startup before the runtime becomes publicly active. */
   startupSignal?: AbortSignal;
+  /** Source file when this runtime opens a fork beside its still-hosted source. */
+  forkedFrom?: string;
 }
 
 /**
@@ -788,6 +792,7 @@ interface CreateAgentRuntimeOptions {
   delegationToolsEnabled: boolean;
   initialModel?: AgentModel;
   initialThinkingLevel?: ClientThinkingLevel;
+  sessionStartEvent?: PiWebRuntimeFactoryOptions["sessionStartEvent"];
 }
 
 type PiWebRuntimeFactoryOptions = Parameters<CreateAgentSessionRuntimeFactory>[0] & {
@@ -809,6 +814,7 @@ function defaultCreateAgentRuntime(createRuntime: PiWebCreateAgentSessionRuntime
     cwd: options.cwd,
     agentDir: options.agentDir,
     sessionManager: options.sessionManager,
+    ...(options.sessionStartEvent === undefined ? {} : { sessionStartEvent: options.sessionStartEvent }),
   });
 }
 
@@ -3915,7 +3921,51 @@ export class PiSessionService implements SessionRouteService {
    * about to join rather than the forked-from record.
    */
   async forkFromTree(ref: PiSessionRef, request: ClientSessionTreeForkRequest): Promise<ClientSessionTreeForkResult> {
-    return this.forkSessionTree(ref, request);
+    return request.whileActive === true ? this.forkBesideActiveSession(ref, request.entryId) : this.forkSessionTree(ref, request);
+  }
+
+  /**
+   * Pi's native fork tears down the source runtime, which would kill a running
+   * agent. Copy the persisted history into a second session with its own
+   * runtime instead, never touching the source runtime, activity, or leaf.
+   */
+  private async forkBesideActiveSession(ref: PiSessionRef, entryId: string): Promise<ClientSessionTreeForkResult> {
+    if (entryId.trim() === "") throw new Error("Session tree entry is required");
+    await this.assertWritable(ref);
+    const source = await this.getOrOpen(ref);
+    const name = await this.commandService.nextForkName(source.sessionId);
+    // No await from here until the copy exists: the running agent keeps
+    // appending, and history rewrites must not interleave with this read.
+    if (!this.isCurrentActiveSession(source) || this.isTreeExclusiveOperationActive(source)
+      || this.treeNavigations.has(source) || this.messageEdits.has(source.sessionId)) {
+      throw new Error("The session history is being changed. Try forking again in a moment.");
+    }
+    const sourceFile = source.sessionFile;
+    if (!sessionFileExists(sourceFile)) throw new Error("This session has not been saved yet. Try forking again in a moment.");
+    const branch = source.sessionManager.getBranch();
+    const targetId = messageHistoryTargetId(branch, entryId);
+    const target = branch.find((entry) => isRecord(entry) && entry["id"] === targetId);
+    const message = getProperty(target, "message");
+    const isUserMessage = getString(target, "type") === "message" && getString(message, "role") === "user";
+    const leafId = isUserMessage ? getString(target, "parentId") : targetId;
+    const promptDraft = isUserMessage ? extractUserMessageText(message) : undefined;
+
+    const cwd = source.sessionManager.getCwd();
+    let manager: PiSessionManager;
+    if (leafId === undefined) {
+      manager = this.sessionManager.create(cwd, { parentSession: sourceFile });
+    } else {
+      manager = this.sessionManager.open(sourceFile);
+      if (manager.createBranchedSession === undefined) throw new Error("Session manager does not support forking");
+      if (manager.createBranchedSession(leafId) === undefined) throw new Error("Failed to create forked session");
+    }
+    manager.appendSessionInfo?.(name);
+
+    const active = await this.create(manager, cwd, { startupIntent: "create", forkedFrom: sourceFile });
+    const session = this.announceCreatedSession(active, cwd, sourceFile);
+    const draft = promptDraft === undefined || promptDraft === "" ? undefined : promptDraft;
+    this.setSuggestedInput(session.id, draft);
+    return { cancelled: false, session, ...(draft === undefined ? {} : { promptDraft: draft }) };
   }
 
   private async forkSessionTree(ref: PiSessionRef, request: ClientSessionTreeForkRequest, options?: PiForkOptions, expectedSession?: PiAgentSession): Promise<ClientSessionTreeForkResult> {
@@ -5011,6 +5061,9 @@ export class PiSessionService implements SessionRouteService {
       agentDir: this.agentDir,
       sessionManager,
       delegationToolsEnabled,
+      ...(options.forkedFrom === undefined ? {} : {
+        sessionStartEvent: { type: "session_start" as const, reason: "fork" as const, previousSessionFile: options.forkedFrom },
+      }),
       ...(options.initialModel === undefined ? {} : { initialModel: options.initialModel }),
       ...(options.initialThinkingLevel === undefined ? {} : { initialThinkingLevel: options.initialThinkingLevel }),
     });

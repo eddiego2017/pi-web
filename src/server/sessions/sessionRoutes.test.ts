@@ -420,7 +420,7 @@ describe("session routes", () => {
       summary: { mode: "none" },
       retainCheckpoint,
     };
-    const fork: SessionTreeForkRequest = { entryId: "entry-2", expectedLeafId: "leaf-1", retainCheckpoint };
+    const fork: SessionTreeForkRequest = { entryId: "entry-2", expectedLeafId: "leaf-1", retainCheckpoint, whileActive: retainCheckpoint };
 
     try {
       const navigateResponse = await routeApp.inject({

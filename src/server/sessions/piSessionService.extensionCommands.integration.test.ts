@@ -205,6 +205,44 @@ async function fixture(options: { rootUser?: boolean; notificationsDisabled?: bo
   return { service: hosted, hub, manager, controls, session, ref, run, starts, treeEvents, startupDialogs, reloadDialogs, diskList: list, earlier: earlier ?? draft, draft, latest, draftText, originalFile };
 }
 
+describe("forking beside a running agent", () => {
+  it.each(["assistant", "user"] as const)("copies history from a %s message without touching the busy source", async (role) => {
+    const f = await fixture();
+    const sourceRef = f.ref();
+    const source = f.session();
+    const held = gate();
+    f.controls.input = held;
+    await f.service.prompt(sourceRef, "Held input keeps the source busy");
+    await held.entered.promise;
+    const originalBytes = await readFile(f.originalFile, "utf8");
+
+    const result = await f.service.forkFromTree(sourceRef, {
+      entryId: role === "user" ? f.draft : f.earlier, expectedLeafId: null, retainCheckpoint: true, whileActive: true,
+    });
+
+    if (result.cancelled) throw new Error("Expected a fork");
+    expect(result.session.id).not.toBe(sourceRef.id);
+    expect(result.session.parentSessionPath).toBe(f.originalFile);
+    expect(result.session.name).toBe("Extension command regression — Fork 1");
+    expect(result.promptDraft).toBe(role === "user" ? f.draftText : undefined);
+    expect(f.starts.at(-1)).toMatchObject({ id: result.session.id, reason: "fork" });
+    const copied = SessionManager.open(result.session.path).buildSessionContext().messages;
+    expect(copied).toContainEqual(assistant("Earlier answer"));
+    expect(copied).not.toContainEqual(assistant("Later answer"));
+    expect(copied).toEqual(f.session().messages);
+
+    expect(f.service.activeCount()).toBe(2);
+    expect(f.manager.getLeafId()).toBe(f.latest);
+    expect(await readFile(f.originalFile, "utf8")).toBe(originalBytes);
+    // The source is still busy with the same runtime, and still protected.
+    await expect(f.service.forkFromTree(sourceRef, { entryId: f.earlier, expectedLeafId: f.latest })).rejects.toThrow("Stop current session activity");
+    held.release.resolve();
+    await vi.waitFor(async () => { expect(await f.service.runCommand(sourceRef, "/tree")).toMatchObject({ type: "tree" }); });
+    source.sessionManager.appendMessage(assistant("Source continues"));
+    expect(SessionManager.open(result.session.path).buildSessionContext().messages).toEqual(copied);
+  });
+});
+
 describe("message history shortcuts with native Pi", () => {
   it.each([
     { action: "fork", retainCheckpoint: true, customTail: false },

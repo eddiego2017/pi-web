@@ -779,7 +779,12 @@ function sessionTreeNavigateRequestFromBody(body: Record<string, unknown>): Sess
 function sessionTreeForkRequestFromBody(body: Record<string, unknown>): SessionTreeForkRequest {
   const entryId = requireNonEmptyString(body, "entryId");
   const expectedLeafId = requireNullableString(body, "expectedLeafId");
-  return { entryId, expectedLeafId, ...optionalField("retainCheckpoint", optionalBoolean(body, "retainCheckpoint")) };
+  return {
+    entryId,
+    expectedLeafId,
+    ...optionalField("retainCheckpoint", optionalBoolean(body, "retainCheckpoint")),
+    ...optionalField("whileActive", optionalBoolean(body, "whileActive")),
+  };
 }
 
 function sessionTreeSummaryChoice(value: unknown): SessionTreeSummaryChoice {
